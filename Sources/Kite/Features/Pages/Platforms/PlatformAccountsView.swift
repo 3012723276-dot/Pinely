@@ -39,11 +39,14 @@ struct PlatformAccountsView: View {
                     .listRowInsets(EdgeInsets(
                         top: 0, leading: 4, bottom: 0,
                         trailing: 4))
+                .settledSnow(seed: "platformaccountsview-1")
             }
 
             Section("网易云音乐") {
                 ForEach(accounts("netease")) { info in
                     accountRow(info)
+                        .settledSnow(seed: "accounts-netease",
+                                     enabled: info.id == accounts("netease").first?.id)
                 }
                 Button {
                     openLogin()
@@ -59,6 +62,8 @@ struct PlatformAccountsView: View {
             Section {
                 ForEach(accounts(QQMusicClient.platformID)) { info in
                     accountRow(info)
+                        .settledSnow(seed: "accounts-qq",
+                                     enabled: info.id == accounts(QQMusicClient.platformID).first?.id)
                 }
                 Button {
                     showsQQLogin = true
@@ -81,6 +86,8 @@ struct PlatformAccountsView: View {
             Section {
                 ForEach(accounts(SodaMusicClient.platformID)) { info in
                     accountRow(info)
+                        .settledSnow(seed: "accounts-soda",
+                                     enabled: info.id == accounts(SodaMusicClient.platformID).first?.id)
                 }
                 Button {
                     showsQishuiLogin = true
@@ -104,6 +111,7 @@ struct PlatformAccountsView: View {
                 if pluginManager.plugins.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("还没有插件平台")
+                            .settledSnow(seed: "accounts-plugins")
                             .foregroundStyle(.secondary)
                         NavigationLink(value: Destination.plugins) {
                             Label("去插件页安装", systemImage: "puzzlepiece.extension")
@@ -372,6 +380,7 @@ struct AccountProfileEditorSheet: View {
                             Text("更换头像")
                         }
                     }
+                    .settledSnow(seed: "platformaccountsview-7")
                     if profileStore.customAvatarData(for: info) != nil {
                         Button("恢复默认头像", role: .destructive) {
                             profileStore.setCustomAvatar(nil, for: info)

@@ -667,6 +667,8 @@ struct IOSMiniPlayerBar: View {
 
     var body: some View {
         playerBarSurface
+            // 冬季特别版：播放条顶边部分积雪、慢慢化。
+            .settledSnow(seed: "mini-player", baseCount: 14)
             .simultaneousGesture(expandGesture)
     }
 
@@ -877,6 +879,8 @@ struct IOSLibraryView: View {
             Section {
                 SyncedLoginButtons()
                 AccountSwitcherHeader(showLogin: $showLogin)
+                    // 冬季特别版：账号卡片顶边部分积雪、慢慢化。
+                    .settledSnow(seed: "my-account")
             }
 
             Section {
@@ -888,6 +892,8 @@ struct IOSLibraryView: View {
                             .foregroundStyle(Theme.specifiedBlue)
                     }
                 }
+                // 冬季特别版：资料库卡片顶边部分积雪、慢慢化。
+                .settledSnow(seed: "my-library")
                 NavigationLink(value: Destination.downloaded) {
                     Label {
                         Text("已下载")
@@ -908,6 +914,8 @@ struct IOSLibraryView: View {
                                     .foregroundStyle(Theme.favoriteRed)
                             }
                     }
+                    // 冬季特别版：我的音乐卡片顶边部分积雪、慢慢化。
+                    .settledSnow(seed: "my-music")
                 if account.hasAuthCookie {
                     NavigationLink(value: Destination.localPlaylists) {
                         Label {

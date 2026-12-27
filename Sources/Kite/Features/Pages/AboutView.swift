@@ -28,10 +28,12 @@ struct AboutView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+                .settledSnow(seed: "aboutview-1")
             }
 
             Section("版本") {
                 LabeledContent("版本号", value: bundleVersion)
+                .settledSnow(seed: "aboutview-2")
                 if let bundleBuild {
                     LabeledContent("构建号", value: bundleBuild)
                 }
@@ -42,6 +44,7 @@ struct AboutView: View {
                     Link(destination: repositoryURL) {
                         Label("项目仓库", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
+                    .settledSnow(seed: "aboutview-3")
                 }
                 LabeledContent("开源许可证", value: "LGPL-3.0-only")
                 Text("Pinely 以 LGPL-3.0-only 协议开源，随附 GPL-3.0 文本；音乐数据与版权归网易云音乐、QQ音乐、汽水音乐及各音源平台所有")
@@ -55,6 +58,7 @@ struct AboutView: View {
                 } label: {
                     Label("运行日志", systemImage: "list.bullet.rectangle")
                 }
+                .settledSnow(seed: "aboutview-4")
             }
         }
         .formStyle(.grouped)

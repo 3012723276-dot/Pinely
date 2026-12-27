@@ -136,3 +136,107 @@ private final class SnowEmitterUIView: UIView {
     }()
 }
 #endif
+
+/// 卡片顶边积雪（冬季特别版）：竖屏分栏大卡片（账号/资料库/
+/// 我喜欢的音乐等）和播放条顶边，飘雪里只有一部分落在上面
+/// 停留，不是全落。每粒雪有自己的「停留 → 慢慢化掉 → 空
+/// 一会儿 → 新雪落下」周期，相位按 seed 错开，任一时刻只
+/// 有一部分在化，不会整排一起消失、也不会越积越多卡死。
+/// 纯展示不拦触摸；冬季总开关关着就不积。
+struct SettledSnowView: View {
+    let seed: String
+    var baseCount: Int = 18
+    /// ForEach 首行专用：只有第一行积雪，其余行不积。
+    var enabled: Bool = true
+
+    @ObservedObject private var settings = SettingsManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct Flake {
+        let xFraction: Double
+        let yJitter: Double
+        let diameter: Double
+        let baseAlpha: Double
+        let period: Double
+        let phase: Double
+    }
+
+    private var flakes: [Flake] {
+        var state: UInt64 = 1469598103934665603
+        for byte in seed.utf8 {
+            state = (state ^ UInt64(byte)) &* 1099511628211
+        }
+        func next() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double(state >> 33) / Double(1 << 31)
+        }
+        let count = min(40, max(6, Int((Double(baseCount)
+            * settings.winterSnowfallCount).rounded())))
+        return (0..<count).map { _ in
+            let period = 18 + next() * 14
+            return Flake(
+                xFraction: 0.03 + next() * 0.94,
+                yJitter: -1.5 + next() * 3,
+                diameter: 2 + next() * 2.6,
+                baseAlpha: 0.45 + next() * 0.5,
+                period: period,
+                phase: next() * period
+            )
+        }
+    }
+
+    private func meltFactor(_ flake: Flake, at t: Double) -> Double {
+        guard !reduceMotion else { return 1 }
+        let u = (t + flake.phase).truncatingRemainder(dividingBy: flake.period)
+            / flake.period
+        switch u {
+        case ..<0.52: return 1
+        case ..<0.78: return 1 - (u - 0.52) / 0.26
+        case ..<0.9: return 0
+        default: return (u - 0.9) / 0.1
+        }
+    }
+
+    var body: some View {
+        if enabled && settings.winterSnowfall {
+            GeometryReader { geo in
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate
+                    ZStack {
+                        ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
+                            let alpha = flake.baseAlpha * meltFactor(flake, at: t)
+                            if alpha > 0.01 {
+                                Circle()
+                                    .fill(Color.white.opacity(alpha))
+                                    .frame(
+                                        width: flake.diameter
+                                            * settings.winterSnowfallSize,
+                                        height: flake.diameter
+                                            * settings.winterSnowfallSize
+                                    )
+                                    .position(
+                                        x: flake.xFraction * geo.size.width,
+                                        y: 2 + flake.yJitter
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 8)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+extension View {
+    /// 在视图顶边叠一层积雪（冬季特别版）。
+    func settledSnow(seed: String, baseCount: Int = 18,
+                     enabled: Bool = true) -> some View {
+        overlay(alignment: .top) {
+            SettledSnowView(seed: seed, baseCount: baseCount, enabled: enabled)
+                .offset(y: -3)
+        }
+    }
+}

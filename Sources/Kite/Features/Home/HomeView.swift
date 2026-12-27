@@ -176,6 +176,7 @@ struct HomeView: View {
                         in: RoundedRectangle(cornerRadius: Theme.Radius.large,
                                              style: .continuous))
             .contentShape(Rectangle())
+            .settledSnow(seed: "home-platform-\(destination)", baseCount: 8)
         }
         .buttonStyle(.plain)
     }
@@ -529,6 +530,7 @@ struct CoverCardBody: View {
                             .padding(6)
                     }
                 }
+                .settledSnow(seed: "cover-card-\(title)", baseCount: 8)
                 .overlay(alignment: .bottomLeading) {
                     if let onPlay {
                         PlayOverlayButton(visible: isHovering, action: onPlay)

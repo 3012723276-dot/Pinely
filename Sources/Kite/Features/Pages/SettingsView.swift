@@ -57,6 +57,7 @@ struct SettingsView: View {
                     }
                 ))
                     .tint(.green)
+                .settledSnow(seed: "settingsview-1")
                 // 冬季下雪关时整栏收起，只留上面的冬季开关；
                 // 横屏封面流开关同时被关（SettingsManager 里
                 // 连带关闭），三个数值调节也不再显示。重新
@@ -84,6 +85,7 @@ struct SettingsView: View {
             Section("播放") {
                 Toggle("灰色歌曲解锁", isOn: $settings.enableUnblock)
                     .tint(.green)
+                .settledSnow(seed: "settingsview-2")
                 Text("无版权或下架歌曲将从已启用音源中匹配播放")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -120,6 +122,7 @@ struct SettingsView: View {
                     } label: {
                         Label("查看音源", systemImage: "waveform")
                     }
+                    .settledSnow(seed: "settingsview-3")
                 } header: {
                     Text("音源")
                 }
@@ -133,6 +136,7 @@ struct SettingsView: View {
                     }
                 }
                 .tint(.secondary)
+                .settledSnow(seed: "settingsview-4")
                 #if os(macOS)
                 // macOS only renders two now-playing layouts — 黑胶 and the
                 // regular page; the iOS 沉浸/简洁 options all fall back to the
@@ -241,6 +245,7 @@ struct SettingsView: View {
                 NavigationLink(value: SettingsPage.storage) {
                     Label("存储空间", systemImage: "internaldrive")
                 }
+                .settledSnow(seed: "settingsview-5")
             }
 
             #if os(macOS)
@@ -248,6 +253,7 @@ struct SettingsView: View {
                 NavigationLink(value: SettingsPage.shortcuts) {
                     Label("快捷键", systemImage: "keyboard")
                 }
+                .settledSnow(seed: "settingsview-6")
             }
             #endif
 
@@ -257,6 +263,7 @@ struct SettingsView: View {
             Section("更新") {
                 Toggle("启动时自动检查更新", isOn: $settings.autoCheckUpdates)
                     .tint(.green)
+                .settledSnow(seed: "settingsview-7")
                 Text("关闭后启动不再自动弹出更新提示，仍可手动检查更新")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -269,6 +276,7 @@ struct SettingsView: View {
                 } label: {
                     Label("新手引导", systemImage: "hand.wave")
                 }
+                .settledSnow(seed: "settingsview-8")
                 NavigationLink {
                     PluginsView()
                 } label: {
@@ -284,6 +292,7 @@ struct SettingsView: View {
 
             Section("关于") {
                 LabeledContent("Pinely", value: appVersion)
+                .settledSnow(seed: "settingsview-9")
                 #if os(iOS)
                 NavigationLink {
                     AboutView()
@@ -340,6 +349,7 @@ struct SettingsView: View {
                         Platform.copyToPasteboard(string: "t.me/Kite_090127")
                     }
                 }
+                .settledSnow(seed: "settingsview-10")
                 Button {
                     if let url = URL(string: "https://x.com/kite_090127?s=11") {
                         openURL(url)

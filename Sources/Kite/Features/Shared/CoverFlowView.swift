@@ -94,6 +94,8 @@ struct CoverFlowView: View {
 
     @Environment(\.openDestination) private var openDestination
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // 冬季特别版封面顶积雪的开关/大小/数量（与全屏雪同一套设置）。
+    @ObservedObject private var settings = SettingsManager.shared
     @State private var position: Double = 0
     @State private var dragStartPosition: Double?
     @State private var lastHapticIndex = 0
@@ -136,6 +138,22 @@ struct CoverFlowView: View {
         VStack(spacing: 4) {
             VStack(spacing: 2) {
                 artwork(item, size: size)
+                    .overlay(alignment: .top) {
+                        // 冬季特别版：飘雪里只有一部分落在封面顶
+                        // 停留成积雪（不是全落），积雪还会随时间
+                        // 慢慢化掉一部分、再有新的落下补上。
+                        // 总开关或封面流开关关着就不积。
+                        if settings.winterSnowfall
+                            && settings.winterSnowfallCoverFlow {
+                            SettledCoverSnowView(
+                                seed: item.id,
+                                width: size,
+                                sizeScale: settings.winterSnowfallSize,
+                                countScale: settings.winterSnowfallCount,
+                                animated: !reduceMotion
+                            )
+                        }
+                    }
                 // Floor reflection: flipped copy fading out under the cover.
                 artwork(item, size: size)
                     .scaleEffect(x: 1, y: -1)
@@ -249,6 +267,97 @@ struct CoverFlowView: View {
         guard force || index != lastHapticIndex else { return }
         lastHapticIndex = index
         UISelectionFeedbackGenerator().selectionChanged()
+    }
+}
+
+/// 封面顶积雪（冬季特别版）：稀疏小雪点停在封面顶边，不是
+/// 飘的雪全落上去——只有一小部分停留。每粒雪有自己的
+/// 「停留 → 慢慢化掉 → 空一会儿 → 新雪落下」周期，周期和
+/// 相位按封面 id 种子错开，所以任一时刻都只有一部分在化、
+/// 一部分还在，不会整排一起消失。位置/大小由种子决定，
+/// 拖动封面流时积雪跟着封面走、不乱跳。纯展示不拦触摸。
+private struct SettledCoverSnowView: View {
+    let seed: String
+    let width: CGFloat
+    let sizeScale: Double
+    let countScale: Double
+    let animated: Bool
+
+    private struct Flake {
+        let xFraction: Double   // 0–1，沿封面顶边
+        let yJitter: Double     // pt，顶边上下微错
+        let diameter: Double    // pt（未乘大小倍率）
+        let baseAlpha: Double
+        let period: Double      // 秒，一轮停留+化掉
+        let phase: Double       // 秒，相位错开
+    }
+
+    private var flakes: [Flake] {
+        // FNV-1a 种子 + LCG：同一封面每次算出来一模一样。
+        var state: UInt64 = 1469598103934665603
+        for byte in seed.utf8 {
+            state = (state ^ UInt64(byte)) &* 1099511628211
+        }
+        func next() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double(state >> 33) / Double(1 << 31)
+        }
+        // 基础约 12 粒（稀疏），数量倍率缩放，钳 4–26 粒。
+        let count = min(26, max(4, Int((12 * countScale).rounded())))
+        return (0..<count).map { _ in
+            let period = 18 + next() * 14          // 18–32 秒一轮
+            return Flake(
+                xFraction: 0.04 + next() * 0.92,
+                yJitter: -1.5 + next() * 3,
+                diameter: 2 + next() * 2.6,
+                baseAlpha: 0.45 + next() * 0.5,
+                period: period,
+                phase: next() * period
+            )
+        }
+    }
+
+    /// 一粒雪在时刻 t 的透明度倍率：前段停留，中段慢慢化
+    /// 到没，空一小段，再慢慢有新雪落下补回。
+    private func meltFactor(_ flake: Flake, at t: Double) -> Double {
+        guard animated else { return 1 }
+        let u = (t + flake.phase).truncatingRemainder(dividingBy: flake.period)
+            / flake.period
+        switch u {
+        case ..<0.52: return 1
+        case ..<0.78: return 1 - (u - 0.52) / 0.26   // 慢慢化掉
+        case ..<0.9: return 0                        // 化没了，空着
+        default: return (u - 0.9) / 0.1              // 新雪落下
+        }
+    }
+
+    var body: some View {
+        // 1 秒刷新一次足够：化雪是慢动作，不用逐帧。
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            ZStack {
+                ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
+                    let alpha = flake.baseAlpha * meltFactor(flake, at: t)
+                    if alpha > 0.01 {
+                        Circle()
+                            .fill(Color.white.opacity(alpha))
+                            .frame(
+                                width: flake.diameter * sizeScale,
+                                height: flake.diameter * sizeScale
+                            )
+                            .offset(
+                                x: (flake.xFraction - 0.5) * width * 0.94,
+                                // -4 把雪点中心对到封面顶边上，
+                                // 半粒露在封面外、像落在顶上。
+                                y: flake.yJitter - 4
+                            )
+                    }
+                }
+            }
+            .frame(width: width, height: 8)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

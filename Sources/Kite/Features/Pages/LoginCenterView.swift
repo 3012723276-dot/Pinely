@@ -24,6 +24,7 @@ struct LoginCenterView: View {
                             title: "网易云音乐",
                             subtitle: neteaseSubtitle)
                     }
+                    .settledSnow(seed: "logincenterview-1")
                     NavigationLink {
                         QQQRLoginView()
                     } label: {

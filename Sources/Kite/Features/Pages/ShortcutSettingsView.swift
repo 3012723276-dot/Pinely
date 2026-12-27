@@ -52,6 +52,7 @@ struct ShortcutSettingsView: View {
                         } catch { ToastCenter.shared.show(error.localizedDescription) }
                     }
                     .foregroundColor(.red)
+                    .settledSnow(seed: "shortcutsettingsview-2")
                 }
             }
             .formStyle(.grouped)

@@ -18,6 +18,8 @@ struct AudioSourcesView: View {
             Section {
                 ForEach(settings.audioSourceOrder, id: \.self) { token in
                     row(for: token)
+                        .settledSnow(seed: "audio-sources",
+                                     enabled: token == settings.audioSourceOrder.first)
                 }
                 .onMove { offsets, destination in
                     settings.audioSourceOrder.move(

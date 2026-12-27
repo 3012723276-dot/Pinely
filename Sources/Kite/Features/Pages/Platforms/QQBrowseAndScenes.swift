@@ -42,6 +42,7 @@ struct QQMusicBrowseView: View {
             .background(.primary.opacity(0.05),
                         in: RoundedRectangle(cornerRadius: Theme.Radius.standard,
                                              style: .continuous))
+            .settledSnow(seed: "qq-search", baseCount: 14)
             .padding(.horizontal, Theme.Layout.contentInset)
 
             if !searchResults.isEmpty {
@@ -128,6 +129,7 @@ struct QQMusicBrowseView: View {
                                             cornerRadius: Theme.Radius.large,
                                             style: .continuous))
                             .contentShape(Rectangle())
+                            .settledSnow(seed: "qq-toplist-\(toplist.id)", baseCount: 14)
                         }
                         .buttonStyle(.plain)
                     }
@@ -231,6 +233,7 @@ struct QishuiScenesView: View {
                                             cornerRadius: Theme.Radius.large,
                                             style: .continuous))
                             .contentShape(Rectangle())
+                            .settledSnow(seed: "qishui-scene-\(scene.id)", baseCount: 8)
                         }
                         .buttonStyle(.plain)
                     }

@@ -126,6 +126,7 @@ struct LibraryView: View {
                                 .foregroundStyle(Theme.favoriteRed)
                         }
                     }
+                    .settledSnow(seed: "libraryview-1")
                     #if os(iOS)
                     NavigationLink(value: Destination.localPlaylists) {
                         Label {
@@ -190,6 +191,7 @@ struct LibraryView: View {
                         }
                         .padding(.vertical, 6)
                     }
+                    .settledSnow(seed: "libraryview-2")
                 }
             }
 
@@ -202,6 +204,8 @@ struct LibraryView: View {
                     #if os(iOS)
                     ForEach(localPlaylists.playlists) { playlist in
                         localPlaylistRow(playlist)
+                            .settledSnow(seed: "library-created",
+                                         enabled: playlist.id == localPlaylists.playlists.first?.id)
                     }
                     #endif
                     ForEach(account.createdPlaylists) { playlist in
@@ -222,6 +226,8 @@ struct LibraryView: View {
                 Section("收藏的歌单") {
                     ForEach(account.subscribedPlaylists) { playlist in
                         playlistRow(playlist)
+                            .settledSnow(seed: "library-subscribed",
+                                         enabled: playlist.id == account.subscribedPlaylists.first?.id)
                     }
                 }
             }
@@ -236,6 +242,7 @@ struct LibraryView: View {
                                 .foregroundStyle(rowIconColor)
                         }
                 }
+                .settledSnow(seed: "libraryview-5")
                 NavigationLink(value: Destination.localMusic) {
                     Label {
                             Text("本地音乐")
@@ -285,6 +292,7 @@ struct LibraryView: View {
                                 .foregroundStyle(rowIconColor)
                         }
                 }
+                .settledSnow(seed: "libraryview-6")
                 NavigationLink(value: Destination.downloadTasks) {
                     Label {
                             Text("下载任务")

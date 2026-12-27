@@ -686,6 +686,7 @@ struct PlatformPlaylistView: View {
                                     top: 12, leading: 16,
                                     bottom: 8, trailing: 16))
                                 .listRowSeparator(.hidden)
+                            .settledSnow(seed: "platformviews-1")
                         }
                         if isFiltering {
                             Section {
@@ -693,6 +694,7 @@ struct PlatformPlaylistView: View {
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .listRowSeparator(.hidden)
+                                .settledSnow(seed: "platformviews-2")
                                 if filteredTracks.isEmpty {
                                     EmptyStateView(
                                         icon: "magnifyingglass",
@@ -1016,6 +1018,7 @@ struct CrossPlatformFavoritesView: View {
                             Label("播放全部", systemImage: "play.fill")
                                 .foregroundStyle(Theme.updateBlue)
                         }
+                        .settledSnow(seed: "platformviews-5")
                     }
                     Section {
                         ForEach(store.favorites) { ref in
@@ -1113,6 +1116,7 @@ struct PlatformArtistView: View {
                                 top: 12, leading: 16,
                                 bottom: 8, trailing: 16))
                             .listRowSeparator(.hidden)
+                        .settledSnow(seed: "platformviews-8")
                     }
                     Section {
                         ForEach(tracks) { ref in
