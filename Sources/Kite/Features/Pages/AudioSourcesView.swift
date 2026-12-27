@@ -12,32 +12,55 @@ import SwiftUI
 struct AudioSourcesView: View {
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var pluginManager = PluginManager.shared
+    /// Local mirror of the order while this page is open.
+    /// Dragging directly against the @Published array on
+    /// the shared SettingsManager rebounded sometimes:
+    /// any publish from that big object (or the settled
+    /// snow's 1-second TimelineView on the first row)
+    /// re-rendered the Form mid-drag and the row snapped
+    /// back to its old place without saving. The drag
+    /// now moves this local copy first, then persists
+    /// the finished order to Settings in one write.
+    @State private var order: [String] = []
 
     var body: some View {
         Form {
             Section {
-                ForEach(settings.audioSourceOrder, id: \.self) { token in
+                ForEach(order, id: \.self) { token in
                     row(for: token)
+                        .moveDisabled(false)
+                        // Static snow here: the melting
+                        // TimelineView ticking every second
+                        // on a movable row interrupts the
+                        // drag reorder (row rebounds).
                         .settledSnow(seed: "audio-sources",
-                                     enabled: token == settings.audioSourceOrder.first)
+                                     enabled: token == order.first,
+                                     animated: false)
                 }
                 .onMove { offsets, destination in
-                    settings.audioSourceOrder.move(
+                    var newOrder = order
+                    newOrder.move(
                         fromOffsets: offsets,
                         toOffset: destination)
+                    order = newOrder
+                    settings.audioSourceOrder = newOrder
                 }
                 Text("QQ音乐、汽水音乐与 pyncmd 音源固定开启、不能关，但可以排序；取链失败时按上面排的顺序依次找替代链接")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .moveDisabled(true)
                 Text("pyncmd 是补网易云会员歌曲的：没开通网易云会员时靠它才能听会员歌，所以锁定开启、不能关")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .moveDisabled(true)
                 Text("导入的插件音源会自动同步到这里，可以开关和排序")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .moveDisabled(true)
                 Text("因版权问题，部分歌曲目前暂不支持播放，建议从云端导入")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .moveDisabled(true)
             } header: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("音源")
@@ -50,6 +73,16 @@ struct AudioSourcesView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("查看音源")
+        .onAppear { order = settings.audioSourceOrder }
+        .onChange(of: settings.audioSourceOrder) { newValue in
+            // Adopt outside changes (plugin installed or
+            // removed syncing the list); our own drag
+            // writes the same set, so it is ignored here
+            // and cannot snap the rows back.
+            if Set(newValue) != Set(order) {
+                order = newValue
+            }
+        }
         #if os(iOS)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -83,11 +116,26 @@ struct AudioSourcesView: View {
         } else if token.hasPrefix("builtin:"),
                   let source = AudioSourceID(
                     rawValue: String(token.dropFirst("builtin:".count))) {
-            // Locked sources: always on, switch disabled,
-            // but the row still moves in the order.
-            Toggle(source.displayName, isOn: .constant(true))
-                .tint(.green)
-                .disabled(true)
+            // Locked sources: always on, but the row
+            // still moves in the order. A disabled
+            // Toggle also killed the row's drag, so
+            // locked sources rebounded when dragged;
+            // draw the dimmed switch instead and leave
+            // the row itself fully interactive.
+            HStack {
+                Text(source.displayName)
+                Spacer()
+                ZStack(alignment: .trailing) {
+                    Capsule()
+                        .fill(Color.green.opacity(0.55))
+                        .frame(width: 51, height: 31)
+                    Circle()
+                        .fill(Color(white: 0.75))
+                        .frame(width: 27, height: 27)
+                        .padding(.trailing, 2)
+                }
+                .accessibilityHidden(true)
+            }
         } else if token.hasPrefix("plugin:"),
                   let plugin = pluginManager.plugin(
                     id: String(token.dropFirst("plugin:".count))) {

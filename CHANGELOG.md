@@ -22,6 +22,7 @@
 ·Fixed local playlists not staying at the top.
 ·Fixed tapping artwork not opening the album in portrait.
 ·Fixed occasional silent playback in the background.
+·Fixed audio source drag sorting sometimes snapping back and not saving.
 ·Fixed some known issues.
 
 ### **Improved**
@@ -47,6 +48,7 @@ The above is only an introduction to the general content of this update. Please 
 ·修复本地歌单没有常驻置顶的问题。
 ·修复竖屏播放页点击封面打不开专辑的问题。
 ·修复后台听歌偶尔没声音的问题。
+·修复查看音源拖动排序有时候会回到原本顺序的问题。
 ·解决了一些已知问题。
 
 ### **改进**

@@ -148,6 +148,11 @@ struct SettledSnowView: View {
     var baseCount: Int = 18
     /// ForEach 首行专用：只有第一行积雪，其余行不积。
     var enabled: Bool = true
+    /// false = static snow, no 1-second TimelineView.
+    /// For movable List rows （查看音源）: the periodic
+    /// re-render interrupted drag reorder and the row
+    /// rebounded to its old place.
+    var animated: Bool = true
 
     @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -197,30 +202,41 @@ struct SettledSnowView: View {
         }
     }
 
+    @ViewBuilder
+    private func flakesView(width: CGFloat, at t: Double) -> some View {
+        ZStack {
+            ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
+                let alpha = flake.baseAlpha * meltFactor(flake, at: t)
+                if alpha > 0.01 {
+                    Circle()
+                        .fill(Color.white.opacity(alpha))
+                        .frame(
+                            width: flake.diameter
+                                * settings.winterSnowfallSize,
+                            height: flake.diameter
+                                * settings.winterSnowfallSize
+                        )
+                        .position(
+                            x: flake.xFraction * width,
+                            y: 2 + flake.yJitter
+                        )
+                }
+            }
+        }
+    }
+
     var body: some View {
         if enabled && settings.winterSnowfall {
             GeometryReader { geo in
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let t = context.date.timeIntervalSinceReferenceDate
-                    ZStack {
-                        ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
-                            let alpha = flake.baseAlpha * meltFactor(flake, at: t)
-                            if alpha > 0.01 {
-                                Circle()
-                                    .fill(Color.white.opacity(alpha))
-                                    .frame(
-                                        width: flake.diameter
-                                            * settings.winterSnowfallSize,
-                                        height: flake.diameter
-                                            * settings.winterSnowfallSize
-                                    )
-                                    .position(
-                                        x: flake.xFraction * geo.size.width,
-                                        y: 2 + flake.yJitter
-                                    )
-                            }
-                        }
+                if animated {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        flakesView(
+                            width: geo.size.width,
+                            at: context.date.timeIntervalSinceReferenceDate)
                     }
+                } else {
+                    // Fixed phase: partial snow, no ticking.
+                    flakesView(width: geo.size.width, at: 0)
                 }
             }
             .frame(height: 8)
@@ -233,9 +249,11 @@ struct SettledSnowView: View {
 extension View {
     /// 在视图顶边叠一层积雪（冬季特别版）。
     func settledSnow(seed: String, baseCount: Int = 18,
-                     enabled: Bool = true) -> some View {
+                     enabled: Bool = true,
+                     animated: Bool = true) -> some View {
         overlay(alignment: .top) {
-            SettledSnowView(seed: seed, baseCount: baseCount, enabled: enabled)
+            SettledSnowView(seed: seed, baseCount: baseCount,
+                            enabled: enabled, animated: animated)
                 .offset(y: -3)
         }
     }

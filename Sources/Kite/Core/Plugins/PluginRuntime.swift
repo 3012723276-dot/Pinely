@@ -69,6 +69,10 @@ final class PluginRuntime: @unchecked Sendable {
         var loadError: String?
         var loaded = false
         var isLoading = false
+        /// Live JS timers (setTimeout/setInterval), keyed by timer id.
+        /// Only touched on `queue`.
+        var timers: [Int: DispatchWorkItem] = [:]
+        var nextTimerID = 1
 
         init(plugin: InstalledPlugin) { self.plugin = plugin }
     }
@@ -84,8 +88,17 @@ final class PluginRuntime: @unchecked Sendable {
     /// Drops a plugin's context (install/update/disable/delete/timeout).
     func invalidate(pluginID: String) {
         lock.lock()
+        let session = sessions[pluginID]
         sessions[pluginID] = nil
         lock.unlock()
+        // Cancel pending timers so they cannot keep the dropped
+        // context (or an interval) alive after invalidation.
+        if let session {
+            session.queue.async {
+                for item in session.timers.values { item.cancel() }
+                session.timers.removeAll()
+            }
+        }
     }
 
     // MARK: - Public entry points
@@ -265,11 +278,35 @@ final class PluginRuntime: @unchecked Sendable {
             Insecure.MD5.hash(data: Data(input.utf8))
                 .map { String(format: "%02x", $0) }.joined()
         }
+        // JavaScriptCore has no timers; lx scripts use setTimeout for
+        // request races/retries, so the host provides them (the prelude
+        // wraps these as the global setTimeout/setInterval/clear*).
+        let setTimeoutBlock: @convention(block) (JSValue, Double) -> Int =
+            { [weak self, weak session] callback, delayMS in
+                guard let self, let session else { return 0 }
+                return self.scheduleTimer(session: session, callback: callback,
+                                          delayMS: delayMS, repeats: false)
+            }
+        let setIntervalBlock: @convention(block) (JSValue, Double) -> Int =
+            { [weak self, weak session] callback, delayMS in
+                guard let self, let session else { return 0 }
+                return self.scheduleTimer(session: session, callback: callback,
+                                          delayMS: delayMS, repeats: true)
+            }
+        let clearTimerBlock: @convention(block) (Int) -> Void =
+            { [weak session] timerID in
+                guard let session else { return }
+                session.timers[timerID]?.cancel()
+                session.timers[timerID] = nil
+            }
 
         let kite = JSValue(newObjectIn: context)!
         kite.setObject(logBlock, forKeyedSubscript: "log" as NSString)
         kite.setObject(registerBlock, forKeyedSubscript: "register" as NSString)
         kite.setObject(fetchBlock, forKeyedSubscript: "fetch" as NSString)
+        kite.setObject(setTimeoutBlock, forKeyedSubscript: "__setTimeout" as NSString)
+        kite.setObject(setIntervalBlock, forKeyedSubscript: "__setInterval" as NSString)
+        kite.setObject(clearTimerBlock, forKeyedSubscript: "__clearTimer" as NSString)
         context.setObject(kite, forKeyedSubscript: "kite" as NSString)
 
         let lx = JSValue(newObjectIn: context)!
@@ -280,6 +317,36 @@ final class PluginRuntime: @unchecked Sendable {
         context.setObject(lx, forKeyedSubscript: "lx" as NSString)
     }
 
+    /// Schedules a JS timer callback on the session queue (the only
+    /// queue allowed to touch the context). Called from JS, so already
+    /// on that queue. Delays are clamped so a script cannot park a
+    /// timer (and the context it retains) forever or spin an interval.
+    private func scheduleTimer(session: Session, callback: JSValue,
+                               delayMS: Double, repeats: Bool) -> Int {
+        let timerID = session.nextTimerID
+        session.nextTimerID += 1
+        let clampedMS = min(max(delayMS.isFinite ? delayMS : 0, repeats ? 10 : 0), 120_000)
+        func arm() {
+            let item = DispatchWorkItem { [weak session] in
+                guard let session else { return }
+                if repeats {
+                    // Cleared (or invalidated) while queued: stay dead.
+                    guard session.timers[timerID] != nil else { return }
+                    _ = callback.call(withArguments: [])
+                    // The callback may have cleared itself.
+                    if session.timers[timerID] != nil { arm() }
+                } else {
+                    session.timers[timerID] = nil
+                    _ = callback.call(withArguments: [])
+                }
+            }
+            session.timers[timerID] = item
+            session.queue.asyncAfter(deadline: .now() + clampedMS / 1000, execute: item)
+        }
+        arm()
+        return timerID
+    }
+
     /// JS prelude: console forwarding, lx constants and the small
     /// `lx.utils.buffer` surface custom-source scripts commonly use.
     private static let prelude = """
@@ -288,6 +355,15 @@ final class PluginRuntime: @unchecked Sendable {
       warn: (...a) => kite.log('warning', a.map(String).join(' ')),
       error: (...a) => kite.log('error', a.map(String).join(' ')),
     };
+    globalThis.setTimeout = (callback, delay, ...args) =>
+      kite.__setTimeout(() => callback(...args), Number(delay) || 0);
+    globalThis.setInterval = (callback, delay, ...args) =>
+      kite.__setInterval(() => callback(...args), Number(delay) || 0);
+    globalThis.clearTimeout = (id) => kite.__clearTimer(Number(id) || 0);
+    globalThis.clearInterval = (id) => kite.__clearTimer(Number(id) || 0);
+    globalThis.setImmediate = (callback, ...args) =>
+      kite.__setTimeout(() => callback(...args), 0);
+    globalThis.clearImmediate = (id) => kite.__clearTimer(Number(id) || 0);
     lx.EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' };
     lx.version = '2.0.0';
     lx.env = 'mobile';
@@ -332,6 +408,18 @@ final class PluginRuntime: @unchecked Sendable {
           },
         };
       }
+      // JavaScriptCore lacks atob/btoa too; scripts use them for
+      // base64 of binary strings.
+      globalThis.btoa = (text) => {
+        const bytes = Array.from(String(text), ch => {
+          const code = ch.charCodeAt(0);
+          if (code > 255) throw new Error('btoa: character out of range');
+          return code;
+        });
+        return bytesToBase64(bytes);
+      };
+      globalThis.atob = (text) =>
+        String.fromCharCode(...base64ToBytes(text));
       lx.utils = {
         buffer: {
           from(input, encoding) {
