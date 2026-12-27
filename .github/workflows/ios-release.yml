@@ -67,6 +67,7 @@ jobs:
           cp -R "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app" \
             "$RUNNER_TEMP/payload/Payload/"
           (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Kite-iOS-$VERSION.ipa" Payload)
+          cp "dist/Kite-iOS-$VERSION.ipa" "dist/Kite-iOS-$VERSION.tipa"
           ls -lh dist/
 
       - name: Generate AltStore source
@@ -87,7 +88,9 @@ jobs:
             --target "${{ github.sha }}" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             "dist/Kite-iOS-$VERSION.ipa" \
+            "dist/Kite-iOS-$VERSION.tipa" \
             dist/altstore.json \
           || gh release upload "v$VERSION" \
             "dist/Kite-iOS-$VERSION.ipa" \
+            "dist/Kite-iOS-$VERSION.tipa" \
             dist/altstore.json
