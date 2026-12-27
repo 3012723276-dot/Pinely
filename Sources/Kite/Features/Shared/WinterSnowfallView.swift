@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 #endif
 
-/// 冬季特别版：持续满屏下雪。纯展示层，不拦截触摸。
-/// iOS 走 CAEmitterLayer GPU 粒子：满屏够量（约 400+ 片同屏），
+/// 冬季特别版：持续下雪。纯展示层，不拦截触摸。
+/// iOS 走 CAEmitterLayer GPU 粒子：小细雪（小圆点、稀疏，约 70 片同屏），
 /// 不占主线程逐帧绘制，滑动/播放时不卡。减少动态效果时静止。
 struct WinterSnowfallView: View {
     /// 雪花大小/数量/速度倍率（设置里调，1.0 默认）。
@@ -16,16 +16,6 @@ struct WinterSnowfallView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.75, green: 0.86, blue: 1.0).opacity(0.14),
-                    .clear,
-                    .clear,
-                    Color(red: 0.75, green: 0.86, blue: 1.0).opacity(0.10),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
             #if os(iOS)
             if !reduceMotion {
                 SnowEmitterView(size: size, count: count, speed: speed)
@@ -79,9 +69,10 @@ private final class SnowEmitterUIView: UIView {
         if let applied, applied == (size, count, speed) { return }
         let first = applied == nil
         applied = (size, count, speed)
-        configure(farLayer, birthRate: 55, velocity: 42, scale: 0.55, alpha: 0.55,
+        // 小细雪：远层约 1.3–2.6pt、近层约 2.3–4.9pt 小圆点，稀疏不糊屏。
+        configure(farLayer, birthRate: 5, velocity: 30, scale: 0.32, alpha: 0.5,
                   size: size, count: count, speed: speed, prewarm: first)
-        configure(nearLayer, birthRate: 45, velocity: 78, scale: 1.0, alpha: 0.95,
+        configure(nearLayer, birthRate: 3, velocity: 48, scale: 0.6, alpha: 0.85,
                   size: size, count: count, speed: speed, prewarm: first)
     }
 
@@ -109,30 +100,30 @@ private final class SnowEmitterUIView: UIView {
         emitter.emitterMode = .surface
         emitter.renderMode = .unordered
         if prewarm {
-            emitter.beginTime = CACurrentMediaTime() - 20 // 预热：进页面即满屏，不从空开始
+            emitter.beginTime = CACurrentMediaTime() - 16 // 预热：进页面即有雪，不从空开始
         }
 
         let cell = CAEmitterCell()
         cell.contents = Self.flakeImage.cgImage
         cell.birthRate = birthRate * Float(count * speed)
-        cell.lifetime = Float(16 / speed)
-        cell.lifetimeRange = Float(5 / speed)
+        cell.lifetime = Float(14 / speed)
+        cell.lifetimeRange = Float(4 / speed)
         cell.velocity = velocity * CGFloat(speed)
-        cell.velocityRange = velocity * CGFloat(speed) * 0.45
+        cell.velocityRange = velocity * CGFloat(speed) * 0.35
         cell.emissionLongitude = .pi / 2 // 向下
-        cell.emissionRange = 0.35
-        cell.yAcceleration = 6 * CGFloat(speed)
-        cell.xAcceleration = 4
+        cell.emissionRange = 0.18
+        cell.yAcceleration = 2 * CGFloat(speed)
+        cell.xAcceleration = 1.5
         cell.scale = scale * CGFloat(size)
-        cell.scaleRange = scale * CGFloat(size) * 0.55
-        cell.alphaRange = 0.35
+        cell.scaleRange = scale * CGFloat(size) * 0.35
+        cell.alphaRange = 0.25
         cell.color = UIColor.white.withAlphaComponent(CGFloat(alpha)).cgColor
         cell.spinRange = 1.2
         emitter.emitterCells = [cell]
     }
 
     private static let flakeImage: UIImage = {
-        let size = CGSize(width: 10, height: 10)
+        let size = CGSize(width: 6, height: 6)
         return UIGraphicsImageRenderer(size: size).image { ctx in
             UIColor.white.setFill()
             ctx.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
