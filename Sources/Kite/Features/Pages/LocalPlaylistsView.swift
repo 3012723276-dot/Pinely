@@ -929,6 +929,7 @@ struct LocalPlaylistDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func entryList(_ playlist: LocalAggregatePlaylist) -> some View {
         let entries = filteredEntries(playlist)
                 List {
