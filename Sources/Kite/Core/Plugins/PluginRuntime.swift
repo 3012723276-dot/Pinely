@@ -134,8 +134,16 @@ final class PluginRuntime: @unchecked Sendable {
                 }
                 urlString = result.url
             }
-            guard let url = URL(string: urlString),
-                  url.scheme?.lowercased() == "https" else {
+            // Plugins routinely return plain-http CDN links (NetEase
+            // m801.music.126.net etc.); upgrade to https like the
+            // first-party clients do instead of rejecting the result.
+            var components = URLComponents(
+                string: urlString.trimmingCharacters(in: .whitespacesAndNewlines))
+            if components?.scheme?.lowercased() == "http" {
+                components?.scheme = "https"
+            }
+            guard let url = components?.url,
+                  url.scheme?.lowercased() == "https", url.host != nil else {
                 throw RuntimeError.invalidResult
             }
             return PluginResolvedSource(
