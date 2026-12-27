@@ -272,6 +272,11 @@ struct SettingsView: View {
                 } label: {
                     Label("运行日志", systemImage: "list.bullet.rectangle")
                 }
+                NavigationLink {
+                    ChangelogView()
+                } label: {
+                    Label("更新日志", systemImage: "doc.text")
+                }
                 #endif
                 #if os(iOS)
                 Button {

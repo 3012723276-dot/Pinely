@@ -2,6 +2,7 @@
 import Combine
 import AVFoundation
 import Foundation
+import UIKit
 
 enum RepeatMode: String, CaseIterable {
     case off, all, one
@@ -299,14 +300,53 @@ final class PlayerService: ObservableObject {
                 else { return }
                 if reason == .oldDeviceUnavailable, self.isPlaying {
                     self.pause()
-                } else if reason == .newDeviceAvailable, self.isPlaying {
+                } else if self.isPlaying, self.engine.rate == 0,
+                          reason == .newDeviceAvailable
+                            || reason == .categoryChange
+                            || reason == .override
+                            || reason == .wakeFromSleep {
                     // Beta22 后台没声：切后台/换输出后会话可能
                     // 已被系统停掉，isPlaying 还是 true 但没声。
+                    // rate==0 才动手，避免自己 setCategory 触发
+                    // categoryChange 又回来重激活打转。
                     Self.activateAudioSession()
-                    self.engine.play()
+                    self.engine.playImmediately(atRate: 1)
                 }
             }
         }
+        // 媒体服务被系统重置（偶发，后台更容易撞上）：会话和
+        // AVPlayer 一起失效，item 还在、界面播放中，就是没声，
+        // play() 也救不回来，必须重激活会话并重装当前曲。
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                RunLogStore.shared.log(
+                    "媒体服务被系统重置，重激活音频会话",
+                    level: .warning, category: "player")
+                Self.activateAudioSession()
+                if self.isPlaying, let track = self.currentTrack {
+                    self.startPlaying(track, resumeAt: self.progress)
+                }
+            }
+        }
+        // 回前台发现播放中却没声（后台被抢会话/打断恢复失败
+        // 漏掉的那种），立刻重激活续播，别等用户自己切歌。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPlaying,
+                      self.engine.currentItem != nil,
+                      self.engine.rate == 0 else { return }
+                Self.activateAudioSession()
+                self.engine.playImmediately(atRate: 1)
+            }
+        }
+        startSilenceWatchdog()
         #endif
 
         timeObserver = engine.addPeriodicTimeObserver(
@@ -361,22 +401,93 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    /// 静音看门狗状态：上次播放进度真正往前走的时刻。
+    private var lastProgressAdvanceAt = Date()
+    private var lastObservedPlaybackTime: TimeInterval = -1
+    private var silenceWatchdog: Timer?
+    private var lastWatchdogNudgeAt = Date.distantPast
+    /// 看门狗重装当前曲只许一次（按曲目+位置记），免得慢网
+    /// 缓冲时反复重装越装越慢。
+    private var watchdogReloadKey: String?
 
     /// Beta22 后台没声：会话只在 init 激活过一次。切后台、
     /// 来电/语音打断、别的 App 抢会话之后，AVAudioSession
     /// 可能已 inactive，engine.play() 照样调用、界面显示
     /// 播放中，就是没声音。每次真正出声前都重新激活。
-    static func activateAudioSession() {
+    @discardableResult
+    static func activateAudioSession() -> Bool {
         do {
             try AVAudioSession.sharedInstance().setCategory(
                 .playback, mode: .default,
                 policy: .longFormAudio, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
+            return true
         } catch {
             RunLogStore.shared.log(
                 "音频会话激活失败：\(error.localizedDescription)",
                 level: .warning, category: "player")
+            return false
         }
+    }
+
+    /// 后台偶尔没声的兜底：isPlaying=true、item 已装好，
+    /// 但进度长时间不动（会话被停、stall 后 automaticallyWaits
+    /// 一直等、打断恢复时 setActive 失败……通知那几条路都
+    /// 漏掉时就靠它）。先重激活会话续播，还不动就重装
+    /// 当前曲从原位置播。暂停/打断中 isPlaying=false 不管；
+    /// 还在解析音源 currentItem=nil 不管；拖进度条不管。
+    private func startSilenceWatchdog() {
+        silenceWatchdog?.invalidate()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.silenceWatchdogTick() }
+        }
+        // .common：滚动/后台 runloop 模式切换时也照常跑。
+        RunLoop.main.add(timer, forMode: .common)
+        silenceWatchdog = timer
+    }
+
+    private func silenceWatchdogTick() {
+        guard isPlaying, !isScrubbing,
+              let item = engine.currentItem,
+              item.status == .readyToPlay,
+              let track = currentTrack else {
+            lastProgressAdvanceAt = Date()
+            lastObservedPlaybackTime = -1
+            return
+        }
+        let now = engine.currentTime().seconds
+        if now.isFinite, abs(now - lastObservedPlaybackTime) > 0.05 {
+            lastObservedPlaybackTime = now
+            lastProgressAdvanceAt = Date()
+            return
+        }
+        let silentFor = Date().timeIntervalSince(lastProgressAdvanceAt)
+        // 正常缓冲给足时间；超过 10 秒没动静才算真没声。
+        guard silentFor > 10 else { return }
+        if silentFor <= 25 {
+            // 续播最多 8 秒一次，别每 2 秒刷日志/反复激活；
+            // 但停滞计时不能重置，不然永远到不了重装那步。
+            guard Date().timeIntervalSince(lastWatchdogNudgeAt) > 8 else { return }
+            lastWatchdogNudgeAt = Date()
+            RunLogStore.shared.log(
+                "播放中进度停滞 \(Int(silentFor)) 秒，重激活音频会话续播",
+                level: .warning, category: "player")
+            Self.activateAudioSession()
+            engine.playImmediately(atRate: 1)
+            return
+        }
+        let key = "\(track.id)|\(Int(progress))"
+        guard watchdogReloadKey != key else {
+            lastProgressAdvanceAt = Date()
+            return
+        }
+        watchdogReloadKey = key
+        RunLogStore.shared.log(
+            "播放中长时间没声音，重装当前曲恢复",
+            level: .warning, category: "player")
+        lastProgressAdvanceAt = Date()
+        lastObservedPlaybackTime = -1
+        startPlaying(track, resumeAt: progress)
     }
 
     private func handleAudioInterruption(_ note: Notification) {
@@ -400,10 +511,24 @@ final class PlayerService: ObservableObject {
             guard wasPlayingBeforeInterruption else { return }
             _ = options
             wasPlayingBeforeInterruption = false
-            Self.activateAudioSession()
-            engine.play()
             isPlaying = true
+            Self.activateAudioSession()
+            engine.playImmediately(atRate: 1)
             NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+            // 打断刚结束那一刻 setActive 经常失败（对方还没
+            // 释放会话），一次失败就永久没声。延迟重试两次，
+            // 已经出声（rate>0）或用户已暂停就停手。
+            Task { @MainActor [weak self] in
+                for delay in [0.6, 2.0] {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard let self, self.isPlaying,
+                          self.engine.currentItem != nil,
+                          self.engine.rate == 0 else { return }
+                    Self.activateAudioSession()
+                    self.engine.playImmediately(atRate: 1)
+                }
+            }
         @unknown default:
             break
         }
@@ -435,6 +560,35 @@ final class PlayerService: ObservableObject {
             currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         }
         startPlaying(activeQueue[currentIndex])
+    }
+
+
+    /// Search tap: join the current queue and play now, instead of
+    /// replacing the queue with the search result list.
+    func playInsertedIntoCurrentQueue(_ track: Track,
+                                      preserveTrackSources: Bool = false) {
+        guard !activeQueue.isEmpty, currentIndex >= 0 else {
+            play(tracks: [track], source: .none,
+                 preserveTrackSources: preserveTrackSources)
+            return
+        }
+        isFMMode = false
+        self.preserveTrackSources = preserveTrackSources
+        if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
+            currentIndex = idx
+            startPlaying(activeQueue[idx])
+            return
+        }
+        playNextList.removeAll { $0.id == track.id }
+        let insertAt = min(currentIndex + 1, activeQueue.count)
+        if shuffleEnabled {
+            shuffledQueue.insert(track, at: insertAt)
+            queue.append(track)
+        } else {
+            queue.insert(track, at: insertAt)
+        }
+        currentIndex = insertAt
+        startPlaying(track)
     }
 
     func playTrack(_ track: Track) {
@@ -1802,10 +1956,11 @@ final class PlayerService: ObservableObject {
         }
 
         let item = AVPlayerItem(asset: asset)
-        // Start audible playback after ~2s of buffer instead of the
-        // system's larger default pre-roll; the stream keeps filling
-        // behind playback either way.
-        item.preferredForwardBufferDuration = 2
+        // 前向缓冲别只留 2 秒：后台网络被系统限速/抖动时
+        // 2 秒一耗完就 stall 没声，stall 后还可能一直等。
+        // 20 秒缓冲垫着，后台偶尔断网也能撑过去；起播仍由
+        // isPlaybackLikelyToKeepUp 决定，不用等满 20 秒。
+        item.preferredForwardBufferDuration = 20
         if let assetTrack,
            let mix = AudioSpectrum.shared.makeAudioMix(for: assetTrack) {
             item.audioMix = mix

@@ -12,6 +12,16 @@ struct KiteIOSApp: App {
 }
 
 final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
+    /// Portrait-locked iPhone pages (推荐/精选/漫游/搜索/最近播放/
+    /// 听歌报告/下载任务/设置) report `.portrait` through
+    /// `IOSOrientationLock`; everything else keeps landscape.
+    /// iPad is never locked.
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return .all }
+        return IOSOrientationLock.supportedOrientations
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         OfflineDownloadEvents.handleBackgroundSession(identifier: identifier, completion: completionHandler)

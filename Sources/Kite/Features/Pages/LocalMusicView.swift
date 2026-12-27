@@ -8,12 +8,74 @@ import UniformTypeIdentifiers
 struct LocalMusicView: View {
     @ObservedObject private var store = LocalMusicStore.shared
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var showImporter = false
     @State private var isImporting = false
     @State private var errorMessage: String?
 
+    /// 本地音乐横屏封面流（2026-12-27）：横屏+开关开+有歌曲
+    /// 整页封面墙点居中播放，底栏+播放条整排删；空/竖屏列表。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !store.items.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
+        Group {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(tracks: store.tracks) { index in
+                    player.play(tracks: store.tracks, source: .none,
+                                startAt: store.tracks[index])
+                }
+                #endif
+            } else {
+                listContent
+            }
+        }
+        .navigationTitle("本地音乐")
+        #if os(iOS)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showImporter = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("导入本地音乐")
+                .disabled(isImporting)
+            }
+        }
+        #endif
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: [.audio],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                importFiles(urls)
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .alert("导入失败", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private var listContent: some View {
         List {
             if store.items.isEmpty {
                 Section {
@@ -56,40 +118,6 @@ struct LocalMusicView: View {
                 PlayerClearanceSpacer()
                     .listRowBackground(Color.clear)
             }
-        }
-        .navigationTitle("本地音乐")
-        #if os(iOS)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showImporter = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .accessibilityLabel("导入本地音乐")
-                .disabled(isImporting)
-            }
-        }
-        #endif
-        .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.audio],
-                      allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls):
-                importFiles(urls)
-            case .failure(let error):
-                if (error as? CocoaError)?.code != .userCancelled {
-                    errorMessage = error.localizedDescription
-                }
-            }
-        }
-        .alert("导入失败", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("好", role: .cancel) { errorMessage = nil }
-        } message: {
-            Text(errorMessage ?? "")
         }
     }
 

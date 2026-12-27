@@ -16,6 +16,7 @@ struct ArtistDetailView: View {
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -25,7 +26,45 @@ struct ArtistDetailView: View {
         #endif
     }
 
+    /// 歌手主页横屏封面流（2026-12-27）：横屏+开关开+热门
+    /// 单曲已加载整页封面墙，底栏+播放条整排删；竖屏原列表
+    /// （专辑/EP/相似歌手都在竖屏看）。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && artist != nil && !hotSongs.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
+        Group {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(tracks: hotSongs) { index in
+                    player.play(tracks: hotSongs, source: .artist(artistID),
+                                startAt: hotSongs[index],
+                                context: artist.map {
+                                    .artist(id: artistID, name: $0.name)
+                                })
+                }
+                #endif
+            } else {
+                listContent
+            }
+        }
+        #if os(macOS)
+        .navigationTitle(artist?.name ?? AppLanguageBundle.localizedString("歌手"))
+        #else
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task(id: artistID) {
+            await load()
+        }
+    }
+
+    private var listContent: some View {
         TrackListScrollView(trackIDs: hotSongs.map(\.id), style: .compact, spacing: isCompact ? 16 : 26) {
             VStack(alignment: .leading, spacing: isCompact ? 16 : 26) {
                 if let artist {
@@ -108,14 +147,6 @@ struct ArtistDetailView: View {
                 }
                 PlayerClearanceSpacer()
             }
-        }
-        #if os(macOS)
-        .navigationTitle(artist?.name ?? AppLanguageBundle.localizedString("歌手"))
-        #else
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .task(id: artistID) {
-            await load()
         }
     }
 

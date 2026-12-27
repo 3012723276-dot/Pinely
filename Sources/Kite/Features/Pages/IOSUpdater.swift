@@ -193,6 +193,7 @@ extension IOSUpdater: URLSessionDownloadDelegate {
 struct IOSUpdaterSheet: View {
     @StateObject private var updater = IOSUpdater.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var showChangelog = false
 
     var body: some View {
         VStack(spacing: 22) {
@@ -214,6 +215,10 @@ struct IOSUpdaterSheet: View {
                     Text("发现新版本 \(release.version)").font(.headline)
                     Text("当前版本 \(ReleaseChecker.currentVersion)")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("查看更新日志") { showChangelog = true }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.specifiedBlue)
                 }
                 Text("已装 TrollStore（巨魔）将自动安装；否则用「下载 IPA」手动侧载")
                     .font(.caption).foregroundStyle(.secondary)
@@ -261,6 +266,17 @@ struct IOSUpdaterSheet: View {
         .padding(32)
         .frame(maxWidth: .infinity)
         .presentationDetents([.height(360)])
+        .sheet(isPresented: $showChangelog) {
+            NavigationStack {
+                ChangelogView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showChangelog = false }
+                        }
+                    }
+            }
+            .presentationDetents([.large])
+        }
     }
 
     private func primaryButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {

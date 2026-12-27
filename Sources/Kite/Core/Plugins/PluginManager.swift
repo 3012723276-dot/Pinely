@@ -89,14 +89,24 @@ final class PluginManager: ObservableObject {
     /// purge those copies (script file + index entry) on launch.
     /// Their audio-source-order tokens are unknown to
     /// SettingsManager's normalization now and drop out there.
+    /// 2026-12-27 (user request): the original six bundled
+    /// sources are retired the same way, replaced by Dialen /
+    /// 1010 / 七零喵星海聚合.
     private func removeRetiredBundledAudioSources() {
-        for id in ["bundled-luoxue-dujia", "bundled-dujia-v5"] {
+        for id in ["bundled-luoxue-dujia", "bundled-dujia-v5",
+                   "bundled-quandouyao", "bundled-xinglan",
+                   "bundled-xinghai", "bundled-nianxin",
+                   "bundled-molan", "bundled-changqing"] {
             remove(pluginID: id)
         }
     }
 
     private func seedBundledAudioSourcesIfNeeded() {
-        let key = "settings.bundledAudioSourcesSeeded"
+        // New key for the 2026-12-27 three-source set so
+        // existing installs (seeded with the old six) seed
+        // the replacements once; manual removal afterwards
+        // does not resurrect them.
+        let key = "settings.bundledAudioSourcesSeeded20261227"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         for entry in BundledAudioSources.all
         where plugin(id: entry.id) == nil {
@@ -110,9 +120,11 @@ final class PluginManager: ObservableObject {
     /// Beta28 (user request): bundled plugin sources default
     /// ON, manual off afterwards. One-time migration so an
     /// existing install (seeded disabled in Beta26/27) flips
-    /// on once and later manual toggles stick.
+    /// on once and later manual toggles stick. New key for
+    /// the 2026-12-27 three-source set so the replacements
+    /// also default ON once on existing installs.
     private func enableBundledAudioSourcesOnce() {
-        let key = "settings.bundledAudioSourcesDefaultOnBeta28"
+        let key = "settings.bundledAudioSourcesDefaultOn20261227"
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         for entry in BundledAudioSources.all {
             setEnabled(true, pluginID: entry.id)

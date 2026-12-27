@@ -192,7 +192,6 @@ final class SettingsManager: ObservableObject {
         static let preferredPlaybackSource = "settings.preferredPlaybackSource"
         static let enableAudioCache = "settings.enableAudioCache"
         static let enablePluginAudioSources = "settings.enablePluginAudioSources"
-        static let pluginSourcePriority = "settings.pluginSourcePriority"
         static let audioSourceOrder = "settings.audioSourceOrder"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
@@ -342,15 +341,6 @@ final class SettingsManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(
                 enablePluginAudioSources, forKey: Keys.enablePluginAudioSources)
-        }
-    }
-
-    /// Where plugin sources sit after the official URL: after the
-    /// built-in unblock sources (default) or before them.
-    @Published var pluginSourcePriority: PluginSourcePriority {
-        didSet {
-            UserDefaults.standard.set(
-                pluginSourcePriority.rawValue, forKey: Keys.pluginSourcePriority)
         }
     }
 
@@ -670,8 +660,6 @@ final class SettingsManager: ObservableObject {
             ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)
         verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
-        pluginSourcePriority = defaults.string(forKey: Keys.pluginSourcePriority)
-            .flatMap(PluginSourcePriority.init) ?? .afterBuiltin
         // Preserve imported-plugin tokens (and their
         // sorted places) until PluginManager syncs.
         audioSourceOrder = Self.normalizedAudioSourceOrder(

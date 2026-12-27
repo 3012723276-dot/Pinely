@@ -134,7 +134,7 @@ struct SearchView: View {
                     }
                 }
             } rows: { layout in
-                TrackListView(tracks: model.songs, layout: layout)
+                TrackListView(tracks: model.songs, layout: layout, insertIntoCurrentQueueOnPlay: true)
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
             } footer: {
                 PlayerClearanceSpacer()
@@ -258,7 +258,7 @@ struct SearchView: View {
                         model.tab = .songs
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
-                    TrackListView(tracks: Array(model.songs.prefix(6)))
+                    TrackListView(tracks: Array(model.songs.prefix(6)), insertIntoCurrentQueueOnPlay: true)
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
             }
@@ -282,7 +282,7 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         case .songs:
-            TrackListView(tracks: model.songs)
+            TrackListView(tracks: model.songs, insertIntoCurrentQueueOnPlay: true)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
         case .artists:
             CardGrid(minWidth: 140) {

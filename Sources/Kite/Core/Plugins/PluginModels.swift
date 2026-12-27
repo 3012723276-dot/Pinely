@@ -227,44 +227,6 @@ struct InstalledPlugin: Codable, Identifiable, Hashable {
     var id: String { manifest.id }
 }
 
-/// Where plugin audio sources sit in the gray-track resolution chain.
-/// The official NetEase URL always comes first; this only orders the
-/// fallbacks after it.
-enum PluginSourcePriority: String, Codable, CaseIterable, Identifiable {
-    /// 官方 → 内置解灰 → 插件音源 (default).
-    case afterBuiltin
-    /// 官方 → 插件音源 → 内置解灰.
-    case beforeBuiltin
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .afterBuiltin: return String(localized: "内置音源优先")
-        case .beforeBuiltin: return String(localized: "插件音源优先")
-        }
-    }
-
-    /// Pure ordering used by the resolver and covered by tests: given the
-    /// steps that are actually available, return them in attempt order.
-    static func attemptOrder(priority: PluginSourcePriority,
-                             builtinAvailable: Bool,
-                             pluginAvailable: Bool) -> [AudioSourceStep] {
-        switch (builtinAvailable, pluginAvailable) {
-        case (false, false): return []
-        case (true, false): return [.builtin]
-        case (false, true): return [.plugin]
-        case (true, true):
-            return priority == .beforeBuiltin ? [.plugin, .builtin] : [.builtin, .plugin]
-        }
-    }
-}
-
-enum AudioSourceStep: Equatable {
-    case builtin
-    case plugin
-}
-
 /// A stream URL a plugin resolved for a track.
 struct PluginResolvedSource: Equatable {
     let pluginID: String

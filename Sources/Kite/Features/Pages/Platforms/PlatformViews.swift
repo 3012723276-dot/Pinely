@@ -417,7 +417,7 @@ struct AggregateSearchView: View {
             }
 
             if !group.nativeTracks.isEmpty {
-                TrackListView(tracks: group.nativeTracks)
+                TrackListView(tracks: group.nativeTracks, insertIntoCurrentQueueOnPlay: true)
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
             }
 
@@ -562,10 +562,10 @@ struct AggregateSearchView: View {
     }
 
     private func play(_ ref: PlatformTrackRef, in group: PlatformResultGroup) {
-        let tracks = group.tracks.map { Track(platformRef: $0) }
-        player.play(tracks: tracks, source: .none,
-                    startAt: Track(platformRef: ref),
-                    preserveTrackSources: true)
+        // Search tap joins the current queue; it must not replace it
+        // with the search result list.
+        player.playInsertedIntoCurrentQueue(Track(platformRef: ref),
+                                            preserveTrackSources: true)
     }
 
     private func load(force: Bool = false) async {
@@ -968,11 +968,35 @@ struct PlatformPlaylistView: View {
 
 struct CrossPlatformFavoritesView: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var store = CrossPlatformFavoritesStore.shared
+
+    /// 跨平台收藏横屏封面流（2026-12-27）：横屏+开关开+有
+    /// 收藏整页封面墙，底栏+播放条整排删；空/竖屏保留列表。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !store.favorites.isEmpty
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         Group {
-            if store.favorites.isEmpty {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(
+                    tracks: store.favorites.map { Track(platformRef: $0) }
+                ) { index in
+                    player.play(
+                        tracks: store.favorites.map { Track(platformRef: $0) },
+                        source: .none,
+                        startAt: Track(platformRef: store.favorites[index]))
+                }
+                #endif
+            } else if store.favorites.isEmpty {
                 VStack(spacing: 12) {
                     EmptyStateView(
                         icon: "heart.circle",
@@ -1042,9 +1066,22 @@ struct PlatformArtistView: View {
     let artist: PlatformArtistRef
 
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var tracks: [PlatformTrackRef] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+
+    /// 平台歌手主页横屏封面流（2026-12-27）：同网易云歌手页，
+    /// 横屏+开关开+有曲目整页封面墙，底栏+播放条整排删。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !tracks.isEmpty
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         Group {
@@ -1060,6 +1097,14 @@ struct PlatformArtistView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.updateBlue)
                 }
+            } else if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(
+                    tracks: tracks.map { Track(platformRef: $0) }
+                ) { index in
+                    play(tracks[index])
+                }
+                #endif
             } else {
                 List {
                     Section {

@@ -7,6 +7,122 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.1.8 - 2026-12-27
+
+### **Added**
+
+·Added a changelog page in Settings.
+·Added “View changelog” in the update prompt.
+·Added 3 built-in audio source plugins, replacing the previous 6.
+
+### **Fixed**
+
+·Fixed search playback replacing the current queue.
+·Fixed local playlists not staying at the top.
+·Fixed tapping artwork not opening the album in portrait.
+·Fixed occasional silent playback in the background.
+·Fixed some known issues.
+
+### **Improved**
+
+·Landscape Cover Flow now covers Daily Recommendations, cloud, collections, local music, cross-platform favorites, downloads, albums, artists and playlists.
+·Recommend, Picks, Roaming, Search, Recent, Listening Report, Download Tasks and Settings no longer rotate to landscape.
+·Removed plugin source priority; playback order follows Audio Sources sorting.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### **新增**
+
+·新增更新日志功能（设置内查看）。
+·新增检测到更新时查看更新日志功能。
+·新增 3 种内置音源插件，替换原来的 6 种。
+
+### **修复**
+
+·修复搜索页点击播放会替换当前播放列表的问题。
+·修复本地歌单没有常驻置顶的问题。
+·修复竖屏播放页点击封面打不开专辑的问题。
+·修复后台听歌偶尔没声音的问题。
+·解决了一些已知问题。
+
+### **改进**
+
+·每日推荐、我的云盘、我的收藏、本地音乐、跨平台收藏、已下载、专辑、歌手主页、歌单横屏改为封面流。
+·推荐、精选、漫游、搜索、最近播放、听歌报告、下载任务、设置横屏不做任何反应。
+·删除音源优先级，调用音源的播放顺序根据设置里的查看音源排序。
+
+以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
+
+## iOS 0.1.7 - 2026-12-26
+
+### Added
+
+- Two new sign-in options: QQ Music and Soda Music (multiple accounts can be signed in on the same platform at once).
+- Plugin support: import audio-source plugins.
+- 6 built-in audio-source plugins (on by default, can be turned off manually).
+- Playlist sync.
+- Local playlists: import songs from different apps; playlists stay on device but can be exported as backups.
+- Listening report: NetEase and QQ Music listening in this app syncs back to those apps, increasing play counts, listening time and history; Soda Music is counted locally only.
+- Landscape Cover Flow (on by default, can be turned off in Settings).
+- Flowing-light background (on by default, can be turned off in Settings).
+- Onboarding guide.
+- Platform account management.
+- Run log viewer (in Settings).
+- Bug feedback (in Settings).
+- Support / appreciation (in Settings).
+- Dynamic Island and Live Activity lyrics.
+- Audio-source ordering.
+- Korean language.
+
+### Fixed
+
+- Fixed the previous song still playing after switching tracks.
+- Fixed slow song loading.
+- Fixed some known issues.
+
+### Improved
+
+- App renamed to Pinely.
+- Common Music App setting picks which platform opens first for liked songs and playlists.
+- Playlist, album and artist pages unified across platforms, with in-playlist search.
+
+---
+
+### **新增**
+
+·新增 2 种登录方式：QQ音乐和汽水音乐（可同时在同一平台登录多个账号）。
+·新增插件功能，可导入音源插件。
+·新增 6 种内置音源插件（默认开启，可手动关闭）。
+·新增同步歌单功能。
+·新增本地歌单功能，可导入来自不同软件的歌曲，歌单只存在于本机，但可导出备份。
+·新增听歌报告功能，网易云音乐与 QQ音乐在本机的听歌会同步上传到相应软件，增加听歌次数、时长和记录；汽水音乐则只做本机统计。
+·新增横屏封面流（默认开启，设置内可关闭）。
+·新增流光背景（默认开启，设置内可关闭）。
+·新增新手引导。
+·新增平台账号管理。
+·新增查看运行日志功能（设置内查看）。
+·新增反馈 Bug 功能（设置内查看）。
+·新增支持 / 赞赏功能（设置内查看）。
+·新增灵动岛、实时活动显示歌词功能。
+·新增音源排序功能。
+·新增韩文。
+
+### **修复**
+
+·修复切歌后上一首歌还在播放的问题。
+·修复播放歌曲加载慢的问题。
+·解决了一些已知问题。
+
+### **改进**
+
+·软件改名 Pinely。
+·设置新增「常用音乐软件」，决定我喜欢和我的歌单优先打开哪个平台。
+·各平台歌单、专辑、歌手页样式统一，歌单内可查找歌曲。
+
+以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
+
 ## iOS 0.1.7-Beta36 - 2026-12-26
 
 ### Fixed

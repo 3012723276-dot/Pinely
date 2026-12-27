@@ -77,6 +77,9 @@ struct CoverFlowItem: Identifiable {
     let title: String
     let subtitle: String
     let coverURL: URL?
+    /// Local playlists may carry a custom cover as raw data
+    /// instead of a URL (LocalAggregatePlaylist.coverData).
+    var coverData: Data? = nil
     var destination: Destination? = nil
     var onActivate: (() -> Void)? = nil
 }
@@ -191,7 +194,15 @@ struct CoverFlowView: View {
     }
 
     private func artwork(_ item: CoverFlowItem, size: CGFloat) -> some View {
-        CachedAsyncImage(url: item.coverURL, animated: false)
+        Group {
+            if let data = item.coverData, let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                CachedAsyncImage(url: item.coverURL, animated: false)
+            }
+        }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
             .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
