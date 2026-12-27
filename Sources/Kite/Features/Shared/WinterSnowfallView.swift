@@ -4,7 +4,7 @@ import UIKit
 #endif
 
 /// 冬季特别版：持续下雪。纯展示层，不拦截触摸。
-/// iOS 走 CAEmitterLayer GPU 粒子：小细雪（小圆点、稀疏，约 70 片同屏），
+/// iOS 走 CAEmitterLayer GPU 粒子：小细雪（小圆点、稀疏，从顶落到底满屏），
 /// 不占主线程逐帧绘制，滑动/播放时不卡。减少动态效果时静止。
 struct WinterSnowfallView: View {
     /// 雪花大小/数量/速度倍率（设置里调，1.0 默认）。
@@ -70,9 +70,13 @@ private final class SnowEmitterUIView: UIView {
         let first = applied == nil
         applied = (size, count, speed)
         // 小细雪：远层约 1.3–2.6pt、近层约 2.3–4.9pt 小圆点，稀疏不糊屏。
-        configure(farLayer, birthRate: 5, velocity: 30, scale: 0.32, alpha: 0.5,
+        // 寿命按速度给够：远层 30pt/s × 34s、近层 48pt/s × 22s，
+        // 都能从屏幕顶落到底；出生率同步调低，同屏数量和原来一致。
+        configure(farLayer, birthRate: 2.1, velocity: 30, lifetime: 34,
+                  scale: 0.32, alpha: 0.5,
                   size: size, count: count, speed: speed, prewarm: first)
-        configure(nearLayer, birthRate: 3, velocity: 48, scale: 0.6, alpha: 0.85,
+        configure(nearLayer, birthRate: 1.9, velocity: 48, lifetime: 22,
+                  scale: 0.6, alpha: 0.85,
                   size: size, count: count, speed: speed, prewarm: first)
     }
 
@@ -89,6 +93,7 @@ private final class SnowEmitterUIView: UIView {
         _ emitter: CAEmitterLayer,
         birthRate: Float,
         velocity: CGFloat,
+        lifetime: Double,
         scale: CGFloat,
         alpha: Float,
         size: Double,
@@ -100,25 +105,26 @@ private final class SnowEmitterUIView: UIView {
         emitter.emitterMode = .surface
         emitter.renderMode = .unordered
         if prewarm {
-            // 预热：进页面即满屏有雪。偏移必须小于粒子寿命
-            // （14/speed 秒）——此前写死 16 秒超过寿命，预热的
-            // 粒子全死了，冬季关、封面流开时刚进封面流几乎
-            // 看不见雪，要等十几秒才慢慢铺满。10/speed 秒让
-            // 粒子年龄分布在 0–10 秒、铺满整个屏幕高度。
-            emitter.beginTime = CACurrentMediaTime() - 10 / speed
+            // 预热：进页面即满屏有雪。偏移取一个完整寿命，
+            // 粒子年龄均匀分布在 0–寿命、从顶到底整屏都有；
+            // 偏移不能超过寿命+范围，否则预热粒子全死了，
+            // 刚进页面几乎看不见雪、要等十几秒才慢慢铺满。
+            emitter.beginTime = CACurrentMediaTime() - lifetime / speed
         }
 
         let cell = CAEmitterCell()
         cell.contents = Self.flakeImage.cgImage
         cell.birthRate = birthRate * Float(count * speed)
-        cell.lifetime = Float(14 / speed)
-        cell.lifetimeRange = Float(4 / speed)
+        cell.lifetime = Float(lifetime / speed)
+        cell.lifetimeRange = Float(lifetime * 0.25 / speed)
         cell.velocity = velocity * CGFloat(speed)
         cell.velocityRange = velocity * CGFloat(speed) * 0.35
-        cell.emissionLongitude = .pi / 2 // 向下
+        // 线形发射器的自然方向是朝上（0），朝下是 .pi；
+        // 写 .pi/2 是朝右，雪全在顶部往右飘（真机已踩）。
+        cell.emissionLongitude = .pi // 向下
         cell.emissionRange = 0.18
-        cell.yAcceleration = 2 * CGFloat(speed)
-        cell.xAcceleration = 1.5
+        cell.yAcceleration = 0
+        cell.xAcceleration = 0
         cell.scale = scale * CGFloat(size)
         cell.scaleRange = scale * CGFloat(size) * 0.35
         cell.alphaRange = 0.25
