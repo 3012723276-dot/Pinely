@@ -185,6 +185,8 @@ final class SettingsManager: ObservableObject {
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let hasSeenOnboarding = "settings.hasSeenOnboarding"
         static let fluidNowPlayingBackground = "settings.fluidNowPlayingBackground"
+        static let winterSnowfall = "settings.winterSnowfall"
+        static let winterSnowfallCoverFlow = "settings.winterSnowfallCoverFlow"
         static let coverFlowEnabled = "settings.coverFlowEnabled"
         static let showMembershipBadge = "settings.showMembershipBadge"
         static let playbackSourceOrder = "settings.playbackSourceOrder"
@@ -556,6 +558,17 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    /// 冬季特别版：持续满屏下雪的冬季氛围层，默认开启。
+    @Published var winterSnowfall: Bool {
+        didSet { UserDefaults.standard.set(winterSnowfall, forKey: Keys.winterSnowfall) }
+    }
+
+    /// 横屏封面流状态下是否下雪，默认开启；与冬季下雪开关
+    /// 分开控制封面流里的雪。
+    @Published var winterSnowfallCoverFlow: Bool {
+        didSet { UserDefaults.standard.set(winterSnowfallCoverFlow, forKey: Keys.winterSnowfallCoverFlow) }
+    }
+
     /// Stage 3 (iOS): iPhone landscape shows the library playlists as a
     /// Cover Flow instead of the list. Portrait always keeps the list.
     @Published var coverFlowEnabled: Bool {
@@ -622,6 +635,8 @@ final class SettingsManager: ObservableObject {
         fluidNowPlayingBackground = defaults.object(
             forKey: Keys.fluidNowPlayingBackground) as? Bool ?? true
         coverFlowEnabled = defaults.object(forKey: Keys.coverFlowEnabled) as? Bool ?? true
+        winterSnowfall = defaults.object(forKey: Keys.winterSnowfall) as? Bool ?? true
+        winterSnowfallCoverFlow = defaults.object(forKey: Keys.winterSnowfallCoverFlow) as? Bool ?? true
         showMembershipBadge = defaults.object(
             forKey: Keys.showMembershipBadge) as? Bool ?? false
         // Beta33 migration: 常用音乐软件 starts from the head

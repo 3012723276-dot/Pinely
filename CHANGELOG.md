@@ -14,6 +14,7 @@
 ·Added a changelog page in Settings.
 ·Added “View changelog” in the update prompt.
 ·Added 3 built-in audio source plugins, replacing the previous 6.
+·Winter special edition: continuous full-screen snowfall, with toggles in Settings (on by default, including a separate toggle for landscape Cover Flow).
 
 ### **Fixed**
 
@@ -38,6 +39,7 @@ The above is only an introduction to the general content of this update. Please 
 ·新增更新日志功能（设置内查看）。
 ·新增检测到更新时查看更新日志功能。
 ·新增 3 种内置音源插件，替换原来的 6 种。
+·冬季特别版：界面持续满屏下雪，设置内可开关（默认开启，横屏封面流下雪可单独开关）。
 
 ### **修复**
 

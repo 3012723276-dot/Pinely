@@ -98,6 +98,11 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
+            .overlay {
+                if hidesTabBarForLandscapeCoverFlow ? settings.winterSnowfallCoverFlow : settings.winterSnowfall {
+                    WinterSnowfallView()
+                }
+            }
             .onAppear {
                 IOSOrientationLock.update(lockedToPortrait: locksPortraitForCurrentPage)
             }
