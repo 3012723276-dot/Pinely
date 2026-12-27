@@ -226,8 +226,8 @@ struct SettledSnowView: View {
     private func flakesView(width: CGFloat, elapsed: Double) -> some View {
         ZStack {
             ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
-                let alpha = flake.baseAlpha
-                    * meltFactor(flake, elapsed: elapsed)
+                let alpha = flake.baseAlpha *
+                    meltFactor(flake, elapsed: elapsed)
                 if alpha > 0.01 {
                     Circle()
                         .fill(Color.white.opacity(alpha))
