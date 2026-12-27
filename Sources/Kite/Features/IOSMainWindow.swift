@@ -138,7 +138,7 @@ public struct IOSMainWindow: View {
             .modifier(PlaybackLifecycle())
             .task {
                 RunLogStore.shared.log(
-                    String(localized: "应用启动（\(AboutView.testChannel) 测试版）"),
+                    String(localized: "应用启动（\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")）"),
                     category: "app"
                 )
                 if !settings.hasSeenOnboarding {

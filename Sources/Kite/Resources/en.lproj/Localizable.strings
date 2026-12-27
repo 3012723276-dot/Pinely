@@ -568,8 +568,6 @@
 "版本" = "Version";
 "版本号" = "Version";
 "构建号" = "Build";
-"测试版渠道" = "Beta Channel";
-"测试版功能可能不稳定，欢迎反馈问题；正式版版本号以应用内显示为准" = "Beta features may be unstable; feedback is welcome. The version shown in the app is authoritative.";
 "项目" = "Project";
 "项目仓库" = "Project Repository";
 "开源许可证" = "Open Source Licence";
@@ -585,7 +583,7 @@
 "信息" = "Info";
 "警告" = "Warning";
 "错误" = "Error";
-"应用启动（%@ 测试版）" = "App launched (%@ beta)";
+"应用启动（%@）" = "App launched (%@)";
 "登录状态已恢复" = "Sign-in restored";
 "登录状态恢复失败：%@" = "Failed to restore sign-in: %@";
 "跳过" = "Skip";

@@ -1,14 +1,9 @@
 import SwiftUI
 
-/// 关于 — version, test channel, project links and licence. Entry is
+/// 关于 — version, project links and licence. Entry is
 /// iOS-only (Settings); the view itself compiles on macOS so the shared
 /// `Destination` registration stays platform-neutral.
 struct AboutView: View {
-    /// Test-build channel label for the current beta round. The bundle
-    /// version itself is injected by the packaging flow and shown as-is;
-    /// this label only marks which test channel the build belongs to.
-    static let testChannel = "0.1.8"
-
     private var bundleVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
     }
@@ -40,10 +35,6 @@ struct AboutView: View {
                 if let bundleBuild {
                     LabeledContent("构建号", value: bundleBuild)
                 }
-                LabeledContent("测试版渠道", value: Self.testChannel)
-                Text("测试版功能可能不稳定，欢迎反馈问题；正式版版本号以应用内显示为准")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("项目") {
