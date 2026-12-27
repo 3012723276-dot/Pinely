@@ -9,8 +9,10 @@ import JavaScriptCore
 /// - Each plugin gets its own `JSVirtualMachine` + `JSContext`, confined to
 ///   a dedicated serial queue. No file-system, keychain, cookie or account
 ///   objects are exposed; the only host surface is `kite.*` / `lx.*` below.
-/// - Network access is a single host fetch: HTTPS only, 10 s timeout,
-///   2 MB response cap, `Cookie`/`Authorization` request headers stripped.
+/// - Network access is a single host fetch: HTTPS only (plain-http URLs
+///   and redirect hops are upgraded to https before anything is sent),
+///   10 s timeout, 2 MB response cap, `Cookie`/`Authorization` request
+///   headers stripped.
 /// - Every call has a watchdog timeout. A script that never answers (or
 ///   loops forever) is abandoned — its context is dropped and the next
 ///   call starts a fresh one — so a bad plugin cannot hang playback.
@@ -41,6 +43,7 @@ final class PluginRuntime: @unchecked Sendable {
         case timedOut
         case scriptError(String)
         case invalidResult
+        case previewRejected(String)
 
         var errorDescription: String? {
             switch self {
@@ -49,6 +52,7 @@ final class PluginRuntime: @unchecked Sendable {
             case .timedOut: return "Plugin timed out"
             case .scriptError(let message): return message
             case .invalidResult: return "Plugin returned an invalid result"
+            case .previewRejected(let why): return why
             }
         }
     }
@@ -79,7 +83,10 @@ final class PluginRuntime: @unchecked Sendable {
 
     private let lock = NSLock()
     private var sessions: [String: Session] = [:]
-    private let callTimeout: TimeInterval = 15
+    /// lx scripts walk several fallback lines and verify each
+    /// link before answering; 15 s killed healthy slow chains
+    /// (and dropped the context), so the watchdog is 30 s.
+    private let callTimeout: TimeInterval = 30
     private let fetchTimeout: TimeInterval = 10
     private let maximumFetchBytes = 2 * 1024 * 1024
 
@@ -119,8 +126,11 @@ final class PluginRuntime: @unchecked Sendable {
         do {
             let session = try await loadedSession(for: plugin, scriptOverride: scriptOverride)
             let urlString: String
+            var resultMeta: [String: Any]?
             if plugin.origin == .lxCustomSource {
-                urlString = try await lxMusicURL(session: session, track: track, quality: quality)
+                let resolved = try await lxMusicURL(session: session, track: track, quality: quality)
+                urlString = resolved.url
+                resultMeta = resolved.meta
             } else {
                 let payload: [String: Any] = [
                     "track": Self.trackPayload(track),
@@ -133,18 +143,36 @@ final class PluginRuntime: @unchecked Sendable {
                     throw RuntimeError.invalidResult
                 }
                 urlString = result.url
+                resultMeta = (try? JSONSerialization.jsonObject(with: data))
+                    as? [String: Any]
             }
             // Plugins routinely return plain-http CDN links (NetEase
             // m801.music.126.net etc.); upgrade to https like the
             // first-party clients do instead of rejecting the result.
-            var components = URLComponents(
-                string: urlString.trimmingCharacters(in: .whitespacesAndNewlines))
-            if components?.scheme?.lowercased() == "http" {
-                components?.scheme = "https"
-            }
-            guard let url = components?.url,
-                  url.scheme?.lowercased() == "https", url.host != nil else {
+            guard let url = Self.upgradedHTTPSURL(from: urlString) else {
                 throw RuntimeError.invalidResult
+            }
+            // User rule: a preview is never played, from any source.
+            // Reject trial-marked URLs and results carrying trial
+            // flags / a declared stream duration far below the
+            // track's, so the caller falls to the next source
+            // instead of playing a 30/60 s fragment.
+            if PluginPreviewDetector.isPreviewURL(url) {
+                throw RuntimeError.previewRejected("插件返回了试听链接")
+            }
+            if let resultMeta {
+                if PluginPreviewDetector.hasPreviewMarker(resultMeta) {
+                    throw RuntimeError.previewRejected("插件返回了试听标记")
+                }
+                let declaredMS = PluginPreviewDetector.declaredDurationMS(resultMeta)
+                if PluginPreviewDetector.isPreviewDuration(
+                    trackDurationMS: track.durationMS, streamDurationMS: declaredMS) {
+                    throw RuntimeError.previewRejected("插件返回了试听时长")
+                }
+                if PluginPreviewDetector.isDurationMismatch(
+                    trackDurationMS: track.durationMS, streamDurationMS: declaredMS) {
+                    throw RuntimeError.previewRejected("插件返回的时长与原曲不符")
+                }
             }
             return PluginResolvedSource(
                 pluginID: plugin.id, displayName: plugin.manifest.name, url: url)
@@ -454,7 +482,50 @@ final class PluginRuntime: @unchecked Sendable {
 
     // MARK: - Host fetch
 
-    /// Runs the HTTPS-only fetch; the JS callback fires back on the
+    /// Plain-http URLs (plugin fetch targets, returned CDN links,
+    /// redirect hops) are upgraded to https instead of refused: lx
+    /// scripts routinely embed `http://` endpoints whose hosts serve
+    /// the same path over TLS. Any other scheme is rejected.
+    private static func upgradedHTTPSURL(from raw: String) -> URL? {
+        var components = URLComponents(
+            string: raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        if components?.scheme?.lowercased() == "http" {
+            components?.scheme = "https"
+            // An explicit :80 would point TLS at the plain-http port.
+            if components?.port == 80 { components?.port = nil }
+        }
+        guard let url = components?.url,
+              url.scheme?.lowercased() == "https", url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
+    /// Upgrades http redirect hops to https so a fetch that started
+    /// (after upgrading) on https cannot be bounced back to plain
+    /// http mid-chain; non-http(s) hops stop the redirect.
+    private final class FetchRedirectUpgrader: NSObject,
+        URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let target = request.url,
+                  let upgraded = PluginRuntime.upgradedHTTPSURL(
+                      from: target.absoluteString) else {
+                completionHandler(nil)
+                return
+            }
+            var next = request
+            next.url = upgraded
+            completionHandler(next)
+        }
+    }
+
+    /// Runs the host fetch (http upgraded to https, see
+    /// `upgradedHTTPSURL`); the JS callback fires back on the
     /// session queue. `lxStyle` answers in the lx shape
     /// `{statusCode, headers, body}` with JSON bodies pre-parsed.
     private func performFetch(session: Session, urlString: String,
@@ -464,13 +535,18 @@ final class PluginRuntime: @unchecked Sendable {
                 _ = callback.call(withArguments: [message, NSNull()])
             }
         }
-        guard let url = URL(string: urlString),
-              url.scheme?.lowercased() == "https", url.host != nil else {
-            fail("Only https URLs are allowed")
+        guard let url = Self.upgradedHTTPSURL(from: urlString) else {
+            fail("Only http/https URLs are allowed")
             return
         }
         let optionsObject = options.isObject ? options.toObject() as? [String: Any] : nil
-        var request = URLRequest(url: url, timeoutInterval: fetchTimeout)
+        // lx scripts pass `timeout` (ms) per request; honour it
+        // within sane bounds instead of always cutting at 10 s.
+        let requestedTimeout = (optionsObject?["timeout"] as? NSNumber)?.doubleValue
+        let effectiveTimeout = requestedTimeout.map {
+            min(max($0 > 100 ? $0 / 1000 : $0, 1), 30)
+        } ?? fetchTimeout
+        var request = URLRequest(url: url, timeoutInterval: effectiveTimeout)
         request.httpMethod = (optionsObject?["method"] as? String)?.uppercased() ?? "GET"
         if let headers = optionsObject?["headers"] as? [String: Any] {
             for (key, value) in headers {
@@ -491,7 +567,13 @@ final class PluginRuntime: @unchecked Sendable {
         }
 
         let maximumBytes = maximumFetchBytes
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        // Ephemeral: no cookie jar for scripts to ride on, and the
+        // delegate upgrades any http redirect hop back to https.
+        let fetchSession = URLSession(
+            configuration: .ephemeral,
+            delegate: FetchRedirectUpgrader(), delegateQueue: nil)
+        fetchSession.dataTask(with: request) { data, response, error in
+            fetchSession.finishTasksAndInvalidate()
             if let error {
                 fail(error.localizedDescription)
                 return
@@ -623,7 +705,8 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     private func lxMusicURL(session: Session, track: Track,
-                            quality: AudioQuality) async throws -> String {
+                            quality: AudioQuality) async throws
+        -> (url: String, meta: [String: Any]?) {
         let once = ResumeOnce()
         return try await withCheckedThrowingContinuation { continuation in
             scheduleTimeout(session: session, once: once) {
@@ -636,12 +719,21 @@ final class PluginRuntime: @unchecked Sendable {
                     }
                     return
                 }
-                // Prefer the NetEase source key when declared; otherwise
-                // use the first source that offers musicUrl.
+                // Ask the script for the track's own platform first
+                // (wy 网易云 / tx QQ / qs 汽水 / kw 酷我 / kg 酷狗 /
+                // mg 咪咕): always asking wy made QQ/汽水 tracks
+                // resolve through the wrong catalogue (or fail on a
+                // synthetic id). Fall back through the other
+                // declared sources offering musicUrl.
                 let declared = session.lxSources
-                let sourceKey = declared["wy"] != nil ? "wy"
-                    : declared.first(where: { $0.value.actions.contains("musicUrl") })?.key
-                    ?? "wy"
+                let preferred = Self.lxSourceKey(for: track)
+                let fallbackOrder = [preferred, "wy", "tx", "qs", "kw", "kg", "mg"]
+                let sourceKey = fallbackOrder.first {
+                    declared[$0]?.actions.contains("musicUrl") == true
+                } ?? fallbackOrder.first { declared[$0] != nil }
+                    ?? declared.first(where: {
+                        $0.value.actions.contains("musicUrl")
+                    })?.key ?? preferred
                 let declaredQualitys = declared[sourceKey]?.qualitys ?? []
                 let lxQuality = LXQuality.bestMatch(for: quality, declared: declaredQualitys)
                 let request: [String: Any] = [
@@ -649,7 +741,8 @@ final class PluginRuntime: @unchecked Sendable {
                     "source": sourceKey,
                     "info": [
                         "type": lxQuality,
-                        "musicInfo": Self.lxMusicInfo(track, source: sourceKey),
+                        "musicInfo": Self.lxMusicInfo(track, source: sourceKey,
+                                                  qualitys: declaredQualitys),
                     ],
                 ]
                 let returned = handler.call(withArguments: [request])
@@ -660,16 +753,19 @@ final class PluginRuntime: @unchecked Sendable {
                     return
                 }
                 if returned.isString {
-                    if once.claim() { continuation.resume(returning: returned.toString()) }
+                    if once.claim() {
+                        continuation.resume(returning: (returned.toString(), nil))
+                    }
                     return
                 }
                 let onFulfilled: @convention(block) (JSValue) -> Void = { value in
                     guard once.claim() else { return }
                     if value.isString, let url = value.toString() {
-                        continuation.resume(returning: url)
+                        continuation.resume(returning: (url, nil))
                     } else if let object = value.toObject() as? [String: Any],
-                              let url = object["url"] as? String {
-                        continuation.resume(returning: url)
+                              let url = (object["url"] as? String)
+                                ?? ((object["data"] as? [String: Any])?["url"] as? String) {
+                        continuation.resume(returning: (url, object))
                     } else {
                         continuation.resume(throwing: RuntimeError.invalidResult)
                     }
@@ -707,26 +803,80 @@ final class PluginRuntime: @unchecked Sendable {
         return try? JSONSerialization.data(withJSONObject: object)
     }
 
+    /// lx source key for the track's own platform.
+    private static func lxSourceKey(for track: Track) -> String {
+        switch track.platformRef?.platformID {
+        case "qqmusic", "qq", "tx": return "tx"
+        case "qishui", "soda", "qs": return "qs"
+        case "kuwo", "kw": return "kw"
+        case "kugou", "kg": return "kg"
+        case "migu", "mg": return "mg"
+        default: return "wy"
+        }
+    }
+
     private static func trackPayload(_ track: Track) -> [String: Any] {
-        [
-            "id": track.id,
+        var payload: [String: Any] = [
+            "id": track.platformRef?.trackID ?? String(track.id),
             "name": track.name,
             "artist": track.artistNames,
             "artists": track.artists.map(\.name),
             "album": track.album.name,
+            "albumId": track.platformRef?.extra?["albumID"] ?? String(track.album.id),
             "durationMS": track.durationMS,
+            "duration": track.durationMS / 1000,
+            "platform": track.platformRef?.platformID ?? "netease",
+            "source": lxSourceKey(for: track),
         ]
+        if let cover = track.platformRef?.coverURL ?? track.album.picUrl {
+            payload["img"] = cover
+            payload["pic"] = cover
+        }
+        return payload
     }
 
-    private static func lxMusicInfo(_ track: Track, source: String) -> [String: Any] {
-        [
-            "songmid": String(track.id),
+    private static func lxMusicInfo(_ track: Track, source: String,
+                                    qualitys: [String] = []) -> [String: Any] {
+        // Real platform id, never the synthetic negative hash a
+        // platform track carries in `track.id` — scripts keyed on
+        // songmid (QQ mid / 汽水 id) could not resolve it.
+        let songmid = track.platformRef?.trackID ?? String(track.id)
+        let seconds = track.durationMS / 1000
+        var info: [String: Any] = [
+            "songmid": songmid,
+            // 酷狗 scripts key on `hash`; same value until a real
+            // hash is known, matching lx-music's own fallback.
+            "hash": track.platformRef?.extra?["hash"]
+                ?? track.platformRef?.extra?["mainHash"] ?? songmid,
             "name": track.name,
             "singer": track.artistNames,
             "albumName": track.album.name,
-            "interval": track.durationMS / 1000,
+            "albumId": track.platformRef?.extra?["albumID"]
+                ?? String(track.album.id),
+            "album_id": track.platformRef?.extra?["albumID"]
+                ?? String(track.album.id),
+            "albumMid": track.platformRef?.extra?["albumID"] ?? "",
+            // lx convention: interval is "m:ss"; duration seconds
+            // for scripts that read that instead.
+            "interval": String(format: "%d:%02d", seconds / 60, seconds % 60),
+            "duration": seconds,
+            "durationMS": track.durationMS,
             "source": source,
         ]
+        if let cover = track.platformRef?.coverURL ?? track.album.picUrl {
+            info["img"] = cover
+            info["pic"] = cover
+        }
+        if let mediaMid = track.platformRef?.extra?["mediaMid"] {
+            info["mediaMid"] = mediaMid
+            info["strMediaMid"] = mediaMid
+        }
+        if !qualitys.isEmpty {
+            info["types"] = qualitys.map { ["type": $0] }
+            info["_types"] = Dictionary(
+                uniqueKeysWithValues: qualitys.map { ($0, [String: Any]()) })
+        }
+        return info
     }
 
     private func log(_ message: String, level: RunLogStore.Level) async {
@@ -768,5 +918,134 @@ enum LXQuality {
         return candidates.min(by: {
             (ordered.firstIndex(of: $0) ?? 0) < (ordered.firstIndex(of: $1) ?? 0)
         }) ?? wanted
+    }
+}
+
+/// Recognises previews so grey-track resolution skips a source
+/// instead of playing a trial fragment (user rule: a preview is
+/// never played, from any source). Ported from the Android
+/// `PreviewDetector`: URL path/query markers, trial fields in the
+/// result object, and a declared stream duration far below (or
+/// far above) the track's. Signed-token query *values* are not
+/// scanned, so a random token containing "trial" cannot
+/// false-positive.
+enum PluginPreviewDetector {
+    private static let pathMarkers = [
+        "preview", "trial", "audition", "tryout", "shiting",
+        "try-listen", "trylisten", "free-trial", "freetrial", "free_trial",
+        "/sample", "sample_", "_sample", "-sample",
+        "_30s", "-30s", "/30s/", "30s.",
+        "_60s", "-60s", "/60s/", "60s.",
+    ]
+    private static let queryMarkerKeys: Set<String> = [
+        "ispreview", "preview", "istrial", "trial", "freetrial",
+        "isfreetrial", "trylisten", "audition", "isaudition",
+    ]
+    private static let truthyValues: Set<String> = ["1", "true", "yes", "y"]
+    private static let markerFieldKeys: Set<String> = [
+        "ispreview", "previewonly", "preview",
+        "istrial", "trialonly", "trial",
+        "isfreetrial", "freetrial", "freetrialinfo",
+        "isaudition", "auditiononly", "audition",
+        "istrylisten", "trylisten",
+    ]
+
+    private static func normalized(_ key: String) -> String {
+        key.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func isPreviewURL(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        if pathMarkers.contains(where: { path.contains($0) }) { return true }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        for item in components?.queryItems ?? [] {
+            let key = normalized(item.name)
+            let value = (item.value ?? "").lowercased()
+            if queryMarkerKeys.contains(key), truthyValues.contains(value) {
+                return true
+            }
+            if ["type", "playtype", "listentype"].contains(key),
+               ["preview", "trial", "audition", "try"].contains(value) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func hasPreviewMarker(_ object: [String: Any], depth: Int = 0) -> Bool {
+        for (key, value) in object {
+            let normalizedKey = normalized(key)
+            if markerFieldKeys.contains(normalizedKey), isTruthyMarker(value) {
+                return true
+            }
+            if ["type", "playtype", "listentype"].contains(normalizedKey),
+               let text = value as? String,
+               ["preview", "trial", "audition", "try"].contains(text.lowercased()) {
+                return true
+            }
+            if depth < 2 {
+                if let nested = value as? [String: Any],
+                   hasPreviewMarker(nested, depth: depth + 1) { return true }
+                if let array = value as? [[String: Any]],
+                   array.contains(where: { hasPreviewMarker($0, depth: depth + 1) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isTruthyMarker(_ value: Any) -> Bool {
+        switch value {
+        case let flag as Bool: return flag
+        case let number as NSNumber: return number.doubleValue != 0
+        case let text as String: return truthyValues.contains(text.lowercased())
+        case let dict as [String: Any]: return !dict.isEmpty
+        case let array as [Any]: return !array.isEmpty
+        default: return false
+        }
+    }
+
+    static func declaredDurationMS(_ object: [String: Any], depth: Int = 0) -> Int? {
+        var nested: [String: Any]?
+        for (key, value) in object {
+            let normalizedKey = normalized(key)
+            let number = (value as? NSNumber)?.doubleValue
+                ?? (value as? String).flatMap(Double.init)
+            if let number, number > 0 {
+                switch normalizedKey {
+                case "durationms", "streamdurationms", "playdurationms":
+                    return Int(number)
+                case "duration", "streamduration", "playduration", "interval":
+                    return number >= 10_000 ? Int(number) : Int(number * 1000)
+                default:
+                    break
+                }
+            }
+            if nested == nil, ["data", "result", "info"].contains(normalizedKey),
+               let dict = value as? [String: Any] {
+                nested = dict
+            }
+        }
+        if depth < 2, let nested {
+            return declaredDurationMS(nested, depth: depth + 1)
+        }
+        return nil
+    }
+
+    static func isPreviewDuration(trackDurationMS: Int,
+                                  streamDurationMS: Int?) -> Bool {
+        guard let streamDurationMS, streamDurationMS > 0,
+              trackDurationMS > 0,
+              trackDurationMS - streamDurationMS > 12_000 else { return false }
+        return streamDurationMS < trackDurationMS * 85 / 100
+    }
+
+    static func isDurationMismatch(trackDurationMS: Int,
+                                   streamDurationMS: Int?) -> Bool {
+        guard let streamDurationMS, streamDurationMS > 0,
+              trackDurationMS > 0 else { return false }
+        return streamDurationMS > trackDurationMS * 160 / 100
+            && streamDurationMS - trackDurationMS > 90_000
     }
 }
