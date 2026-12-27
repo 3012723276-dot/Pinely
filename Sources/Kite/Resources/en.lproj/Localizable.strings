@@ -1084,6 +1084,9 @@
 "查看更新日志" = "View Changelog";
 "冬季下雪" = "Winter Snowfall";
 "横屏封面流下雪" = "Snowfall in Landscape Cover Flow";
+"雪花随手机倾斜" = "Snow Follows Phone Tilt";
+"手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动" = "Tilt the phone left and snow drifts left, right and it drifts right; settled snow moves too";
+"重力感应强度" = "Gravity Sensitivity";
 "雪花大小" = "Snowflake Size";
 "雪花数量" = "Snowflake Count";
 "雪花速度" = "Snowflake Speed";

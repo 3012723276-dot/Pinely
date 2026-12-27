@@ -187,6 +187,8 @@ final class SettingsManager: ObservableObject {
         static let fluidNowPlayingBackground = "settings.fluidNowPlayingBackground"
         static let winterSnowfall = "settings.winterSnowfall"
         static let winterSnowfallCoverFlow = "settings.winterSnowfallCoverFlow"
+        static let winterSnowfallTilt = "settings.winterSnowfallTilt"
+        static let winterSnowfallTiltIntensity = "settings.winterSnowfallTiltIntensity"
         static let winterSnowfallSize = "settings.winterSnowfallSize"
         static let winterSnowfallCount = "settings.winterSnowfallCount"
         static let winterSnowfallSpeed = "settings.winterSnowfallSpeed"
@@ -587,6 +589,22 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(winterSnowfallCoverFlow, forKey: Keys.winterSnowfallCoverFlow) }
     }
 
+    /// 雪花随手机倾斜飘：手机往左偏雪往左飘、往右偏雪
+    /// 往右飘，落在卡片顶边上的积雪也跟着沿顶边滑动。
+    /// 默认开启；关掉雪只从上往下落、积雪不动。
+    @Published var winterSnowfallTilt: Bool {
+        didSet { UserDefaults.standard.set(winterSnowfallTilt, forKey: Keys.winterSnowfallTilt) }
+    }
+
+    /// 重力感应强度：倾斜时雪飘/积雪滑动的程度倍率，
+    /// 默认 1.0（100%），范围 50%–200%。只在「雪花随
+    /// 手机倾斜」打开时显示和生效。
+    static let winterSnowfallTiltIntensityRange = 0.5...2.0
+
+    @Published var winterSnowfallTiltIntensity: Double {
+        didSet { UserDefaults.standard.set(winterSnowfallTiltIntensity, forKey: Keys.winterSnowfallTiltIntensity) }
+    }
+
     /// 雪花大小/数量/速度默认都是 1.0（100%）。大小和数量
     /// 的基础值已按原 50% 的效果定：现在 100% 就是原来
     /// 50% 的大小和数量，200% 等于原来的 100%。
@@ -681,6 +699,8 @@ final class SettingsManager: ObservableObject {
         if !storedWinterSnowfall {
             defaults.set(false, forKey: Keys.winterSnowfallCoverFlow)
         }
+        winterSnowfallTilt = defaults.object(forKey: Keys.winterSnowfallTilt) as? Bool ?? true
+        winterSnowfallTiltIntensity = min(max(defaults.object(forKey: Keys.winterSnowfallTiltIntensity) as? Double ?? 1.0, Self.winterSnowfallTiltIntensityRange.lowerBound), Self.winterSnowfallTiltIntensityRange.upperBound)
         // 大小/数量基础值重定（原 50% 效果 = 现在 100%）：
         // 旧存值一次性乘 2 换算，视觉效果不变（原来调到
         // 50% 的升级后显示 100%、雪还是那么大那么多）；

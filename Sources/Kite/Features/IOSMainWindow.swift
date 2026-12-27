@@ -110,7 +110,14 @@ public struct IOSMainWindow: View {
                     WinterSnowfallView(
                         size: settings.winterSnowfallSize,
                         count: settings.winterSnowfallCount,
-                        speed: settings.winterSnowfallSpeed
+                        speed: settings.winterSnowfallSpeed,
+                        // 横屏封面流不管怎么晃，雪都不随重力
+                        // （2026-12-27 定）：飘雪不偏、积雪不滑，
+                        // 照常从上往下落。竖屏等其他页面才看
+                        // 「雪花随手机倾斜」开关。
+                        tiltEnabled: settings.winterSnowfallTilt
+                            && !isLandscapeCoverFlowSnowContext,
+                        tiltIntensity: settings.winterSnowfallTiltIntensity
                     )
                 }
             }
@@ -889,6 +896,8 @@ struct IOSLibraryView: View {
                                 size: settings.winterSnowfallSize,
                                 count: settings.winterSnowfallCount,
                                 speed: settings.winterSnowfallSpeed,
+                                tiltEnabled: settings.winterSnowfallTilt,
+                                tiltIntensity: settings.winterSnowfallTiltIntensity,
                                 isSheetLayer: true
                             )
                         }

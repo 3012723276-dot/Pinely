@@ -72,6 +72,16 @@ struct SettingsView: View {
                     Text("横屏封面流状态下是否下雪")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Toggle("雪花随手机倾斜", isOn: $settings.winterSnowfallTilt)
+                        .tint(.green)
+                    Text("手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    // 重力感应开关打开后才出来强度调节，
+                    // 关掉就收起来。
+                    if settings.winterSnowfallTilt {
+                        snowfallSlider("重力感应强度", value: $settings.winterSnowfallTiltIntensity, range: SettingsManager.winterSnowfallTiltIntensityRange)
+                    }
                     snowfallSlider("雪花大小", value: $settings.winterSnowfallSize, range: SettingsManager.winterSnowfallSizeRange)
                     snowfallSlider("雪花数量", value: $settings.winterSnowfallCount, range: SettingsManager.winterSnowfallCountRange)
                     snowfallSlider("雪花速度", value: $settings.winterSnowfallSpeed, range: SettingsManager.winterSnowfallSpeedRange)
