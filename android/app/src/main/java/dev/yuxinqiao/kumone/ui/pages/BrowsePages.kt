@@ -555,6 +555,7 @@ fun CrossPlatformPage(
     openPlaylist: (Playlist) -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     // 收藏的唯一数据源是 LocalStore（PinelyApp 的 favoriteKeys 同源）；
     // CrossPlatformFavoritesStore 需 Context 构造、签名未给，且与
@@ -566,6 +567,7 @@ fun CrossPlatformPage(
         .filter { it.second.isNotEmpty() }
     val queue = grouped.flatMap { it.second }
 
+    if (LandscapeTrackCoverFlow(t("跨平台收藏"), queue, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(title = t("跨平台收藏"), onBack = onBack) {
         if (queue.isEmpty()) {
             item {

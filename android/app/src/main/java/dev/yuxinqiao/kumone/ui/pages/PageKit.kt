@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,7 +28,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
@@ -45,6 +49,11 @@ import dev.yuxinqiao.kumone.ui.PinelyIcon
 
 /** Bottom space for the floating glass mini player + tab capsule. */
 val PageBottomSpace = 190.dp
+
+/** 横屏判定（最近播放/听歌报告/下载任务/设置等子页共用）。 */
+@Composable
+fun pageIsLandscape(): Boolean =
+    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
 @Composable
 fun PageHeader(title: String, onBack: () -> Unit, trailing: @Composable (() -> Unit)? = null) {
@@ -85,17 +94,40 @@ fun PageScaffold(
     title: String,
     onBack: () -> Unit,
     trailing: @Composable (() -> Unit)? = null,
+    bottomSpace: androidx.compose.ui.unit.Dp = PageBottomSpace,
     content: LazyListScope.() -> Unit,
 ) {
+    // 横屏适配：旋转由 sensor 触发（manifest/MainActivity），子页
+    // 内容居中限宽不拉满整屏，底部留白按横屏底栏高度收窄，
+    // 不再拿竖屏 190dp 吃掉大半屏高。竖屏原样。
+    val landscape = pageIsLandscape()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        PageHeader(title = title, onBack = onBack, trailing = trailing)
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
-            content()
-            item { Spacer(Modifier.height(PageBottomSpace)) }
+        Column(
+            modifier = Modifier
+                .widthIn(max = if (landscape) 860.dp else Dp.Unspecified)
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            PageHeader(title = title, onBack = onBack, trailing = trailing)
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                content()
+                item {
+                    Spacer(
+                        Modifier.height(
+                            if (landscape && bottomSpace > 110.dp) {
+                                110.dp
+                            } else {
+                                bottomSpace
+                            },
+                        ),
+                    )
+                }
+            }
         }
     }
 }

@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -113,7 +114,8 @@ fun SettingsPage(
     onCommonPlatformChanged: () -> Unit,
     message: (String) -> Unit,
 ) {
-    var subPage by remember { mutableStateOf(SettingsSubPage.MAIN) }
+    // rememberSaveable: recreation （深色/字体/进程被杀） stays on this sub-page
+    var subPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
     BackHandler(enabled = subPage != SettingsSubPage.MAIN) {
         subPage = SettingsSubPage.MAIN
     }
@@ -285,6 +287,50 @@ private fun SettingsMainPage(
     // iOS orderedAppLanguages: current language first, then the rest.
     val orderedLanguages = listOf(effectiveLanguage) +
         AppLanguage.entries.filter { it != effectiveLanguage }
+    // 自定义背景图 (Android-only, user-requested): pick an image, copy it
+    // into filesDir so it survives gallery-permission changes, persist the
+    // copy's path in AppSettings; PinelyTheme paints it behind the app.
+    val backgroundScope = rememberCoroutineScope()
+    val backgroundPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backgroundScope.launch {
+            val path = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.filesDir, "custom-background")
+                        .apply { mkdirs() }
+                    val target = File(
+                        dir,
+                        "background-${System.currentTimeMillis()}.img",
+                    )
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    } ?: error("unreadable")
+                    // Validate it decodes before keeping it.
+                    val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeFile(target.absolutePath, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        target.delete()
+                        error("undecodable")
+                    }
+                    // Drop the previous copy so replaced images do not pile up.
+                    settings.customBackgroundPath?.let { old ->
+                        if (old != target.absolutePath) File(old).delete()
+                    }
+                    target.absolutePath
+                }.getOrNull()
+            }
+            if (path == null) {
+                message(t("这张图片读不了，换一张试试"))
+            } else {
+                settings.updateCustomBackgroundPath(path)
+                message(t("背景图已设置"))
+            }
+        }
+    }
 
     PageScaffold(
         title = t("设置"),
@@ -419,6 +465,86 @@ private fun SettingsMainPage(
                     }
                 }
                 InCardCaption(t("调整界面文字与控件的整体大小"))
+                PageDivider()
+                // 自定义背景图 (Android-only): thumbnail + state, tap to
+                // pick/replace; clear row only while one is set.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { backgroundPicker.launch("image/*") }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val backgroundPath = settings.customBackgroundPath
+                    val thumbnail = remember(backgroundPath) {
+                        backgroundPath?.let { path ->
+                            runCatching {
+                                val bounds = BitmapFactory.Options().apply {
+                                    inJustDecodeBounds = true
+                                }
+                                BitmapFactory.decodeFile(path, bounds)
+                                var sample = 1
+                                while (bounds.outWidth / (sample * 2) >= 144 ||
+                                    bounds.outHeight / (sample * 2) >= 192
+                                ) {
+                                    sample *= 2
+                                }
+                                BitmapFactory.decodeFile(
+                                    path,
+                                    BitmapFactory.Options().apply {
+                                        inSampleSize = sample
+                                    },
+                                )?.asImageBitmap()
+                            }.getOrNull()
+                        }
+                    }
+                    if (thumbnail != null) {
+                        Image(
+                            bitmap = thumbnail,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(width = 27.dp, height = 36.dp)
+                                .clip(RoundedCornerShape(5.dp)),
+                        )
+                        Spacer(Modifier.size(9.dp))
+                    }
+                    Text(
+                        text = t("自定义背景图"),
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = t(if (backgroundPath != null) "已设置" else "未设置"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = 12.5.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    PinelyIcon(
+                        glyph = PinelyGlyph.ChevronRight,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        size = 14.dp,
+                    )
+                }
+                if (settings.customBackgroundPath != null) {
+                    PageDivider()
+                    PageRow(
+                        title = t("清除背景图"),
+                        showChevron = false,
+                        onClick = {
+                            val old = settings.customBackgroundPath
+                            settings.updateCustomBackgroundPath(null)
+                            backgroundScope.launch(Dispatchers.IO) {
+                                old?.let { File(it).delete() }
+                            }
+                            message(t("背景图已清除"))
+                        },
+                    )
+                }
                 PageDivider()
                 PageSwitchRow(
                     title = t("显示会员标识"),

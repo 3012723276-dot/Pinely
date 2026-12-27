@@ -55,6 +55,7 @@ import dev.yuxinqiao.kumone.data.netease.NeteaseWebClient
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import javax.net.ssl.SSLException
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -352,6 +353,55 @@ class NeteaseRepository(context: Context) {
                 val decoded = decodeUserPlaylistsResponse(execute(request))
                 decoded.error?.let(::error)
                 decoded.playlists
+            }
+        }
+
+    /**
+     * Playlists of EVERY saved NetEase account (「我的」页聚合）, each
+     * fetched with that slot's own cookie jar — the active account is
+     * never switched and Set-Cookie from a non-active slot is not
+     * absorbed into the shared jar. Falls back to the shared jar when
+     * no slot has been captured yet but a login exists.
+     */
+    suspend fun allAccountPlaylists(): List<FfiPlaylistSummary> =
+        loggedNetease("全部账号歌单加载") {
+            withContext(Dispatchers.IO) {
+                syncAccountSlot()
+                val saved = accountStore.accounts()
+                if (saved.isEmpty()) {
+                    val uid = account()?.userId
+                    if (uid == null || uid <= 0L) emptyList()
+                    else userPlaylists(uid, limit = 1000)
+                } else {
+                    saved.flatMap { account ->
+                        val uid = account.id.toLongOrNull()
+                        if (uid == null || uid <= 0L) {
+                            emptyList()
+                        } else {
+                            runCatching {
+                                val requestResult = buildUserPlaylistsRequest(
+                                    uid, 1000, 0, account.cookies,
+                                )
+                                val request = requestResult.request
+                                    ?: error(
+                                        requestResult.error
+                                            ?: "Unable to build library request",
+                                    )
+                                val decoded = decodeUserPlaylistsResponse(
+                                    execute(request, absorb = false),
+                                )
+                                decoded.error?.let(::error)
+                                decoded.playlists
+                            }.onFailure { error ->
+                                RunLog.warn(
+                                    "netease",
+                                    "网易云账号歌单加载失败（跳过该账号）",
+                                    error,
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+                }
             }
         }
 
@@ -881,11 +931,11 @@ class NeteaseRepository(context: Context) {
         return tracks
     }
 
-    private fun execute(request: FfiRequestSpec): String {
+    private fun execute(request: FfiRequestSpec, absorb: Boolean = true): String {
         var attempt = 0
         while (true) {
             try {
-                return executeOnce(request)
+                return executeOnce(request, absorb)
             } catch (error: Throwable) {
                 diagnostics.record(error.message.orEmpty())
                 val message = error.message.orEmpty()
@@ -907,7 +957,7 @@ class NeteaseRepository(context: Context) {
         }
     }
 
-    private fun executeOnce(request: FfiRequestSpec): String {
+    private fun executeOnce(request: FfiRequestSpec, absorb: Boolean = true): String {
         val connection = (URL(request.url).openConnection() as HttpURLConnection).apply {
             requestMethod = request.method
             connectTimeout = 8_000
@@ -924,7 +974,7 @@ class NeteaseRepository(context: Context) {
 
         return try {
             val status = connection.responseCode
-            absorbCookies(connection)
+            if (absorb) absorbCookies(connection)
             val stream = if (status in 200..399) connection.inputStream else connection.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (status !in 200..399) {
@@ -936,13 +986,46 @@ class NeteaseRepository(context: Context) {
         }
     }
 
+    /**
+     * Unblock （解灰） API fetch. Some audio-source CDN hosts
+     * (mobilecdn.kugou.com behind a Tencent CDN, …) serve a
+     * certificate that does not cover their hostname, so https dies
+     * with SSLPeerUnverifiedException and the whole source leg with
+     * it. For the whitelisted cleartext hosts in
+     * network_security_config.xml only, an SSL failure retries once
+     * over plain http instead of killing the source. No hostname
+     * verifier is relaxed and no other host gets the downgrade.
+     */
     private fun executeUnblock(request: FfiUnblockRequest): String {
-        val connection = (URL(request.url).openConnection() as HttpURLConnection).apply {
+        try {
+            return executeUnblockOnce(request.url, request.userAgent)
+        } catch (error: SSLException) {
+            val url = runCatching { URL(request.url) }.getOrNull()
+            if (url == null ||
+                !url.protocol.equals("https", ignoreCase = true) ||
+                url.host.lowercase() !in UNBLOCK_CLEARTEXT_HOSTS
+            ) {
+                throw error
+            }
+            RunLog.warn(
+                "netease",
+                "解灰接口证书不匹配，降级 http 重试（${url.host}）",
+                error,
+            )
+            return executeUnblockOnce(
+                "http://" + request.url.substring("https://".length),
+                request.userAgent,
+            )
+        }
+    }
+
+    private fun executeUnblockOnce(url: String, userAgent: String): String {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 6_000
             readTimeout = 6_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", request.userAgent)
+            setRequestProperty("User-Agent", userAgent)
         }
         return try {
             val status = connection.responseCode
@@ -1004,6 +1087,17 @@ class NoFullStreamException(message: String) : Exception(message)
 /** Rust `PlaybackDecodeError::NoPlayableUrl` display text; the FFI
  *  only carries a sentence, so classification keys off this prefix. */
 private const val NO_PLAYABLE_MESSAGE = "没有可播放的完整音源"
+
+/** Audio-source CDN hosts allowed cleartext in
+ *  network_security_config.xml; only these may downgrade to http
+ *  when their CDN certificate does not cover the hostname. Keep
+ *  the two lists in sync. */
+private val UNBLOCK_CLEARTEXT_HOSTS = setOf(
+    "mobilecdn.kugou.com",
+    "trackercdn.kugou.com",
+    "search.kuwo.cn",
+    "antiserver.kuwo.cn",
+)
 
 data class SearchPage(
     val songs: List<FfiSearchTrack>,

@@ -242,8 +242,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
      * candidate answers with nothing usable this throws
      * [SodaPlaylistSyncException] instead of showing fake playlists.
      */
-    suspend fun userPlaylists(): List<Playlist> = io {
-        val cookie = sessionStore.activeCookie()
+    /**
+     * [cookieOverride] fetches a specific saved account's playlists
+     * without switching the active slot (「我的」页聚合全部账号）;
+     * null = the active account, as before.
+     */
+    suspend fun userPlaylists(cookieOverride: String? = null): List<Playlist> = io {
+        val cookie = cookieOverride ?: sessionStore.activeCookie()
             ?: throw SodaPlaylistSyncException()
         if (!SodaSessionStore.hasSession(cookie)) {
             throw SodaPlaylistSyncException(
@@ -256,7 +261,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 SodaHttp.baseQuery() + listOf("cursor" to "0", "count" to "100"),
             )
             val data = try {
-                http.get(url)
+                http.get(url, explicitCookie = cookie)
             } catch (_: Exception) {
                 continue
             }
@@ -270,14 +275,16 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         // Fallback: pc/me -> pc/user/playlist, refreshing the session once.
         val meUrl = http.apiUrl("pc/me", SodaHttp.baseQuery())
         var meData = try {
-            http.get(meUrl)
+            http.get(meUrl, explicitCookie = cookie)
         } catch (_: Exception) {
             null
         }
         if (meData?.let { SodaParsers.parseUserId(it) } == null) {
-            http.refreshSession()
+            // Session refresh merges into the ACTIVE slot only; never
+            // run it for a non-active account's fetch.
+            if (cookieOverride == null) http.refreshSession()
             meData = try {
-                http.get(meUrl)
+                http.get(meUrl, explicitCookie = cookie)
             } catch (_: Exception) {
                 null
             }
@@ -295,7 +302,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             ),
         )
         val playlists = try {
-            SodaParsers.parseUserPlaylists(http.get(url))
+            SodaParsers.parseUserPlaylists(http.get(url, explicitCookie = cookie))
         } catch (_: Exception) {
             emptyList()
         }

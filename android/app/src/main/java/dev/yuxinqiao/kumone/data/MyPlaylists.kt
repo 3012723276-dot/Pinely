@@ -4,6 +4,8 @@ import android.content.Context
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 /**
  * 「我的歌单」platform aggregation (iOS LocalPlaylistsView): each
@@ -158,6 +160,72 @@ object MyPlaylists {
     ): List<Playlist> {
         val seen = exclude.mapTo(HashSet()) { it.id }
         return playlists.filter { it.id.isNotBlank() && seen.add(it.id) }
+    }
+
+    /**
+     * Every playlist of EVERY signed-in account on all three
+     * platforms (「我的」页底部「我的歌单」区）: each saved account is
+     * fetched with its own credentials, in parallel, without
+     * switching any platform's active account. One account failing
+     * (expired session etc.) is logged and skipped — it never blanks
+     * the other accounts. Local playlists are the page's own section
+     * and always render above this list.
+     */
+    suspend fun loadAllAccounts(
+        context: Context,
+        clients: Map<MusicPlatform, PlatformClient>,
+    ): List<Playlist> = coroutineScope {
+        val netease = async {
+            runCatching {
+                NeteaseRepository(context).allAccountPlaylists()
+                    .map { it.toPlaylist() }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                RunLog.warn("my-playlists", "网易云全部账号歌单加载失败", error)
+            }.getOrDefault(emptyList())
+        }
+        val qq = async {
+            val client = clients[MusicPlatform.QQ] as? QQPlatformClientImpl
+            if (client == null) {
+                emptyList()
+            } else {
+                client.store.slots().flatMap { slot ->
+                    runCatching {
+                        val result = client.api.userPlaylists(slot.id, slot.cookie)
+                        result.created + result.subscribed
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        RunLog.warn(
+                            "my-playlists",
+                            "QQ音乐账号歌单加载失败（跳过该账号）",
+                            error,
+                        )
+                    }.getOrDefault(emptyList())
+                }
+            }
+        }
+        val soda = async {
+            val client = clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
+            if (client == null) {
+                emptyList()
+            } else {
+                client.sessionStore.accounts().flatMap { account ->
+                    runCatching {
+                        client.userPlaylists(account.cookie)
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        RunLog.warn(
+                            "my-playlists",
+                            "汽水音乐账号歌单加载失败（跳过该账号）",
+                            error,
+                        )
+                    }.getOrDefault(emptyList())
+                }
+            }
+        }
+        val seen = HashSet<String>()
+        (netease.await() + qq.await() + soda.await())
+            .filter { it.id.isNotBlank() && seen.add("${it.platform.name}:${it.id}") }
     }
 
     /**

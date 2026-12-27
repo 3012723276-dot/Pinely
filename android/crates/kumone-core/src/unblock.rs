@@ -257,8 +257,12 @@ pub fn decode_kuwo_convert_response(body: &str) -> Option<String> {
 pub fn kugou_search_request(track: &UnblockTrack) -> UnblockHttpRequest {
     let query = encoded_keyword(track);
     UnblockHttpRequest {
+        // http on purpose (iOS parity): mobilecdn.kugou.com sits
+        // behind a Tencent CDN whose certificate does not cover the
+        // hostname, so https dies with SSLPeerUnverified. Cleartext
+        // for this host is whitelisted in network_security_config.xml.
         url: format!(
-            "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={query}&page=1&pagesize=10"
+            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={query}&page=1&pagesize=10"
         ),
         user_agent: "Mozilla/5.0".to_owned(),
     }

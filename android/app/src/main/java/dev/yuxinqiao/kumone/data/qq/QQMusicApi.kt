@@ -50,35 +50,40 @@ class QQMusicApi(private val store: QQSessionStore) {
 
     // ---- Identity / comm blocks ----
 
-    private fun cookie(): String? = store.activeCookie()
+    private fun cookie(explicit: String? = null): String? =
+        explicit ?: store.activeCookie()
 
     /** g_tk from the session key; 5381 when signed out (iOS gTK). */
-    fun gTK(): Int {
-        val fields = QQHttp.cookieFields(cookie())
+    fun gTK(explicitCookie: String? = null): Int {
+        val fields = QQHttp.cookieFields(cookie(explicitCookie))
         for (key in listOf("qm_keyst", "qqmusic_key", "p_skey", "skey")) {
             fields[key]?.let { return QQHttp.gTK(it) }
         }
         return 5381
     }
 
-    private fun authst(): String? {
-        val fields = QQHttp.cookieFields(cookie())
+    private fun authst(explicitCookie: String? = null): String? {
+        val fields = QQHttp.cookieFields(cookie(explicitCookie))
         return fields["qm_keyst"] ?: fields["qqmusic_key"]
     }
 
-    private fun musicuComm(): JSONObject = JSONObject()
+    private fun musicuComm(
+        uinOverride: String? = null,
+        explicitCookie: String? = null,
+    ): JSONObject = JSONObject()
         .put("ct", 24).put("cv", 4747474).put("format", "json")
         .put("inCharset", "utf-8").put("outCharset", "utf-8")
         .put("notice", 0).put("platform", "yqq.json")
         .put("needNewCode", 1)
-        .put("uin", store.activeUin()?.toLongOrNull() ?: 0L)
-        .put("g_tk_new_20200303", gTK()).put("g_tk", gTK())
+        .put("uin", (uinOverride ?: store.activeUin())?.toLongOrNull() ?: 0L)
+        .put("g_tk_new_20200303", gTK(explicitCookie))
+        .put("g_tk", gTK(explicitCookie))
 
     /** One musicu POST with full comm + authst (iOS musicu(module:method:param:)). */
     internal suspend fun musicu(module: String, method: String, param: JSONObject): ByteArray =
         withContext(Dispatchers.IO) {
             val comm = musicuComm()
-            authst()?.let { comm.put("authst", it) }
+            authst(explicitCookie)?.let { comm.put("authst", it) }
             val body = JSONObject()
                 .put(
                     "req_1",
@@ -97,10 +102,17 @@ class QQMusicApi(private val store: QQSessionStore) {
             }
         }
 
-    private suspend fun fetchGet(url: String, useCookie: Boolean = true): ByteArray =
+    private suspend fun fetchGet(
+        url: String,
+        useCookie: Boolean = true,
+        explicitCookie: String? = null,
+    ): ByteArray =
         withContext(Dispatchers.IO) {
             try {
-                QQHttp.getBytes(url, explicitCookie = if (useCookie) cookie() else null)
+                QQHttp.getBytes(
+                    url,
+                    explicitCookie = if (useCookie) cookie(explicitCookie) else null,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -123,12 +135,12 @@ class QQMusicApi(private val store: QQSessionStore) {
      * with code 1000 (iOS QQQRLoginClient note); g_tk then derives
      * from p_skey, or is the signed-out 5381 when no key is present.
      */
-    private fun sessionNote(): String {
-        val fields = QQHttp.cookieFields(cookie())
+    private fun sessionNote(explicitCookie: String? = null): String {
+        val fields = QQHttp.cookieFields(cookie(explicitCookie))
         val hasMusicKey = fields["qm_keyst"] != null || fields["qqmusic_key"] != null
         return "登录字段名=[${fields.keys.sorted().joinToString(",")}]" +
             "，音乐凭证有=$hasMusicKey" +
-            "，g_tk为未登录值=${gTK() == 5381}"
+            "，g_tk为未登录值=${gTK(explicitCookie) == 5381}"
     }
 
     // ---- Search (ag-1 encrypted channel + smartbox fallback) ----
@@ -581,13 +593,28 @@ class QQMusicApi(private val store: QQSessionStore) {
      * always has at least「我喜欢」, so empty means the session or a
      * payload shape is wrong, and the log must say which.
      */
-    suspend fun userPlaylists(): QQUserPlaylists {
-        val uin = store.activeUin() ?: throw QQException.NotLoggedIn()
-        RunLog.info("qqmusic", "QQ我的歌单开始加载：${sessionNote()}")
+    /**
+     * [uinOverride]/[cookieOverride] fetch a specific saved account's
+     * playlists without switching the active slot (「我的」页聚合全部
+     * 账号）; null = the active account, as before.
+     */
+    suspend fun userPlaylists(
+        uinOverride: String? = null,
+        cookieOverride: String? = null,
+    ): QQUserPlaylists {
+        val uin = uinOverride ?: store.activeUin()
+            ?: throw QQException.NotLoggedIn()
+        RunLog.info("qqmusic", "QQ我的歌单开始加载：${sessionNote(cookieOverride)}")
         return coroutineScope {
-            val profile = async { tryResult { profileHomePlaylists(uin) } }
-            val byUin = async { tryResult { createdPlaylistsByUin(uin) } }
-            val collected = async { tryResult { collectedPlaylists(uin) } }
+            val profile = async {
+                tryResult { profileHomePlaylists(uin, cookieOverride) }
+            }
+            val byUin = async {
+                tryResult { createdPlaylistsByUin(uin, cookieOverride) }
+            }
+            val collected = async {
+                tryResult { collectedPlaylists(uin, cookieOverride) }
+            }
             val profileResult = profile.await()
             val byUinResult = byUin.await()
             val collectedResult = collected.await()
@@ -606,7 +633,7 @@ class QQMusicApi(private val store: QQSessionStore) {
             } ?: "收藏歌单${collectedPlaylists.size}个"
 
             if ((profilePlaylists?.created.isNullOrEmpty()) && byUinEntries.isEmpty()) {
-                val dissResult = tryResult { createdDissPlaylists(uin) }
+                val dissResult = tryResult { createdDissPlaylists(uin, cookieOverride) }
                 val dissEntries = dissResult.getOrDefault(emptyList())
                 byUinNote += dissResult.exceptionOrNull()?.let {
                     "；创建列表兜底失败（${it.message}）"
@@ -619,7 +646,7 @@ class QQMusicApi(private val store: QQSessionStore) {
             val summary = "QQ歌单分类：$profileNote；$byUinNote；$collectedNote；" +
                 "合并后创建${merged.created.size}/收藏${merged.subscribed.size}"
             if (merged.isEmpty) {
-                RunLog.warn("qqmusic", "$summary，无可用来源；${sessionNote()}")
+                RunLog.warn("qqmusic", "$summary，无可用来源；${sessionNote(cookieOverride)}")
                 merged.classificationBasis.forEach {
                     RunLog.info("qqmusic", "QQ歌单分类依据 $it")
                 }
@@ -635,7 +662,7 @@ class QQMusicApi(private val store: QQSessionStore) {
                 }
                 throw when {
                     loginRejected -> QQException.ApiCode(1000)
-                    authst() == null -> QQException.BadResponse(
+                    authst(cookieOverride) == null -> QQException.BadResponse(
                         "QQ登录态不完整（没换到音乐凭证），歌单加载不出来，" +
                             "请退出QQ账号后重新扫码登录",
                     )
@@ -690,18 +717,21 @@ class QQMusicApi(private val store: QQSessionStore) {
      * /collect/songlist shape). One wide page covers any realistic
      * collection; the total is logged so a truncated page is visible.
      */
-    private suspend fun collectedPlaylists(uin: String): List<Playlist> {
+    private suspend fun collectedPlaylists(
+        uin: String,
+        explicitCookie: String? = null,
+    ): List<Playlist> {
         val url = QQHttp.queryUrl(
             "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg",
             listOf(
-                "g_tk" to gTK().toString(), "inCharset" to "utf-8",
+                "g_tk" to gTK(explicitCookie).toString(), "inCharset" to "utf-8",
                 "outCharset" to "utf-8", "notice" to "0", "format" to "json",
                 "platform" to "h5", "needNewCode" to "1", "cid" to "205360956",
                 "ct" to "20", "userid" to uin, "reqtype" to "3",
                 "sin" to "0", "ein" to "200",
             ),
         )
-        return parseCollectedPlaylists(fetchGet(url))
+        return parseCollectedPlaylists(fetchGet(url, explicitCookie = explicitCookie))
     }
 
     internal fun parseCollectedPlaylists(data: ByteArray): List<Playlist> {
@@ -753,6 +783,7 @@ class QQMusicApi(private val store: QQSessionStore) {
      */
     private suspend fun createdDissPlaylists(
         uin: String,
+        explicitCookie: String? = null,
     ): List<CreatedByUinEntry> {
         val url = QQHttp.queryUrl(
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss",
@@ -764,7 +795,7 @@ class QQMusicApi(private val store: QQSessionStore) {
                 "platform" to "yqq.json", "needNewCode" to "0",
             ),
         )
-        return parseCreatedDissPlaylists(fetchGet(url))
+        return parseCreatedDissPlaylists(fetchGet(url, explicitCookie = explicitCookie))
     }
 
     internal fun parseCreatedDissPlaylists(
@@ -817,32 +848,42 @@ class QQMusicApi(private val store: QQSessionStore) {
         }
     }
 
-    private suspend fun profileHomePlaylists(uin: String): QQUserPlaylists {
+    private suspend fun profileHomePlaylists(
+        uin: String,
+        explicitCookie: String? = null,
+    ): QQUserPlaylists {
         val url = QQHttp.queryUrl(
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
             listOf(
-                "g_tk" to gTK().toString(), "inCharset" to "utf-8",
+                "g_tk" to gTK(explicitCookie).toString(), "inCharset" to "utf-8",
                 "outCharset" to "utf-8", "notice" to "0", "format" to "json",
                 "platform" to "h5", "needNewCode" to "1", "cid" to "205360838",
                 "ct" to "20", "userid" to uin, "reqfrom" to "1", "reqtype" to "0",
             ),
         )
-        return parseUserPlaylists(fetchGet(url))
+        return parseUserPlaylists(fetchGet(url, explicitCookie = explicitCookie))
     }
 
     internal data class CreatedByUinEntry(val playlist: Playlist, val dirId: Int?)
 
     /** Shape variants tried in turn; first non-empty wins (iOS Beta17). */
-    private suspend fun createdPlaylistsByUin(uin: String): List<CreatedByUinEntry> {
+    private suspend fun createdPlaylistsByUin(
+        uin: String,
+        explicitCookie: String? = null,
+    ): List<CreatedByUinEntry> {
         val uinLong = uin.toLongOrNull() ?: 0L
         val webComm = JSONObject()
             .put("ct", 24).put("cv", 0).put("format", "json")
             .put("inCharset", "utf-8").put("outCharset", "utf-8")
             .put("notice", 0).put("platform", "yqq.json")
             .put("needNewCode", 1).put("uin", uinLong)
-            .put("g_tk_new_20200303", gTK()).put("g_tk", gTK())
+            .put("g_tk_new_20200303", gTK(explicitCookie))
+            .put("g_tk", gTK(explicitCookie))
         val shapes = listOf(
-            Triple("uin数字+桌面comm", JSONObject().put("uin", uinLong), musicuComm()),
+            Triple(
+                "uin数字+桌面comm", JSONObject().put("uin", uinLong),
+                musicuComm(uin, explicitCookie),
+            ),
             Triple("uin字符串+网页comm", JSONObject().put("uin", uin), webComm),
             Triple(
                 "hostUin+网页comm",
@@ -868,7 +909,10 @@ class QQMusicApi(private val store: QQSessionStore) {
                     )
                     .put("comm", comm)
                 val data = withContext(Dispatchers.IO) {
-                    QQHttp.postJson(MUSICU_URL, body, explicitCookie = cookie())
+                    QQHttp.postJson(
+                        MUSICU_URL, body,
+                        explicitCookie = cookie(explicitCookie),
+                    )
                 }
                 val entries = parseCreatedByUin(data)
                 RunLog.info(

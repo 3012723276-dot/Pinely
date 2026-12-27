@@ -90,9 +90,17 @@ class PlayerEngine(context: Context) {
     /** Source serving the current track, when known (manual switch). */
     val currentSourceName: String? get() = currentSourceNameState
 
-    /** Resolves a track to a full-track playable URL. Throw to skip the track.
-     *  Invoked on Dispatchers.IO; implementations may still switch dispatchers. */
-    var resolver: (suspend (Track) -> String)? = null
+    /**
+     * Resolves a track to a full-track playable URL. Throw to skip the track.
+     * Invoked on Dispatchers.IO; implementations may still switch dispatchers.
+     * The second argument is the foreground play generation when the user is
+     * waiting on this resolve, or null for a background next-track prefetch.
+     * Matching UI （音源匹配中 capsule / 已切换到X banner / current-source
+     * reporting) must only fire for a non-null generation: a prefetch walking
+     * the grey sources for the NEXT song used to light the capsule up over
+     * the song already playing and nothing ever cleared it.
+     */
+    var resolver: (suspend (Track, Int?) -> String)? = null
 
     /** Called on the main thread each time a track actually starts. */
     var onTrackStarted: ((Track) -> Unit)? = null
@@ -158,6 +166,12 @@ class PlayerEngine(context: Context) {
     // the user already skipped past is discarded instead of hijacking playback.
     private var playGeneration = 0
 
+    // True only while playAt is awaiting a foreground resolve. STATE_READY
+    // clears any stuck matching state, but not while a manual source switch
+    // is still resolving over the currently-playing stream.
+    @Volatile
+    private var foregroundResolveInFlight = false
+
     /** Next-track stream prefetched while the current song plays, so
      *  切歌 does not wait on resolve/matching. Keyed by track key,
      *  valid 10 minutes (stream URLs expire). */
@@ -183,6 +197,8 @@ class PlayerEngine(context: Context) {
             syncPlayingState()
             when (playbackState) {
                 Player.STATE_READY -> {
+                    // Playback actually started: matching UI must be gone.
+                    if (!foregroundResolveInFlight) clearMatching()
                     consecutiveFailures = 0
                     bufferingSinceMs = 0L
                     bufferingStallLogged = false
@@ -364,10 +380,17 @@ class PlayerEngine(context: Context) {
      */
     fun updateLyrics(trackKey: String, lines: List<LyricLine>) {
         if (currentTrack?.key != trackKey) return
+        // 横竖屏/重建后 UI 歌词状态先是空的，别拿空列表把引擎里
+        // 已加载好的歌词冲掉（冲掉后竖屏回来也只剩暂无歌词）。
+        if (lines.isEmpty() && lyricsTrackKey == trackKey && lyricsLines.isNotEmpty()) return
         lyricsTrackKey = trackKey
         lyricsLines = lines
         refreshLockScreenLyrics()
     }
+
+    /** Process-level lyrics cache: survives Activity recreation. */
+    fun cachedLyrics(trackKey: String): List<LyricLine> =
+        if (lyricsTrackKey == trackKey) lyricsLines else emptyList()
 
     /**
      * Resolver-side progress report for the 音源匹配中 UI: call with the
@@ -375,9 +398,21 @@ class PlayerEngine(context: Context) {
      * scheduler's `onSourceSwitch`), and with null when it settles.
      * [isResolving] itself is owned by the engine around the resolver.
      */
-    fun notifySourceMatching(sourceName: String?) {
-        resolvingSourceNameState = sourceName
-        if (sourceName != null) resolvingState = true
+    fun notifySourceMatching(sourceName: String?, generation: Int) {
+        // Stale resolves (user already skipped) and prefetches (which never
+        // call this) must not touch the current track's matching UI.
+        if (generation != playGeneration) return
+        if (sourceName == null) {
+            clearMatching()
+        } else {
+            resolvingSourceNameState = sourceName
+            resolvingState = true
+        }
+    }
+
+    private fun clearMatching() {
+        resolvingState = false
+        resolvingSourceNameState = null
     }
 
     /** Records which source ended up serving the current track. */
@@ -467,8 +502,9 @@ class PlayerEngine(context: Context) {
                     "（${track.platform.displayName}，队列 ${index + 1}/${queueState.size}）",
             )
         }
-        val resolve = forcedResolver ?: resolver
-        if (resolve == null) {
+        val resolve = resolver
+        if (resolve == null && forcedResolver == null) {
+            clearMatching()
             RunLog.error("player", "音源未就绪，无法播放《${track.title}》")
             isPlayingState = false
             onError?.invoke("音源未就绪，无法播放《${track.title}》")
@@ -477,6 +513,7 @@ class PlayerEngine(context: Context) {
 
         resolvingState = true
         resolvingSourceNameState = forcedSourceName
+        foregroundResolveInFlight = true
         val resolveStartMs = System.currentTimeMillis()
         var fromPrefetch = false
         val url = try {
@@ -484,17 +521,20 @@ class PlayerEngine(context: Context) {
                 ?.takeIf { System.currentTimeMillis() - it.first < 10 * 60_000L }
                 ?.second
             if (cached != null) fromPrefetch = true
-            cached ?: withContext(Dispatchers.IO) { resolve(track) }
+            cached ?: withContext(Dispatchers.IO) {
+                if (forcedResolver != null) forcedResolver(track)
+                else resolve!!(track, generation)
+            }
         } catch (e: CancellationException) {
             if (generation == playGeneration) {
-                resolvingState = false
-                resolvingSourceNameState = null
+                foregroundResolveInFlight = false
+                clearMatching()
             }
             throw e
         } catch (e: Exception) {
             if (generation == playGeneration) {
-                resolvingState = false
-                resolvingSourceNameState = null
+                foregroundResolveInFlight = false
+                clearMatching()
                 if (forced) {
                     RunLog.warn(
                         "player",
@@ -516,8 +556,8 @@ class PlayerEngine(context: Context) {
             return
         }
         if (generation != playGeneration) return
-        resolvingState = false
-        resolvingSourceNameState = null
+        foregroundResolveInFlight = false
+        clearMatching()
         RunLog.info(
             "player",
             "播放地址解析成功：《${track.title}》" +
@@ -540,6 +580,7 @@ class PlayerEngine(context: Context) {
             .setMediaMetadata(buildMetadata(track, lyricLine = null))
             .build()
 
+        clearMatching()
         player.setMediaItem(item)
         player.prepare()
         player.play()
@@ -566,7 +607,8 @@ class PlayerEngine(context: Context) {
         scope.launch {
             isPrefetching = true
             try {
-                val url = withContext(Dispatchers.IO) { resolve(track) }
+                // null generation = background prefetch: no matching UI.
+                val url = withContext(Dispatchers.IO) { resolve(track, null) }
                 prefetchedUrls[track.key] = System.currentTimeMillis() to url
             } catch (e: Exception) {
                 // Prefetch failure stays off-screen (the real play

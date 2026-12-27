@@ -173,6 +173,9 @@ fun PlayerMoreMenu(
     message: (String) -> Unit,
     pluginSources: List<PluginSourceOption>? = null,
     onSwitchPluginSource: ((PluginSourceOption) -> Unit)? = null,
+    onOpenRoam: (() -> Unit)? = null,
+    onVolume: (() -> Unit)? = null,
+    onToggleQueue: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -398,6 +401,30 @@ fun PlayerMoreMenu(
                 },
             )
             MenuDivider()
+            if (onOpenRoam != null) {
+                MenuRow(
+                    title = t("漫游"),
+                    glyph = PinelyGlyph.Roam,
+                    onClick = { onDismiss(); onOpenRoam() },
+                )
+                MenuDivider()
+            }
+            if (onVolume != null) {
+                MenuRow(
+                    title = t("音量"),
+                    glyph = PinelyGlyph.Wave,
+                    onClick = { onDismiss(); onVolume() },
+                )
+                MenuDivider()
+            }
+            if (onToggleQueue != null) {
+                MenuRow(
+                    title = t("播放队列"),
+                    glyph = PinelyGlyph.Queue,
+                    onClick = { onDismiss(); onToggleQueue() },
+                )
+                MenuDivider()
+            }
 
             // 下载 (iOS TrackDownloadActions entry; state variants such as
             // 移除下载/暂停下载 are the caller's download manager concern).

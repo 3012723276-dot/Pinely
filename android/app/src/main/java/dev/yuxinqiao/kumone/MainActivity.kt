@@ -1,6 +1,7 @@
 package dev.yuxinqiao.kumone
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +17,9 @@ import dev.yuxinqiao.kumone.ui.PinelyTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 推荐/精选/漫游横屏不旋转：unspecified 跟系统旋转锁走，
+        // 锁着就永远竖屏。sensor 按物理方向转（竖+左右横）。
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
         enableEdgeToEdge()
         // 播放状态栏（媒体通知）需要通知权限；只声明不请求的话
         // Android 13+ 上通知永远不显示。
@@ -33,7 +37,11 @@ class MainActivity : ComponentActivity() {
         val settings = AppSettings(applicationContext)
         I18n.sync(settings)
         setContent {
-            PinelyTheme(appearance = settings.appearance, uiScale = settings.uiScale) {
+            PinelyTheme(
+                appearance = settings.appearance,
+                uiScale = settings.uiScale,
+                customBackgroundPath = settings.customBackgroundPath,
+            ) {
                 PinelyApp(settings = settings)
             }
         }

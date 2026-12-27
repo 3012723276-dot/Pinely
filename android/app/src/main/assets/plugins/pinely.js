@@ -1,6 +1,6 @@
 /*!
  * @name Pinely
- * @description 内置音源插件
+ * @description 凜江劍起雪
  * @version 1.0.0
  * @author Pinely
  * @homepage https://musicfreepluginshub.2020818.xyz/plugins.json

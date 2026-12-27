@@ -219,12 +219,13 @@ public struct IOSMainWindow: View {
         .modifier(NowPlayingLoginPresenter())
     }
 
-    /// Beta17: in iPhone landscape Cover Flow (the「我的」playlist
-    /// wall and playlist-track flow) the whole bottom tab row —
-    /// 推荐/精选/漫游/我的 plus search — is removed and only the
-    /// mini player stays, pinned to the very bottom. Rotating back
-    /// to portrait restores the tab bar. Other landscape pages keep
-    /// the tab bar; this only applies where Cover Flow is showing.
+    /// Standing rule (2026-12-27): in iPhone landscape Cover Flow
+    /// (the「我的」playlist wall and every playlist-track flow) the
+    /// bottom tab row — 推荐/精选/漫游/我的 plus search — AND the
+    /// mini player (playback-status bar) are always removed, same
+    /// as Android. Rotating back to portrait restores both. Other
+    /// landscape pages keep them; this only applies where Cover
+    /// Flow is showing.
     private var hidesTabBarForLandscapeCoverFlow: Bool {
         guard settings.coverFlowEnabled, verticalSizeClass == .compact else {
             return false
@@ -237,7 +238,11 @@ public struct IOSMainWindow: View {
                 || PlatformAccountStore.storedQishuiCookie != nil
         }
         switch binding(for: selectedTab).wrappedValue.last {
-        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_):
+        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_),
+             .localPlaylist(_):
+            // 本地歌单详情横屏同样是曲目封面流
+            // (LocalPlaylistsView.showsTrackCoverFlow)，此前漏了
+            // 这个入口，底栏+播放条还在、挡封面。
             return true
         case .likedSongs, .library:
             // Beta18:「我喜欢」/资料库横屏同样是封面流，底下

@@ -2,6 +2,9 @@ package dev.yuxinqiao.kumone.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +49,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -54,6 +59,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +70,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import android.content.res.Configuration
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -84,6 +92,7 @@ import dev.yuxinqiao.kumone.data.LyricLine
 import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
 import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
+import dev.yuxinqiao.kumone.data.MyPlaylists
 import dev.yuxinqiao.kumone.data.AudioSources
 import dev.yuxinqiao.kumone.data.NeteaseRepository
 import dev.yuxinqiao.kumone.data.NoFullStreamException
@@ -125,6 +134,9 @@ import dev.yuxinqiao.kumone.ui.pages.CrossPlatformPage
 import dev.yuxinqiao.kumone.ui.pages.DownloadedPage
 import dev.yuxinqiao.kumone.ui.pages.ImmersivePlayerScreen
 import dev.yuxinqiao.kumone.ui.pages.LibraryData
+import dev.yuxinqiao.kumone.ui.pages.LibCoverFlowItem
+import dev.yuxinqiao.kumone.ui.pages.LibCoverFlowPage
+import dev.yuxinqiao.kumone.ui.pages.LandscapeTrackCoverFlow
 import dev.yuxinqiao.kumone.ui.pages.LibraryPage
 import dev.yuxinqiao.kumone.ui.pages.LikedSongsPage
 import dev.yuxinqiao.kumone.ui.pages.ListeningReportPage
@@ -182,6 +194,84 @@ private enum class SubPage {
 }
 
 private data class TrackListRoute(val title: String, val kind: TrackListKind)
+
+/**
+ * Savers for navigation state. Rotation no longer recreates the Activity
+ * (configChanges in the manifest), but dark-mode / font-scale / locale
+ * changes and process death still do — plain remember reset the user to
+ * 推荐 with the player closed. Everything that decides "which page am I
+ * on" is rememberSaveable with these.
+ */
+private val PinelyTabSaver = listSaver<PinelyTab, String>(
+    save = { listOf(it.name) },
+    restore = { runCatching { PinelyTab.valueOf(it[0]) }.getOrDefault(PinelyTab.Recommend) },
+)
+
+private val SubPageSaver = listSaver<SubPage?, String>(
+    save = { listOf(it?.name ?: "") },
+    restore = { name -> SubPage.entries.firstOrNull { it.name == name[0] } },
+)
+
+private val TrackListRouteSaver = listSaver<TrackListRoute?, String>(
+    save = { route -> route?.let { listOf(it.title, it.kind.name) } ?: emptyList() },
+    restore = { saved ->
+        if (saved.size < 2) null else TrackListRoute(
+            title = saved[0],
+            kind = runCatching { TrackListKind.valueOf(saved[1]) }
+                .getOrDefault(TrackListKind.Favorites),
+        )
+    },
+)
+
+private val PlaylistSaver = listSaver<Playlist?, Any>(
+    save = { playlist ->
+        playlist?.let {
+            listOf(
+                it.id, it.platform.name, it.name, it.coverUrl ?: "",
+                it.trackCount, it.playCount, it.description ?: "",
+            )
+        } ?: emptyList()
+    },
+    restore = { saved ->
+        if (saved.size < 7) null else Playlist(
+            id = saved[0] as String,
+            platform = runCatching { MusicPlatform.valueOf(saved[1] as String) }
+                .getOrDefault(MusicPlatform.NETEASE),
+            name = saved[2] as String,
+            coverUrl = (saved[3] as String).ifEmpty { null },
+            trackCount = (saved[4] as Number).toLong(),
+            playCount = (saved[5] as Number).toLong(),
+            description = (saved[6] as String).ifEmpty { null },
+        )
+    },
+)
+
+private val TrackSaver = listSaver<Track?, Any>(
+    save = { track ->
+        track?.let {
+            listOf(
+                it.id, it.platform.name, it.title, it.artists, it.album,
+                it.coverUrl ?: "", it.durationMs, it.subtitle ?: "",
+                it.grey, it.vip,
+            )
+        } ?: emptyList()
+    },
+    restore = { saved ->
+        if (saved.size < 10) null else Track(
+            id = saved[0] as String,
+            platform = runCatching { MusicPlatform.valueOf(saved[1] as String) }
+                .getOrDefault(MusicPlatform.NETEASE),
+            title = saved[2] as String,
+            artists = saved[3] as String,
+            album = saved[4] as String,
+            coverUrl = (saved[5] as String).ifEmpty { null },
+            durationMs = (saved[6] as Number).toLong(),
+            subtitle = (saved[7] as String).ifEmpty { null },
+            grey = saved[8] as Boolean,
+            vip = saved[9] as Boolean,
+        )
+    },
+)
 
 /** 漫游模式 per platform, named the way each platform names them (iOS Roaming.swift). */
 private fun roamModes(platform: MusicPlatform): List<String> = when (platform) {
@@ -352,20 +442,67 @@ fun PinelyApp(settings: AppSettings) {
         context.applicationContext.getSharedPreferences("pinely-ui", 0)
     }
 
-    var tab by remember { mutableStateOf(PinelyTab.Recommend) }
-    var detailPlaylist by remember { mutableStateOf<Playlist?>(null) }
-    var trackListRoute by remember { mutableStateOf<TrackListRoute?>(null) }
-    var subPage by remember { mutableStateOf<SubPage?>(null) }
-    var showSearch by remember { mutableStateOf(false) }
-    var commentsTrack by remember { mutableStateOf<Track?>(null) }
+    // Navigation state is rememberSaveable (see savers above): any
+    // Activity recreation must land back on the same tab / sub-page /
+    // playlist / search / comments, never reset to 推荐. Explicit keys:
+    // positional saveable keys shift if composition structure above
+    // changes, which would restore the wrong slot (tab -> 推荐).
+    var tab by rememberSaveable(key = "nav-tab", stateSaver = PinelyTabSaver) {
+        mutableStateOf(PinelyTab.Recommend)
+    }
+    var detailPlaylist by rememberSaveable(key = "nav-detail", stateSaver = PlaylistSaver) {
+        mutableStateOf<Playlist?>(null)
+    }
+    var trackListRoute by rememberSaveable(key = "nav-route", stateSaver = TrackListRouteSaver) {
+        mutableStateOf<TrackListRoute?>(null)
+    }
+    var subPage by rememberSaveable(key = "nav-subpage", stateSaver = SubPageSaver) {
+        mutableStateOf<SubPage?>(null)
+    }
+    var showSearch by rememberSaveable(key = "nav-search") { mutableStateOf(false) }
+    var commentsTrack by rememberSaveable(key = "nav-comments", stateSaver = TrackSaver) {
+        mutableStateOf<Track?>(null)
+    }
     var sourceBanner by remember { mutableStateOf<String?>(null) }
-    var sleepMinutes by remember { mutableIntStateOf(0) }
+    var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
     var updateInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
-    // rememberSaveable：Manifest 没声明 configChanges，旋转会重建
-    // Activity；普通 remember 会把播放页关掉、横屏播放页永远进不去
-    // （只能先横屏再点迷你条）。存下来旋转后仍停在播放页。
-    var playerExpanded by rememberSaveable { mutableStateOf(false) }
-    var loginVisible by remember { mutableStateOf(false) }
+    // rememberSaveable：旋转已由 manifest configChanges 挡住不重建，
+    // 但深色模式/字体/进程被杀重建时仍要停在播放页，别被关掉。
+    var playerExpanded by rememberSaveable(key = "nav-player") { mutableStateOf(false) }
+    // 进播放页前的导航快照：下滑关闭必须回到原来页面。播放页手势
+    // 曾穿透到底栏误触「推荐」把 tab/子页清掉，关闭时按快照恢复兜底。
+    var playerReturnTab by rememberSaveable(key = "nav-return-tab", stateSaver = PinelyTabSaver) {
+        mutableStateOf(PinelyTab.Recommend)
+    }
+    var playerReturnDetail by rememberSaveable(key = "nav-return-detail", stateSaver = PlaylistSaver) {
+        mutableStateOf<Playlist?>(null)
+    }
+    var playerReturnRoute by rememberSaveable(key = "nav-return-route", stateSaver = TrackListRouteSaver) {
+        mutableStateOf<TrackListRoute?>(null)
+    }
+    var playerReturnSubPage by rememberSaveable(key = "nav-return-subpage", stateSaver = SubPageSaver) {
+        mutableStateOf<SubPage?>(null)
+    }
+    var playerReturnSearch by rememberSaveable(key = "nav-return-search") { mutableStateOf(false) }
+    fun expandPlayer() {
+        playerReturnTab = tab
+        playerReturnDetail = detailPlaylist
+        playerReturnRoute = trackListRoute
+        playerReturnSubPage = subPage
+        playerReturnSearch = showSearch
+        playerExpanded = true
+    }
+    fun closePlayer() {
+        playerExpanded = false
+        tab = playerReturnTab
+        detailPlaylist = playerReturnDetail
+        trackListRoute = playerReturnRoute
+        subPage = playerReturnSubPage
+        showSearch = playerReturnSearch
+    }
+    var loginVisible by rememberSaveable(key = "nav-login") { mutableStateOf(false) }
+    // 横屏封面流全屏（我的/资料库）时整排底栏不组合（迷你条+菜单+搜索钮）。
+    var libraryCoverFlowActive by remember { mutableStateOf(false) }
 
     var loggedIn by remember { mutableStateOf(repository.isLoggedIn()) }
     var refreshVersion by remember { mutableIntStateOf(0) }
@@ -381,8 +518,18 @@ fun PinelyApp(settings: AppSettings) {
     var homeError by remember { mutableStateOf<String?>(null) }
     var exploreError by remember { mutableStateOf<String?>(null) }
     var loadingKey by remember { mutableStateOf<String?>(null) }
-    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-    var lyricsKey by remember { mutableStateOf<String?>(null) }
+    // 初始化先从引擎进程级缓存恢复：横竖屏/重建后歌还在播、
+    // onTrackStarted 不重触发，歌词不能从空开始。
+    var lyrics by remember {
+        mutableStateOf(
+            engine.currentTrack?.let { engine.cachedLyrics(it.key) } ?: emptyList(),
+        )
+    }
+    var lyricsKey by remember {
+        mutableStateOf(
+            engine.currentTrack?.key?.takeIf { engine.cachedLyrics(it).isNotEmpty() },
+        )
+    }
     var lyricsLoading by remember { mutableStateOf(false) }
     // First launch: full-screen onboarding until seen (iOS IOSMainWindow).
     var showOnboarding by remember {
@@ -435,7 +582,7 @@ fun PinelyApp(settings: AppSettings) {
     }
 
     SideEffect {
-        engine.resolver = resolver@{ track ->
+        engine.resolver = resolver@{ track, matchingGeneration ->
             // Local files and finished downloads play offline first.
             if (track.id.startsWith("content://") || track.id.startsWith("file://")) {
                 RunLog.info("player", "本地文件播放：《${track.title}》")
@@ -547,21 +694,28 @@ fun PinelyApp(settings: AppSettings) {
                         order = store.audioSources(),
                         providers = providers,
                         onSourceSwitch = { row ->
-                            sourceBanner = row.name
-                            engine.notifySourceMatching(row.name)
-                            RunLog.info("source", "已切换到${row.name}音源")
+                            // Prefetch (null generation) walks sources
+                            // silently: no capsule, no banner over the
+                            // song already playing.
+                            if (matchingGeneration != null) {
+                                sourceBanner = row.name
+                                engine.notifySourceMatching(row.name, matchingGeneration)
+                                RunLog.info("source", "已切换到${row.name}音源")
+                            }
                         },
                     )
                 } finally {
-                    engine.notifySourceMatching(null)
+                    if (matchingGeneration != null) {
+                        engine.notifySourceMatching(null, matchingGeneration)
+                    }
                 }
-                if (resolved != null) {
+                if (resolved != null && matchingGeneration != null) {
                     engine.reportCurrentSource(resolved.displayName)
                 }
                 resolved?.url ?: throw originalError
             }
         }
-        engine.onTrackStarted = { track ->
+        engine.onTrackStarted = trackStarted@{ track ->
             RunLog.info("player", "播放：${track.title} - ${track.artists}（${track.platform.displayName}）")
             store.recordRecent(track)
             LibraryData.recent(context).record(track)
@@ -586,6 +740,13 @@ fun PinelyApp(settings: AppSettings) {
                 }
             }
             store.saveQueue(engine.queue, engine.currentIndex)
+            val cachedLyrics = engine.cachedLyrics(track.key)
+            if (cachedLyrics.isNotEmpty()) {
+                lyrics = cachedLyrics
+                lyricsKey = track.key
+                lyricsLoading = false
+                return@trackStarted
+            }
             lyrics = emptyList()
             lyricsKey = track.key
             lyricsLoading = true
@@ -593,18 +754,41 @@ fun PinelyApp(settings: AppSettings) {
             if (client != null) {
                 scope.launch {
                     // Original-platform lyrics only (iOS Beta36 rule).
-                    val lines = runCatching { client.lyrics(track) }
-                        .onFailure {
+                    // Retry empty/failed fetches: a transient 风控/网络
+                    // blip must not pin the song to 暂无歌词 for the
+                    // whole play (failure is never cached).
+                    var lines: List<LyricLine> = emptyList()
+                    for (attempt in 1..3) {
+                        if (lyricsKey != track.key) return@launch
+                        lines = runCatching { client.lyrics(track) }
+                            .onFailure {
+                                RunLog.warn(
+                                    "lyrics",
+                                    "歌词加载失败（${track.platform.displayName}，" +
+                                        "第${attempt}次）：《${track.title}》",
+                                    it,
+                                )
+                            }
+                            .getOrDefault(emptyList())
+                        if (lines.isNotEmpty()) break
+                        if (attempt < 3) {
                             RunLog.warn(
                                 "lyrics",
-                                "歌词加载失败（${track.platform.displayName}）：《${track.title}》",
-                                it,
+                                "歌词为空（${track.platform.displayName}，" +
+                                    "第${attempt}次），重试：《${track.title}》",
                             )
+                            delay(attempt * 1_500L)
                         }
-                        .getOrDefault(emptyList())
+                    }
                     if (lyricsKey == track.key) {
                         lyrics = lines
                         lyricsLoading = false
+                        if (lines.isEmpty()) {
+                            // Clear the key so reopening the player /
+                            // replaying refetches instead of serving
+                            // the cached empty result forever.
+                            lyricsKey = null
+                        }
                     }
                 }
             } else {
@@ -822,6 +1006,89 @@ fun PinelyApp(settings: AppSettings) {
     LaunchedEffect(currentTrack == null) {
         if (currentTrack == null) playerExpanded = false
     }
+    // 歌词平时在 onTrackStarted 拉；旋转/进程重建后引擎复用、歌还
+    // 在播但 onTrackStarted 不会重触发，歌词就空着（横屏右列消失）。
+    // 当前曲和已拉歌词对不上时补拉一次。
+    LaunchedEffect(currentTrack?.key) {
+        val track = currentTrack ?: return@LaunchedEffect
+        if (lyricsKey == track.key && lyrics.isNotEmpty()) return@LaunchedEffect
+        // 先用引擎缓存恢复（重建后不重拉），没有才拉。
+        val cached = engine.cachedLyrics(track.key)
+        if (cached.isNotEmpty()) {
+            lyrics = cached
+            lyricsKey = track.key
+            lyricsLoading = false
+            return@LaunchedEffect
+        }
+        lyrics = emptyList()
+        lyricsKey = track.key
+        lyricsLoading = true
+        val client = clients[track.platform]
+        if (client == null) {
+            lyricsLoading = false
+            lyricsKey = null
+            return@LaunchedEffect
+        }
+        var lines: List<LyricLine> = emptyList()
+        for (attempt in 1..3) {
+            if (lyricsKey != track.key) return@LaunchedEffect
+            lines = runCatching { client.lyrics(track) }
+                .onFailure {
+                    RunLog.warn(
+                        "lyrics",
+                        "歌词加载失败（${track.platform.displayName}，" +
+                            "第${attempt}次）：《${track.title}》",
+                        it,
+                    )
+                }
+                .getOrDefault(emptyList())
+            if (lines.isNotEmpty() || attempt == 3) break
+            delay(attempt * 1_500L)
+        }
+        if (lyricsKey == track.key) {
+            lyrics = lines
+            lyricsLoading = false
+            // 失败/为空绝不缓存：清 key，打开播放页还能重拉。
+            if (lines.isEmpty()) lyricsKey = null
+        }
+    }
+    // Lyrics refetch on player open: covers a failed/empty fetch at
+    // track start (key cleared above) and a restored player page
+    // after process death, instead of showing 暂无歌词 forever.
+    LaunchedEffect(playerExpanded, currentTrack?.key) {
+        val track = currentTrack ?: return@LaunchedEffect
+        if (!playerExpanded || lyricsLoading) return@LaunchedEffect
+        if (lyricsKey == track.key && lyrics.isNotEmpty()) return@LaunchedEffect
+        val cached = engine.cachedLyrics(track.key)
+        if (cached.isNotEmpty()) {
+            lyrics = cached
+            lyricsKey = track.key
+            return@LaunchedEffect
+        }
+        val client = clients[track.platform] ?: return@LaunchedEffect
+        lyricsKey = track.key
+        lyricsLoading = true
+        var lines: List<LyricLine> = emptyList()
+        for (attempt in 1..2) {
+            lines = runCatching { client.lyrics(track) }
+                .onFailure {
+                    RunLog.warn(
+                        "lyrics",
+                        "歌词重拉失败（${track.platform.displayName}，" +
+                            "第${attempt}次）：《${track.title}》",
+                        it,
+                    )
+                }
+                .getOrDefault(emptyList())
+            if (lines.isNotEmpty() || attempt == 2) break
+            delay(1_500L)
+        }
+        if (lyricsKey == track.key) {
+            lyrics = lines
+            lyricsLoading = false
+            if (lines.isEmpty()) lyricsKey = null
+        }
+    }
 
     val env = PinelyEnv(
         repository = repository,
@@ -922,7 +1189,7 @@ fun PinelyApp(settings: AppSettings) {
     ) {
         when {
             commentsTrack != null -> commentsTrack = null
-            playerExpanded -> playerExpanded = false
+            playerExpanded -> closePlayer()
             detailPlaylist != null -> detailPlaylist = null
             showSearch -> showSearch = false
             subPage != null -> subPage = null
@@ -950,30 +1217,38 @@ fun PinelyApp(settings: AppSettings) {
         ) {
             val detail = detailPlaylist
             val route = trackListRoute
-            val comments = commentsTrack
             // Base page stays composed under the playlist detail so
             // opening a 歌单/专辑 from search or the library and
             // backing out returns to the same results/route instead
             // of a reset page (detail used to sit behind showSearch /
             // subPage in this when and never became visible at all).
             when {
-                showSearch -> SearchScreen(env = env, onBack = { showSearch = false })
+                showSearch -> SearchScreen(env = env, onBack = { showSearch = false }, onCoverFlowActiveChanged = { libraryCoverFlowActive = it })
                 subPage != null -> SubPageContent(
                     env = env,
                     page = subPage!!,
                     onBack = { subPage = null },
                     onCheckUpdate = { checkUpdate(manual = true) },
+                    onLibraryCoverFlowActiveChanged = {
+                        libraryCoverFlowActive = it
+                    },
                 )
                 route != null -> TrackListScreen(
                     env = env,
                     route = route,
                     onBack = { trackListRoute = null },
+                    onCoverFlowActiveChanged = { libraryCoverFlowActive = it },
                 )
                 else -> when (tab) {
                     PinelyTab.Recommend -> RecommendScreen(env)
                     PinelyTab.Explore -> ExploreScreen(env)
                     PinelyTab.Roam -> RoamScreen(env)
-                    PinelyTab.Mine -> MineScreen(env)
+                    PinelyTab.Mine -> MineScreen(
+                        env,
+                        onCoverFlowActiveChanged = {
+                            libraryCoverFlowActive = it
+                        },
+                    )
                 }
             }
             if (detail != null) {
@@ -981,22 +1256,8 @@ fun PinelyApp(settings: AppSettings) {
                     env = env,
                     playlist = detail,
                     onBack = { detailPlaylist = null },
+                    onCoverFlowActiveChanged = { libraryCoverFlowActive = it },
                 )
-            }
-            if (comments != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
-                        .pointerInput(Unit) { detectTapGestures { } },
-                ) {
-                    CommentsPage(
-                        track = comments,
-                        clients = clients,
-                        onBack = { commentsTrack = null },
-                        message = ::showMessage,
-                    )
-                }
             }
         }
 
@@ -1005,8 +1266,12 @@ fun PinelyApp(settings: AppSettings) {
         // （横竖屏一致，照 iOS 播放页无底栏/迷你条；此前只是被全屏
         // 播放页盖住，空白处触摸还会穿透到底栏按钮）。
         // 设置页不显示底栏/迷你条（照 iOS 设置页无底栏）。
-        if (subPage != SubPage.Settings &&
-            (!playerExpanded || currentTrack == null)
+        // 横屏封面流全屏只留封面流；从封面流打开歌单后底栏恢复。
+        // 评论是单独全屏页，底栏/迷你条整排不组合。
+        if (commentsTrack == null &&
+            subPage != SubPage.Settings &&
+            (!playerExpanded || currentTrack == null) &&
+            !libraryCoverFlowActive
         ) Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1019,7 +1284,7 @@ fun PinelyApp(settings: AppSettings) {
                 MiniPlayer(
                     track = currentTrack,
                     isPlaying = engine.isPlaying,
-                    onExpand = { playerExpanded = true },
+                    onExpand = { expandPlayer() },
                     onPrevious = { engine.previous() },
                     onToggle = { engine.toggle() },
                     onNext = { engine.next() },
@@ -1050,17 +1315,46 @@ fun PinelyApp(settings: AppSettings) {
         }
 
         if (playerExpanded && currentTrack != null) {
+          // 全屏吃触摸：下滑/点按不穿透到底下页面和底栏误触推荐。
+          Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .pointerInput(Unit) { detectTapGestures { } },
+          ) {
             FullPlayerScreen(
                 env = env,
                 track = currentTrack,
                 lyrics = if (lyricsKey == currentTrack.key) lyrics else emptyList(),
                 lyricsLoading = lyricsLoading && lyricsKey == currentTrack.key,
                 sourceBanner = sourceBanner,
-                onClose = { playerExpanded = false },
+                onClose = { closePlayer() },
                 onSleepTimer = { minutes ->
                     sleepMinutes = minutes
                 },
             )
+          }
+        }
+
+        // 评论单独全屏页，盖在播放页之上：播放页点评论直接跳过来，
+        // 不用先下滑关播放页；左上角返回（PageHeader）或系统返回
+        // 关掉评论，底下播放页原样还在。底栏/迷你条已整排隐藏。
+        commentsTrack?.let { comments ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .pointerInput(Unit) { detectTapGestures { } },
+            ) {
+                CommentsPage(
+                    track = comments,
+                    clients = clients,
+                    onBack = { commentsTrack = null },
+                    message = ::showMessage,
+                )
+            }
         }
 
         updateInfo?.let { (version, url) ->
@@ -1137,6 +1431,10 @@ fun PinelyApp(settings: AppSettings) {
 // ---------------------------------------------------------------------------
 
 /** iOS large title: bold, left aligned, no subtitle clutter. */
+@Composable
+private fun isLandscape(): Boolean =
+    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
 @Composable
 private fun LargeTitleHeader(title: String) {
     Text(
@@ -1446,6 +1744,7 @@ private fun CompactCategoryChip(label: String, selected: Boolean, onClick: () ->
 /** 多平台货架， shared by 推荐 and 精选 exactly as in the screenshots. */
 @Composable
 private fun PlatformShelf(env: PinelyEnv) {
+    val shelfCardWidth = if (isLandscape()) 216.dp else 132.dp
     CompactSectionHeader(title = t("多平台"))
     LazyRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -1456,7 +1755,7 @@ private fun PlatformShelf(env: PinelyEnv) {
                 glyph = PinelyGlyph.MusicNote,
                 title = t("QQ音乐"),
                 subtitle = t("排行榜与歌单"),
-                modifier = Modifier.width(132.dp),
+                modifier = Modifier.width(shelfCardWidth),
                 onClick = {
                     env.openSubPage(SubPage.QQBrowse)
                 },
@@ -1467,7 +1766,7 @@ private fun PlatformShelf(env: PinelyEnv) {
                 glyph = PinelyGlyph.Droplet,
                 title = t("汽水场景"),
                 subtitle = t("按场景听歌"),
-                modifier = Modifier.width(132.dp),
+                modifier = Modifier.width(shelfCardWidth),
                 onClick = { env.openSubPage(SubPage.SodaScenes) },
             )
         }
@@ -1476,7 +1775,7 @@ private fun PlatformShelf(env: PinelyEnv) {
                 glyph = PinelyGlyph.HeartCircle,
                 title = t("跨平台收藏"),
                 subtitle = t("各平台喜欢的歌"),
-                modifier = Modifier.width(132.dp),
+                modifier = Modifier.width(shelfCardWidth),
                 onClick = {
                     env.openSubPage(SubPage.CrossPlatform)
                 },
@@ -1491,6 +1790,7 @@ private fun PlatformShelf(env: PinelyEnv) {
 
 @Composable
 private fun RecommendScreen(env: PinelyEnv) {
+    val landscape = isLandscape()
     val dayOfMonth = remember { Calendar.getInstance().get(Calendar.DAY_OF_MONTH) }
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item { LargeTitleHeader(title = t("推荐")) }
@@ -1504,8 +1804,8 @@ private fun RecommendScreen(env: PinelyEnv) {
                 item {
                     Box(
                         modifier = Modifier
-                            .width(232.dp)
-                            .height(124.dp)
+                            .width(if (landscape) 360.dp else 232.dp)
+                            .height(if (landscape) 132.dp else 124.dp)
                             .shadow(elevation = 8.dp, shape = RoundedCornerShape(16.dp), clip = false)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable {
@@ -1590,8 +1890,8 @@ private fun RecommendScreen(env: PinelyEnv) {
                 item {
                     Box(
                         modifier = Modifier
-                            .width(204.dp)
-                            .height(124.dp)
+                            .width(if (landscape) 320.dp else 204.dp)
+                            .height(if (landscape) 132.dp else 124.dp)
                             .shadow(elevation = 8.dp, shape = RoundedCornerShape(16.dp), clip = false)
                             .clip(RoundedCornerShape(16.dp))
                             .background(
@@ -1659,7 +1959,7 @@ private fun RecommendScreen(env: PinelyEnv) {
                     items(env.recommended, key = { "rec-${it.platform}-${it.id}" }) { playlist ->
                         CompactPlaylistCard(
                             playlist = playlist,
-                            modifier = Modifier.width(128.dp),
+                            modifier = Modifier.width(if (landscape) 168.dp else 128.dp),
                             onClick = { env.openPlaylist(playlist) },
                         )
                     }
@@ -1676,18 +1976,44 @@ private fun RecommendScreen(env: PinelyEnv) {
                     },
                 )
             }
-            itemsIndexed(
-                env.dailyTracks.take(6),
-                key = { _, track -> "daily-${track.key}" },
-            ) { index, track ->
-                TrackRow(
-                    track = track,
-                    isCurrent = env.currentKey == track.key,
-                    isFavorite = track.key in env.favoriteKeys,
-                    loading = env.loadingKey == track.key,
-                    onClick = { env.play(env.dailyTracks, index) },
-                    onFavorite = { env.toggleFavorite(track) },
-                )
+            if (landscape) {
+                // 横屏今日歌曲双列，别一列拉满宽屏。
+                itemsIndexed(
+                    env.dailyTracks.take(6).chunked(2),
+                    key = { _, row -> "daily-row-" + row.joinToString("-") { it.key } },
+                ) { rowIndex, row ->
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        row.forEachIndexed { colIndex, track ->
+                            Box(modifier = Modifier.weight(1f)) {
+                                TrackRow(
+                                    track = track,
+                                    isCurrent = env.currentKey == track.key,
+                                    isFavorite = track.key in env.favoriteKeys,
+                                    loading = env.loadingKey == track.key,
+                                    onClick = {
+                                        env.play(env.dailyTracks, rowIndex * 2 + colIndex)
+                                    },
+                                    onFavorite = { env.toggleFavorite(track) },
+                                )
+                            }
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    env.dailyTracks.take(6),
+                    key = { _, track -> "daily-${track.key}" },
+                ) { index, track ->
+                    TrackRow(
+                        track = track,
+                        isCurrent = env.currentKey == track.key,
+                        isFavorite = track.key in env.favoriteKeys,
+                        loading = env.loadingKey == track.key,
+                        onClick = { env.play(env.dailyTracks, index) },
+                        onFavorite = { env.toggleFavorite(track) },
+                    )
+                }
             }
         }
         if (!env.loggedIn) {
@@ -1739,6 +2065,7 @@ private val exploreCategories = listOf(
 
 @Composable
 private fun ExploreScreen(env: PinelyEnv) {
+    val landscape = isLandscape()
     var category by remember { mutableStateOf("全部") }
     // iOS ExploreViewModel.categories in full — every category shows.
     var categories by remember { mutableStateOf(exploreCategories) }
@@ -1876,7 +2203,7 @@ private fun ExploreScreen(env: PinelyEnv) {
             }
         } else {
             items(
-                playlists.chunked(2),
+                playlists.chunked(if (landscape) 4 else 2),
                 key = { row -> "explore-row-" + row.joinToString("-") { "${it.platform}-${it.id}" } },
             ) { row ->
                 Row(
@@ -1892,7 +2219,7 @@ private fun ExploreScreen(env: PinelyEnv) {
                             onClick = { env.openPlaylist(playlist) },
                         )
                     }
-                    if (row.size == 1) {
+                    repeat((if (landscape) 4 else 2) - row.size) {
                         Spacer(Modifier.weight(1f))
                     }
                 }
@@ -1909,6 +2236,7 @@ private fun ExploreScreen(env: PinelyEnv) {
 
 @Composable
 private fun RoamScreen(env: PinelyEnv) {
+    val landscape = isLandscape()
     var modeMenuOpen by remember { mutableStateOf(false) }
     var platformMenuOpen by remember { mutableStateOf(false) }
     var starting by remember { mutableStateOf(false) }
@@ -2071,40 +2399,63 @@ private fun RoamScreen(env: PinelyEnv) {
 
         LargeTitleHeader(title = t("漫游"))
 
-        Column(
+        RoamCenter(
+            landscape = landscape,
+            currentTrack = currentTrack,
+            roaming = roaming,
+            starting = starting,
+            onAction = { if (roaming) env.engine.toggle() else startRoaming() },
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.height(if (landscape) 8.dp else BottomBarSpace - 24.dp))
+    }
+}
+
+
+/** 漫游中央区：竖屏上下排，横屏左右排（封面左、标题按钮右），
+ *  横屏高度不够竖排，封面按高度预算定边长不再按宽度撑爆。 */
+@Composable
+private fun RoamCenter(
+    landscape: Boolean,
+    currentTrack: Track?,
+    roaming: Boolean,
+    starting: Boolean,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val config = LocalConfiguration.current
+    val coverSize = if (landscape) {
+        (config.screenHeightDp - 170).coerceIn(96, 230).dp
+    } else {
+        (config.screenWidthDp * 0.60f).dp
+    }
+    val cover: @Composable () -> Unit = {
+        Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+                .size(coverSize)
+                .clip(RoundedCornerShape(20.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
         ) {
-            // 中央大灰圆角卡：正在漫游时显示当前封面，否则漫游图标。
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.60f)
-                    .aspectRatio(1f)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center,
-            ) {
-                val roamCoverUrl = currentTrack?.coverUrl
-                if (roamCoverUrl != null) {
-                    RemoteCover(
-                        url = roamCoverUrl,
-                        modifier = Modifier.fillMaxSize(),
-                        cornerRadius = 20.dp,
-                        shadowElevation = 0.dp,
-                    )
-                } else {
-                    PinelyIcon(
-                        glyph = PinelyGlyph.RoamOutline,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                        size = 60.dp,
-                    )
-                }
+            val roamCoverUrl = currentTrack?.coverUrl
+            if (roamCoverUrl != null) {
+                RemoteCover(
+                    url = roamCoverUrl,
+                    modifier = Modifier.fillMaxSize(),
+                    cornerRadius = 20.dp,
+                    shadowElevation = 0.dp,
+                )
+            } else {
+                PinelyIcon(
+                    glyph = PinelyGlyph.RoamOutline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    size = 60.dp,
+                )
             }
-            Spacer(Modifier.height(12.dp))
+        }
+    }
+    val info: @Composable () -> Unit = {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = currentTrack?.title?.takeIf { roaming } ?: t("私人漫游"),
                 fontSize = 20.sp,
@@ -2130,9 +2481,7 @@ private fun RoamScreen(env: PinelyEnv) {
             Spacer(Modifier.height(12.dp))
             // 蓝色例外：漫游开始/暂停按钮。
             Button(
-                onClick = {
-                    if (roaming) env.engine.toggle() else startRoaming()
-                },
+                onClick = onAction,
                 shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = PinelyColors.SpecifiedBlue,
@@ -2141,11 +2490,7 @@ private fun RoamScreen(env: PinelyEnv) {
                 modifier = Modifier
                     .width(156.dp)
                     .height(42.dp)
-                    .shadow(
-                        elevation = 12.dp,
-                        shape = RoundedCornerShape(50),
-                        clip = false,
-                    ),
+                    .shadow(elevation = 12.dp, shape = RoundedCornerShape(50), clip = false),
             ) {
                 PinelyIcon(
                     glyph = if (roaming) PinelyGlyph.Pause else PinelyGlyph.Wave,
@@ -2165,7 +2510,27 @@ private fun RoamScreen(env: PinelyEnv) {
                 )
             }
         }
-        Spacer(Modifier.height(BottomBarSpace - 24.dp))
+    }
+    if (landscape) {
+        Row(
+            modifier = modifier.fillMaxWidth().padding(horizontal = 32.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            cover()
+            Spacer(Modifier.width(36.dp))
+            info()
+        }
+    } else {
+        Column(
+            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            cover()
+            Spacer(Modifier.height(12.dp))
+            info()
+        }
     }
 }
 
@@ -2514,7 +2879,8 @@ private fun SearchArtistCard(
 }
 
 @Composable
-private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
+private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveChanged: (Boolean) -> Unit = {}) {
+    val landscape = isLandscape()
     val context = LocalContext.current
     val neteaseWeb = remember { NeteaseWebClient(context) }
     var query by remember { mutableStateOf("") }
@@ -2643,6 +3009,19 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
         artistView = null
         artistGeneration += 1
         artistLoading = false
+    }
+    // 歌手主页横屏封面流：点居中封面播该曲，底栏/迷你条删。
+    artistView?.let { artist ->
+        if (LandscapeTrackCoverFlow(
+                artist.name, artistTracks, env.play,
+                onBack = {
+                    artistView = null
+                    artistGeneration += 1
+                    artistLoading = false
+                },
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
+            )
+        ) return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -2851,17 +3230,34 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                     artistTracks.isEmpty() -> EmptyHint(t("没有找到相关结果"))
                     else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
                         itemsIndexed(
-                            artistTracks,
-                            key = { _, track -> "artist-${track.key}" },
-                        ) { index, track ->
-                            TrackRow(
-                                track = track,
-                                isCurrent = env.currentKey == track.key,
-                                isFavorite = track.key in env.favoriteKeys,
-                                loading = env.loadingKey == track.key,
-                                onClick = { env.play(artistTracks, index) },
-                                onFavorite = { env.toggleFavorite(track) },
-                            )
+                            if (landscape) artistTracks.chunked(2)
+                            else artistTracks.chunked(1),
+                            key = { _, row ->
+                                "artist-row-" + row.joinToString("-") { it.key }
+                            },
+                        ) { rowIndex, row ->
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                row.forEachIndexed { colIndex, track ->
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        TrackRow(
+                                            track = track,
+                                            isCurrent = env.currentKey == track.key,
+                                            isFavorite = track.key in env.favoriteKeys,
+                                            loading = env.loadingKey == track.key,
+                                            onClick = {
+                                                env.play(
+                                                    artistTracks,
+                                                    rowIndex * (if (landscape) 2 else 1) + colIndex,
+                                                )
+                                            },
+                                            onFavorite = { env.toggleFavorite(track) },
+                                        )
+                                    }
+                                }
+                                if (landscape && row.size == 1) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
                         item { Spacer(Modifier.height(BottomBarSpace)) }
                     }
@@ -2885,19 +3281,39 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                     }
                                 }
                                 itemsIndexed(
-                                    currentResults.tracks.take(6),
-                                    key = { _, track -> "search-${track.key}" },
-                                ) { index, track ->
-                                    TrackRow(
-                                        track = track,
-                                        isCurrent = env.currentKey == track.key,
-                                        isFavorite = track.key in env.favoriteKeys,
-                                        loading = env.loadingKey == track.key,
-                                        onClick = {
-                                            env.play(currentResults.tracks, index)
-                                        },
-                                        onFavorite = { env.toggleFavorite(track) },
-                                    )
+                                    currentResults.tracks.take(6)
+                                        .chunked(if (landscape) 2 else 1),
+                                    key = { _, row ->
+                                        "search-row-" +
+                                            row.joinToString("-") { it.key }
+                                    },
+                                ) { rowIndex, row ->
+                                    Row(modifier = Modifier.fillMaxWidth()) {
+                                        row.forEachIndexed { colIndex, track ->
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                TrackRow(
+                                                    track = track,
+                                                    isCurrent = env.currentKey == track.key,
+                                                    isFavorite = track.key in env.favoriteKeys,
+                                                    loading = env.loadingKey == track.key,
+                                                    onClick = {
+                                                        env.play(
+                                                            currentResults.tracks,
+                                                            rowIndex *
+                                                                (if (landscape) 2 else 1) +
+                                                                colIndex,
+                                                        )
+                                                    },
+                                                    onFavorite = {
+                                                        env.toggleFavorite(track)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        if (landscape && row.size == 1) {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                    }
                                 }
                             }
                             if (currentResults.artists.isNotEmpty()) {
@@ -2918,7 +3334,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                         ) { artist ->
                                             SearchArtistCard(
                                                 artist = artist,
-                                                modifier = Modifier.width(84.dp),
+                                                modifier = Modifier.width(if (landscape) 112.dp else 84.dp),
                                                 onClick = { openArtist(artist) },
                                             )
                                         }
@@ -2943,7 +3359,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                         ) { album ->
                                             CompactPlaylistCard(
                                                 playlist = album,
-                                                modifier = Modifier.width(128.dp),
+                                                modifier = Modifier.width(if (landscape) 168.dp else 128.dp),
                                                 showTrackCount = true,
                                                 subtitle = album.description,
                                                 onClick = { env.openPlaylist(album) },
@@ -2970,7 +3386,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                         ) { playlist ->
                                             CompactPlaylistCard(
                                                 playlist = playlist,
-                                                modifier = Modifier.width(128.dp),
+                                                modifier = Modifier.width(if (landscape) 168.dp else 128.dp),
                                                 showTrackCount = true,
                                                 onClick = { env.openPlaylist(playlist) },
                                             )
@@ -2991,23 +3407,41 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                 )
                             }
                             itemsIndexed(
-                                currentResults.tracks,
-                                key = { _, track -> "search-${track.key}" },
-                            ) { index, track ->
-                                TrackRow(
-                                    track = track,
-                                    isCurrent = env.currentKey == track.key,
-                                    isFavorite = track.key in env.favoriteKeys,
-                                    loading = env.loadingKey == track.key,
-                                    onClick = { env.play(currentResults.tracks, index) },
-                                    onFavorite = { env.toggleFavorite(track) },
-                                )
+                                currentResults.tracks.chunked(if (landscape) 2 else 1),
+                                key = { _, row ->
+                                    "search-row-" + row.joinToString("-") { it.key }
+                                },
+                            ) { rowIndex, row ->
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    row.forEachIndexed { colIndex, track ->
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            TrackRow(
+                                                track = track,
+                                                isCurrent = env.currentKey == track.key,
+                                                isFavorite = track.key in env.favoriteKeys,
+                                                loading = env.loadingKey == track.key,
+                                                onClick = {
+                                                    env.play(
+                                                        currentResults.tracks,
+                                                        rowIndex *
+                                                            (if (landscape) 2 else 1) +
+                                                            colIndex,
+                                                    )
+                                                },
+                                                onFavorite = { env.toggleFavorite(track) },
+                                            )
+                                        }
+                                    }
+                                    if (landscape && row.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
                             }
                         }
                         SearchCategory.ARTISTS -> {
                             item { Spacer(Modifier.height(10.dp)) }
                             itemsIndexed(
-                                currentResults.artists.chunked(3),
+                                currentResults.artists.chunked(if (landscape) 6 else 3),
                                 key = { index, _ -> "artists-row-$index" },
                             ) { _, rowArtists ->
                                 Row(
@@ -3023,7 +3457,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                             onClick = { openArtist(artist) },
                                         )
                                     }
-                                    for (i in rowArtists.size until 3) {
+                                    for (i in rowArtists.size until if (landscape) 6 else 3) {
                                         Spacer(Modifier.weight(1f))
                                     }
                                 }
@@ -3037,7 +3471,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                             }
                             item { Spacer(Modifier.height(10.dp)) }
                             itemsIndexed(
-                                covers.chunked(3),
+                                covers.chunked(if (landscape) 6 else 3),
                                 key = { index, _ -> "covers-row-$index" },
                             ) { _, rowCovers ->
                                 Row(
@@ -3061,7 +3495,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
                                             onClick = { env.openPlaylist(cover) },
                                         )
                                     }
-                                    for (i in rowCovers.size until 3) {
+                                    for (i in rowCovers.size until if (landscape) 6 else 3) {
                                         Spacer(Modifier.weight(1f))
                                     }
                                 }
@@ -3093,7 +3527,10 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun MineScreen(env: PinelyEnv) {
+private fun MineScreen(
+    env: PinelyEnv,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
+) {
     val activeSlot = env.accountSlots.firstOrNull {
         it.platform == env.commonPlatform && it.active
     } ?: env.accountSlots.firstOrNull { it.active }
@@ -3162,34 +3599,78 @@ private fun MineScreen(env: PinelyEnv) {
             }
         }
     }
-    // 我的歌单 follows 常用音乐软件 (display only, iOS rule).
-    var platformPlaylists by remember(env.commonPlatform) {
+    // 我的歌单 (bottom section): local playlists always first, then
+    // every signed-in account's playlists across all three platforms
+    // (each fetched with its own credentials, active accounts never
+    // switched). No platform suffix in the title.
+    val mineContext = LocalContext.current
+    val localPlaylistStore = remember {
+        LibraryData.localPlaylists(mineContext)
+    }
+    val localPlaylists by localPlaylistStore.playlists.collectAsState()
+    var allAccountPlaylists by remember {
         mutableStateOf<List<Playlist>>(emptyList())
     }
-    var platformPlaylistsLoading by remember(env.commonPlatform) {
-        mutableStateOf(false)
+    var allAccountPlaylistsLoading by remember { mutableStateOf(true) }
+    LaunchedEffect(env.accountSlots) {
+        allAccountPlaylistsLoading = true
+        allAccountPlaylists = runCatching {
+            MyPlaylists.loadAllAccounts(mineContext, env.clients)
+        }.onFailure { error ->
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            RunLog.warn("my-playlists", "我的页全部账号歌单加载失败", error)
+        }.getOrDefault(emptyList())
+        allAccountPlaylistsLoading = false
     }
-    LaunchedEffect(env.commonPlatform, env.accountSlots) {
-        platformPlaylistsLoading =
-            env.commonPlatform != MusicPlatform.NETEASE
-        platformPlaylists = when (env.commonPlatform) {
-            MusicPlatform.NETEASE -> emptyList()
-            MusicPlatform.QQ -> runCatching {
-                (env.clients[MusicPlatform.QQ] as? QQPlatformClientImpl)
-                    ?.userPlaylists()?.let { it.created + it.subscribed }
-            }.getOrNull() ?: emptyList()
-            MusicPlatform.SODA -> runCatching {
-                (env.clients[MusicPlatform.SODA] as? SodaPlatformClientImpl)
-                    ?.userPlaylists()
-            }.getOrNull() ?: emptyList()
+
+    // 我的页横屏直接变封面流（iOS IOSLibraryView.showsCoverFlow）：
+    // 横屏 + 设置「横屏封面流」开 + 有歌单（本地置顶 + 全部已登录
+    // 账号，与下方列表同一份数据）就整页换成封面墙，底栏/迷你条
+    // 整排隐藏；转回竖屏、开关关掉、没歌单都回原列表。点居中
+    // 封面打开歌单（本地进本地歌单页），打开后底栏恢复。
+    DisposableEffect(Unit) {
+        onDispose { onCoverFlowActiveChanged(false) }
+    }
+    if (isLandscape() && env.settings.coverFlowEnabled) {
+        val coverFlowItems = buildList {
+            localPlaylists.forEach { local ->
+                add(
+                    LibCoverFlowItem(
+                        id = "mine-local:${local.id}",
+                        title = local.name,
+                        subtitle = t("%lld 首", local.trackCount),
+                        coverUrl = local.tracks.firstOrNull()?.coverUrl,
+                        platform = null,
+                        badge = t("本地歌单"),
+                        onOpen = { env.openSubPage(SubPage.LocalPlaylists) },
+                    ),
+                )
+            }
+            allAccountPlaylists.forEach { playlist ->
+                add(
+                    LibCoverFlowItem(
+                        id = "mine-${playlist.platform.name}:${playlist.id}",
+                        title = playlist.name,
+                        subtitle = t("%lld 首", playlist.trackCount),
+                        coverUrl = playlist.coverUrl,
+                        platform = playlist.platform,
+                        badge = null,
+                        onOpen = { env.openPlaylist(playlist) },
+                    ),
+                )
+            }
+        }.distinctBy { it.id }
+        if (coverFlowItems.isNotEmpty()) {
+            SideEffect { onCoverFlowActiveChanged(true) }
+            LibCoverFlowPage(
+                items = coverFlowItems,
+                onBack = null,
+                title = t("我的"),
+            )
+            return
         }
-        platformPlaylistsLoading = false
     }
-    val shownPlaylists = if (env.commonPlatform == MusicPlatform.NETEASE) {
-        env.userPlaylists
-    } else {
-        platformPlaylists
-    }
+    SideEffect { onCoverFlowActiveChanged(false) }
 
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item {
@@ -3365,22 +3846,82 @@ private fun MineScreen(env: PinelyEnv) {
                 )
             }
         }
-        item { CompactSectionHeader(title = t("我的歌单 · %@", t(env.commonPlatform.displayName))) }
-        if (shownPlaylists.isEmpty()) {
-            item {
-                when {
-                    platformPlaylistsLoading &&
-                        env.commonPlatform == MusicPlatform.QQ ->
-                        EmptyHint(t("正在同步QQ音乐歌单…"))
-                    platformPlaylistsLoading &&
-                        env.commonPlatform == MusicPlatform.SODA ->
-                        EmptyHint(t("正在同步汽水音乐歌单…"))
-                    env.homeLoading -> CenterLoading()
-                    else -> EmptyHint(t("这个账号下还没有歌单"))
+        item { CompactSectionHeader(title = t("我的歌单")) }
+        // Local playlists always on top.
+        items(localPlaylists, key = { "mine-local-${it.id}" }) { local ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { env.openSubPage(SubPage.LocalPlaylists) }
+                    .padding(horizontal = 16.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val localCoverBitmap = remember(local.id, local.coverData?.size) {
+                    local.coverData?.let { bytes ->
+                        runCatching {
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                }
+                if (localCoverBitmap != null) {
+                    Image(
+                        bitmap = localCoverBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(9.dp)),
+                    )
+                } else {
+                    RemoteCover(
+                        url = local.tracks.firstOrNull()?.coverUrl,
+                        modifier = Modifier.size(42.dp),
+                        cornerRadius = 9.dp,
+                        shadowElevation = 3.dp,
+                    )
+                }
+                Spacer(Modifier.width(11.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = local.name,
+                        fontSize = 13.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = t("%lld 首", local.trackCount) +
+                            " · " + t("本地歌单"),
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                PinelyIcon(
+                    glyph = PinelyGlyph.ChevronRight,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    size = 14.dp,
+                )
+            }
+        }
+        if (allAccountPlaylists.isEmpty()) {
+            if (localPlaylists.isEmpty()) {
+                item {
+                    when {
+                        allAccountPlaylistsLoading -> CenterLoading()
+                        else -> EmptyHint(t("这个账号下还没有歌单"))
+                    }
                 }
             }
         } else {
-            items(shownPlaylists, key = { "mine-${it.platform}-${it.id}" }) { playlist ->
+            items(
+                allAccountPlaylists,
+                key = { "mine-${it.platform}-${it.id}" },
+            ) { playlist ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3430,7 +3971,7 @@ private fun MineScreen(env: PinelyEnv) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () -> Unit) {
+private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () -> Unit, onCoverFlowActiveChanged: (Boolean) -> Unit = {}) {
     // 我喜欢的音乐 is the three-platform liked-playlist page (iOS
     // LikedSongsView), not the device-local favorites list — a signed-in
     // account with no local hearts yet must still see its platform list.
@@ -3440,6 +3981,7 @@ private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () ->
             onBack = onBack,
             play = env.play,
             message = env.message,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
         return
     }
@@ -3450,6 +3992,13 @@ private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () ->
         TrackListKind.Daily -> env.dailyTracks
         TrackListKind.Recent -> recent
     }
+    // 每日推荐/跨平台收藏横屏封面流（最近播放不在名单里）。
+    if (route.kind != TrackListKind.Recent &&
+        LandscapeTrackCoverFlow(
+            t(route.title), tracks, env.play, onBack,
+            onCoverFlowActiveChanged,
+        )
+    ) return
     Column(modifier = Modifier.fillMaxSize()) {
         SubPageHeader(title = t(route.title), onBack = onBack)
         if (tracks.isEmpty()) {
@@ -3529,7 +4078,7 @@ private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () ->
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () -> Unit) {
+private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () -> Unit, onCoverFlowActiveChanged: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     var tracks by remember(playlist.id, playlist.platform) {
         mutableStateOf<List<Track>>(emptyList())
@@ -3619,6 +4168,13 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
         loading = false
     }
 
+    // 歌单/专辑里横屏封面流（搜索专辑 album: 也走这里）。
+    if (playlistQuery.isBlank() &&
+        LandscapeTrackCoverFlow(
+            detailName, shownTracks, env.play, onBack,
+            onCoverFlowActiveChanged,
+        )
+    ) return
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -3857,6 +4413,7 @@ private fun SubPageContent(
     page: SubPage,
     onBack: () -> Unit,
     onCheckUpdate: () -> Unit,
+    onLibraryCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     when (page) {
         SubPage.Settings -> SettingsPage(
@@ -3899,6 +4456,7 @@ private fun SubPageContent(
         )
         SubPage.Downloaded -> DownloadedPage(
             onBack = onBack, play = env.play, message = env.message,
+            onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
         )
         SubPage.Library -> LibraryPage(
             store = env.store,
@@ -3906,9 +4464,11 @@ private fun SubPageContent(
             play = env.play,
             openPlaylist = env.openPlaylist,
             message = env.message,
+            onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
         )
         SubPage.LocalMusic -> LocalMusicPage(
             onBack = onBack, play = env.play, message = env.message,
+            onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
         )
         SubPage.Report -> ListeningReportPage(
             clients = env.clients, onBack = onBack, message = env.message,
@@ -3916,6 +4476,7 @@ private fun SubPageContent(
         SubPage.LocalPlaylists -> LocalPlaylistsPage(
             store = env.store, onBack = onBack, play = env.play, message = env.message,
             openPlatformPlaylist = env.openPlaylist,
+            onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
         )
         SubPage.Recent -> RecentPlaysPage(
             store = env.store,
@@ -3945,6 +4506,7 @@ private fun SubPageContent(
             openPlaylist = env.openPlaylist,
             play = env.play,
             message = env.message,
+            onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
         )
     }
 }
@@ -4292,6 +4854,7 @@ private fun FullPlayerScreen(
     val engine = env.engine
     val context = LocalContext.current
     var showMenu by remember { mutableStateOf(false) }
+    var queueToggleSignal by remember { mutableStateOf(0) }
     val durationMs = if (engine.durationMs > 0) engine.durationMs else track.durationMs
     val isFavorite = track.key in env.favoriteKeys
 
@@ -4318,6 +4881,7 @@ private fun FullPlayerScreen(
                 onClose()
                 env.openRoam()
             },
+            queueToggleSignal = queueToggleSignal,
             onVolume = {
                 val audio = context.getSystemService(
                     android.content.Context.AUDIO_SERVICE,
@@ -4341,6 +4905,18 @@ private fun FullPlayerScreen(
                     env.switchSource(track, platform)
                 },
                 onOpenComments = { env.openComments(track) },
+                onOpenRoam = { onClose(); env.openRoam() },
+                onVolume = {
+                    val audio = context.getSystemService(
+                        android.content.Context.AUDIO_SERVICE,
+                    ) as? android.media.AudioManager
+                    audio?.adjustStreamVolume(
+                        android.media.AudioManager.STREAM_MUSIC,
+                        android.media.AudioManager.ADJUST_SAME,
+                        android.media.AudioManager.FLAG_SHOW_UI,
+                    )
+                },
+                onToggleQueue = { queueToggleSignal++ },
                 onDownload = {
                     LibraryData.downloads(context)
                         .enqueue(track, env.settings.audioQuality.neteaseLevel)

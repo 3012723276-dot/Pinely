@@ -227,6 +227,28 @@ class AppSettings(context: Context) {
         prefs.edit().putFloat(KEY_UI_SCALE, normalized).apply()
     }
 
+    /**
+     * Android-only (user-requested, no iOS counterpart): custom background
+     * image, absolute path of the copy kept in filesDir/custom-background,
+     * or null for the default background. The file copy (not the picker
+     * URI) is what persists, so revoking gallery access cannot break it.
+     */
+    var customBackgroundPath: String? by mutableStateOf(
+        prefs.getString(KEY_CUSTOM_BACKGROUND, null),
+    )
+        private set
+
+    fun updateCustomBackgroundPath(path: String?) {
+        customBackgroundPath = path
+        val editor = prefs.edit()
+        if (path == null) {
+            editor.remove(KEY_CUSTOM_BACKGROUND)
+        } else {
+            editor.putString(KEY_CUSTOM_BACKGROUND, path)
+        }
+        editor.apply()
+    }
+
     var audioCacheSizeMB: Int by mutableStateOf(
         normalizedAudioCacheSizeMB(prefs.getInt(KEY_AUDIO_CACHE_SIZE, DEFAULT_CACHE_MB)),
     )
@@ -276,6 +298,8 @@ class AppSettings(context: Context) {
         const val KEY_AUDIO_CACHE_AUTO = "settings.audioCacheAutomatic"
         // Android-only key (iOS has no UI-scale setting).
         const val KEY_UI_SCALE = "settings.uiScale"
+        // Android-only key (iOS has no custom-background setting).
+        const val KEY_CUSTOM_BACKGROUND = "settings.customBackgroundPath"
 
         const val UI_SCALE_MIN = 0.5f
         const val UI_SCALE_MAX = 2f

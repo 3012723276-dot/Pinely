@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -266,6 +267,38 @@ private fun libRelativeTime(timeMs: Long): String {
         diff < 86_400_000L -> "${diff / 3_600_000L} 小时前"
         diff < 30L * 86_400_000L -> "${diff / 86_400_000L} 天前"
         else -> SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMs))
+    }
+}
+
+/**
+ * 横屏双列卡片（最近播放/听歌报告/下载任务）：竖屏单列原样，
+ * 横屏两列并排用满宽度，不再一列拉满整屏。
+ */
+@Composable
+private fun <T> LibTwoColumnCard(
+    items: List<T>,
+    row: @Composable (index: Int, item: T, showDivider: Boolean) -> Unit,
+) {
+    val landscape = pageIsLandscape()
+    PageCard {
+        if (!landscape) {
+            items.forEachIndexed { index, item ->
+                row(index, item, index != items.lastIndex)
+            }
+        } else {
+            items.chunked(2).forEachIndexed { chunkIndex, chunk ->
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    chunk.forEachIndexed { offset, item ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            row(chunkIndex * 2 + offset, item, false)
+                        }
+                    }
+                    if (chunk.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -534,6 +567,7 @@ fun DownloadedPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val manager = remember { LibraryData.downloads(context) }
@@ -585,6 +619,7 @@ fun DownloadedPage(
         )
     }
 
+    if (tab == 0 && !selecting && LandscapeTrackCoverFlow(t("已下载"), downloaded.map { it.track }, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(
         title = t("已下载"),
         onBack = onBack,
@@ -804,8 +839,7 @@ fun DownloadedPage(
                 item { LibEmpty(title = t("暂无下载任务")) }
             } else {
                 item {
-                    PageCard {
-                        tasks.forEachIndexed { index, record ->
+                    LibTwoColumnCard(tasks) { index, record, showDivider ->
                             Column {
                                 LibTrackRow(
                                     track = record.track,
@@ -856,7 +890,7 @@ fun DownloadedPage(
                                         )
                                     }
                                 }
-                                if (index != tasks.lastIndex) {
+                                if (showDivider) {
                                     HorizontalDivider(
                                         modifier = Modifier.padding(start = 86.dp, end = 20.dp),
                                         thickness = 0.5.dp,
@@ -959,6 +993,7 @@ fun LocalMusicPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1054,6 +1089,7 @@ fun LocalMusicPage(
         scanned.orEmpty().associate { it.contentUri.toString() to it.sizeBytes }
     }
 
+    if (query.isBlank() && LandscapeTrackCoverFlow(t("本地音乐"), allTracks, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(
         title = t("本地音乐"),
         onBack = onBack,
@@ -1222,11 +1258,20 @@ fun LibraryPage(
     play: (List<Track>, Int) -> Unit,
     openPlaylist: (Playlist) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val libraryClients = remember { LibraryData.clients(context) }
     var route by remember { mutableStateOf(LibRoute.MAIN) }
     BackHandler(enabled = route != LibRoute.MAIN) { route = LibRoute.MAIN }
+    // 横屏封面流全屏：通知父层隐藏迷你播放条+底部菜单；离开资料库
+    // 或进子路由必须恢复，别把底栏永久吞了。
+    DisposableEffect(Unit) {
+        onDispose { onCoverFlowActiveChanged(false) }
+    }
+    SideEffect {
+        if (route != LibRoute.MAIN) onCoverFlowActiveChanged(false)
+    }
 
     when (route) {
         LibRoute.FAVORITES -> {
@@ -1235,6 +1280,7 @@ fun LibraryPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
                 message = message,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1244,6 +1290,7 @@ fun LibraryPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
                 message = message,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1254,6 +1301,7 @@ fun LibraryPage(
                 play = play,
                 message = message,
                 openPlatformPlaylist = openPlaylist,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1262,6 +1310,7 @@ fun LibraryPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
                 message = message,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1270,6 +1319,7 @@ fun LibraryPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
                 message = message,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1295,6 +1345,7 @@ fun LibraryPage(
             LibDailyPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1302,6 +1353,7 @@ fun LibraryPage(
             LibCloudPage(
                 onBack = { route = LibRoute.MAIN },
                 play = play,
+                onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             )
             return
         }
@@ -1410,10 +1462,12 @@ fun LibraryPage(
             }
         }.distinctBy { it.id }
         if (coverFlowItems.isNotEmpty()) {
+            SideEffect { onCoverFlowActiveChanged(true) }
             LibCoverFlowPage(items = coverFlowItems, onBack = onBack)
             return
         }
     }
+    SideEffect { onCoverFlowActiveChanged(false) }
 
     PageScaffold(title = t("资料库"), onBack = onBack) {
         item { PageSectionHeader(t("我的音乐")) }
@@ -1578,7 +1632,7 @@ private fun rememberCoverFlowEnabled(): Boolean {
     return enabled
 }
 
-private data class LibCoverFlowItem(
+data class LibCoverFlowItem(
     val id: String,
     val title: String,
     val subtitle: String,
@@ -1624,22 +1678,89 @@ private object LibCoverFlowMath {
  * a side cover to centre it, tap the centred cover to open it (iOS
  * CoverFlowView behaviour). Manual drag + snap, same as iOS.
  */
+
+/**
+ * 曲目列表页横屏封面流（云盘/收藏/本地/跨平台/已下载/每日推荐/
+ * 专辑/歌手/歌单共用）：横屏 + 设置「横屏封面流」开 + 有曲目时
+ * 整页换封面墙，点居中封面播放该曲；通知父层删底栏+迷你条。
+ * 返回 true 表示已接管整页，调用方直接 return。
+ */
 @Composable
-private fun LibCoverFlowPage(items: List<LibCoverFlowItem>, onBack: () -> Unit) {
+fun LandscapeTrackCoverFlow(
+    title: String,
+    tracks: List<Track>,
+    play: (List<Track>, Int) -> Unit,
+    onBack: () -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
+    header: (@Composable () -> Unit)? = null,
+    badgeOf: (Track) -> String? = { null },
+    subtitleOf: (Track) -> String = { track ->
+        listOf(track.artists, track.album)
+            .filter { it.isNotBlank() }.joinToString(" · ")
+    },
+): Boolean {
+    val enabled = rememberCoverFlowEnabled()
+    val landscape = LocalConfiguration.current.orientation ==
+        Configuration.ORIENTATION_LANDSCAPE
+    DisposableEffect(Unit) {
+        onDispose { onCoverFlowActiveChanged(false) }
+    }
+    if (!enabled || !landscape || tracks.isEmpty()) {
+        SideEffect { onCoverFlowActiveChanged(false) }
+        return false
+    }
+    SideEffect { onCoverFlowActiveChanged(true) }
+    LibCoverFlowPage(
+        items = tracks.mapIndexed { index, track ->
+            LibCoverFlowItem(
+                id = "${track.key}:$index",
+                title = track.title,
+                subtitle = subtitleOf(track),
+                coverUrl = track.coverUrl,
+                platform = if (badgeOf(track) == null) track.platform else null,
+                badge = badgeOf(track),
+                onOpen = { play(tracks, index) },
+            )
+        },
+        onBack = onBack,
+        title = title,
+        header = header,
+    )
+    return true
+}
+
+@Composable
+fun LibCoverFlowPage(
+    items: List<LibCoverFlowItem>,
+    onBack: (() -> Unit)?,
+    title: String = t("资料库"),
+    header: (@Composable () -> Unit)? = null,
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        PageHeader(title = t("资料库"), onBack = onBack)
+        // 我的页横屏封面流照 iOS：只有「我的」标题+设置齿轮的
+        // 导航栏，没有返回（转回竖屏即回列表）；资料库保留返回。
+        if (header != null) {
+            header()
+        } else if (onBack != null) {
+            PageHeader(title = title, onBack = onBack)
+        } else {
+            Text(
+                text = title,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(start = 18.dp, top = 10.dp, bottom = 2.dp),
+            )
+        }
         LibCoverFlow(
             items = items,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                // Clear the floating mini player / tab capsule; iOS
-                // hides the tab row here (PinelyApp wiring point).
-                .padding(bottom = 72.dp),
+                .fillMaxWidth(),
         )
     }
 }
@@ -1843,7 +1964,7 @@ private fun LibCoverFlowCover(
         ) {
             Text(
                 text = item.title,
-                fontSize = 14.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onBackground,
                 maxLines = 1,
@@ -1851,7 +1972,7 @@ private fun LibCoverFlowCover(
             )
             Text(
                 text = item.subtitle,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1866,9 +1987,9 @@ private fun LibCoverFlowCover(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
         }
@@ -1884,6 +2005,7 @@ private fun LibCoverFlowCover(
 private fun LibDailyPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var tracks by remember { mutableStateOf<List<Track>>(emptyList()) }
@@ -1914,6 +2036,7 @@ private fun LibDailyPage(
         loading = false
     }
 
+    if (LandscapeTrackCoverFlow(t("每日推荐"), tracks, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(title = t("每日推荐"), onBack = onBack) {
         item {
             PageCaption(t("根据你的音乐口味 · 每天 6:00 更新"))
@@ -1986,6 +2109,7 @@ private fun LibDailyPage(
 private fun LibCloudPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var tracks by remember { mutableStateOf<List<Track>>(emptyList()) }
@@ -2016,6 +2140,7 @@ private fun LibCloudPage(
         loading = false
     }
 
+    if (LandscapeTrackCoverFlow(t("音乐云盘"), tracks, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(title = t("音乐云盘"), onBack = onBack) {
         if (sizeInfo != null || tracks.isNotEmpty()) {
             item {
@@ -2175,8 +2300,9 @@ fun LikedSongsPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
-    LibFavoritesPage(store = store, onBack = onBack, play = play, message = message)
+    LibFavoritesPage(store = store, onBack = onBack, play = play, message = message, onCoverFlowActiveChanged = onCoverFlowActiveChanged)
 }
 
 @Composable
@@ -2185,6 +2311,7 @@ private fun LibFavoritesPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val cross = remember { LibraryData.favorites(context) }
@@ -2292,6 +2419,205 @@ private fun LibFavoritesPage(
         }
     }
 
+    fun downloadAll() {
+        LibraryData.downloads(context).enqueueAll(shown)
+        message(t("已加入下载"))
+    }
+
+    fun importOrHeartbeat() {
+        if (platform == MusicPlatform.NETEASE) {
+            val playlistId = playlist?.id
+            if (playlistId == null || shown.isEmpty()) {
+                message(t("心动模式暂时不可用"))
+            } else {
+                scope.launch {
+                    val tracks = runCatching {
+                        LikedPlaylists.heartbeat(
+                            context,
+                            playlistId,
+                            shown.random(),
+                        )
+                    }.getOrDefault(emptyList())
+                    if (tracks.isEmpty()) {
+                        message(t("心动模式暂时不可用"))
+                    } else {
+                        play(tracks, 0)
+                        message(t("已开启心动模式"))
+                    }
+                }
+            }
+        } else {
+            val (imported, count) = LibraryData
+                .localPlaylists(context)
+                .importAsLocalPlaylist(
+                    name = t("我喜欢的音乐"),
+                    intro = "从${platform.displayName}同步导入",
+                    tracks = shown,
+                )
+            message(
+                "已导入到本地歌单「${imported.name}」" +
+                    "（$count 首）",
+            )
+        }
+    }
+
+    // 我喜欢横屏照 iOS：左上返回圆钮、顶部三平台分段、右上更多，
+    // 封面流居中大封面+倒影，下方歌名/歌手/平台胶囊。
+    if (LandscapeTrackCoverFlow(
+            title = t("我喜欢的音乐"),
+            tracks = shown,
+            play = play,
+            onBack = onBack,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
+            subtitleOf = { it.artists },
+            badgeOf = { t(it.platform.displayName) },
+            header = {
+                var moreOpen by remember { mutableStateOf(false) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant
+                                    .copy(alpha = 0.55f),
+                            )
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant
+                                    .copy(alpha = 0.6f),
+                                CircleShape,
+                            )
+                            .clickable { onBack() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PinelyIcon(
+                            glyph = PinelyGlyph.ChevronLeft,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            size = 22.dp,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier
+                            .weight(2.6f)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant
+                                    .copy(alpha = 0.45f),
+                            )
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant
+                                    .copy(alpha = 0.6f),
+                                RoundedCornerShape(50),
+                            )
+                            .padding(4.dp),
+                    ) {
+                        platforms.forEachIndexed { index, item ->
+                            val selected = index == platformIndex
+                            Text(
+                                text = t(item.displayName),
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) {
+                                            MaterialTheme.colorScheme.surface
+                                                .copy(alpha = 0.85f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    .clickable {
+                                        if (index != platformIndex) {
+                                            result = cache[platforms[index]]
+                                            loading = result == null
+                                            platformIndex = index
+                                        }
+                                    }
+                                    .padding(vertical = 9.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                        .copy(alpha = 0.55f),
+                                )
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outlineVariant
+                                        .copy(alpha = 0.6f),
+                                    CircleShape,
+                                )
+                                .clickable { moreOpen = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.More,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                size = 22.dp,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = moreOpen,
+                            onDismissRequest = { moreOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(t("播放全部")) },
+                                onClick = {
+                                    moreOpen = false
+                                    if (shown.isNotEmpty()) play(shown, 0)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(t("下载全部")) },
+                                onClick = {
+                                    moreOpen = false
+                                    downloadAll()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (platform == MusicPlatform.NETEASE) {
+                                            t("心动模式")
+                                        } else {
+                                            t("导入到本地歌单")
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    moreOpen = false
+                                    importOrHeartbeat()
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+        )
+    ) return
     PageScaffold(title = t("我喜欢的音乐"), onBack = onBack) {
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
@@ -2659,6 +2985,7 @@ private fun LibCrossFavoritesPage(
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val cross = remember { LibraryData.favorites(context) }
@@ -2668,6 +2995,7 @@ private fun LibCrossFavoritesPage(
         libMergedFavorites(store, cross)
     }
 
+    if (LandscapeTrackCoverFlow(t("跨平台收藏"), shown, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(title = t("跨平台收藏"), onBack = onBack) {
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
@@ -3126,31 +3454,27 @@ fun ListeningReportPage(
             if (total.topTracks.isNotEmpty()) {
                 item { PageSectionHeader(t("常听歌曲")) }
                 item {
-                    PageCard {
-                        total.topTracks.forEachIndexed { index, ranked ->
-                            LibRankedTrackRow(
-                                index = index,
-                                track = ranked.track,
-                                plays = ranked.plays,
-                                showDivider = index != total.topTracks.lastIndex,
-                            )
-                        }
+                    LibTwoColumnCard(total.topTracks) { index, ranked, showDivider ->
+                        LibRankedTrackRow(
+                            index = index,
+                            track = ranked.track,
+                            plays = ranked.plays,
+                            showDivider = showDivider,
+                        )
                     }
                 }
             }
             if (total.topArtists.isNotEmpty()) {
                 item { PageSectionHeader(t("常听歌手")) }
                 item {
-                    PageCard {
-                        total.topArtists.forEachIndexed { index, artist ->
-                            LibRankedArtistRow(
-                                index = index,
-                                name = artist.name,
-                                plays = artist.plays,
-                                seconds = artist.seconds,
-                                showDivider = index != total.topArtists.lastIndex,
-                            )
-                        }
+                    LibTwoColumnCard(total.topArtists) { index, artist, showDivider ->
+                        LibRankedArtistRow(
+                            index = index,
+                            name = artist.name,
+                            plays = artist.plays,
+                            seconds = artist.seconds,
+                            showDivider = showDivider,
+                        )
                     }
                 }
             }
@@ -3806,7 +4130,8 @@ fun CommentsPage(
     val displayed = CommentSortMode.sorted(comments, sortMode)
     val hasMore = matched.keys.any { it !in exhausted }
 
-    PageScaffold(title = t("歌曲评论"), onBack = onBack) {
+    // 评论是单独全屏页（无底栏/迷你条），底部只留小空白。
+    PageScaffold(title = t("歌曲评论"), onBack = onBack, bottomSpace = 24.dp) {
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                 Spacer(Modifier.height(6.dp))
@@ -4063,6 +4388,7 @@ fun LocalPlaylistsPage(
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
     openPlatformPlaylist: ((Playlist) -> Unit)? = null,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -4265,6 +4591,7 @@ fun LocalPlaylistsPage(
             clients = clients,
             onBack = { openPlatform = null },
             play = play,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     } else if (openPlaylist != null) {
         LibLocalPlaylistDetail(
@@ -4277,6 +4604,7 @@ fun LocalPlaylistsPage(
             onExport = { exportPlaylist(openPlaylist) },
             onShare = { sharePlaylist(openPlaylist) },
             onDelete = { pendingDelete = openPlaylist },
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     } else {
         PageScaffold(
@@ -4766,6 +5094,7 @@ private fun LibSyncedPlaylistDetail(
     clients: Map<MusicPlatform, PlatformClient>,
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var tracks by remember(playlist.platform, playlist.id) {
@@ -4791,6 +5120,7 @@ private fun LibSyncedPlaylistDetail(
         }
     }
 
+    if (LandscapeTrackCoverFlow(playlist.name.ifBlank { t("未命名歌单") }, tracks.orEmpty(), play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(
         title = playlist.name.ifBlank { t("未命名歌单") },
         onBack = onBack,
@@ -5227,6 +5557,7 @@ private fun LibLocalPlaylistDetail(
     onExport: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val playlistStore = remember { LibraryData.localPlaylists(context) }
@@ -5245,6 +5576,7 @@ private fun LibLocalPlaylistDetail(
     }
 
     val tracks = playlist.tracks
+    if (LandscapeTrackCoverFlow(playlist.name.ifBlank { t("本地歌单") }, tracks, play, onBack, onCoverFlowActiveChanged)) return
     PageScaffold(
         title = playlist.name.ifBlank { t("本地歌单") },
         onBack = onBack,
@@ -5768,8 +6100,7 @@ fun RecentPlaysPage(
                 LibEmpty(title = t("暂无播放记录"))
             }
             else -> item {
-                PageCard {
-                    entries.forEachIndexed { index, entry ->
+                LibTwoColumnCard(entries) { index, entry, showDivider ->
                         val trailing = entry.playCount?.let { count ->
                             "${entry.platform.displayName} · $count 次"
                         } ?: entry.platform.displayName
@@ -5778,7 +6109,7 @@ fun RecentPlaysPage(
                             subtitle = entry.track.artists
                                 .ifBlank { entry.platform.displayName },
                             trailingText = trailing,
-                            showDivider = index != entries.lastIndex,
+                            showDivider = showDivider,
                             onClick = { play(tracks, index) },
                             onLongClick = {
                                 recentStore.remove(entry.track)

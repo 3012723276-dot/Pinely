@@ -106,8 +106,8 @@ class SodaHttp(private val store: SodaSessionStore) {
         buildUrl("$API_BASE/luna/$path", query)
 
     /** Session Cookie header for the active account, luna_* stripped. */
-    fun sessionCookieHeader(): String? {
-        val cookie = store.activeCookie() ?: return null
+    fun sessionCookieHeader(explicitCookie: String? = null): String? {
+        val cookie = explicitCookie ?: store.activeCookie() ?: return null
         val session = SodaSessionStore.cookieFields(cookie)
             .filterKeys { !it.startsWith("luna_") }
         if (session.isEmpty()) return null
@@ -119,9 +119,14 @@ class SodaHttp(private val store: SodaSessionStore) {
      * GET with the stored session attached. Throws SodaException on
      * non-2xx or empty body (empty body = signing gate on Luna).
      */
-    fun get(url: String, userAgent: String? = null): ByteArray =
+    fun get(
+        url: String,
+        userAgent: String? = null,
+        explicitCookie: String? = null,
+    ): ByteArray =
         request(url, method = "GET", body = null, contentType = null,
-            userAgent = userAgent ?: WEB_USER_AGENT, attachCookie = true)
+            userAgent = userAgent ?: WEB_USER_AGENT, attachCookie = true,
+            explicitCookie = explicitCookie)
 
     /** Cookie-free GET for the h5 playback leg. */
     fun getAnonymous(url: String): ByteArray =
@@ -159,6 +164,7 @@ class SodaHttp(private val store: SodaSessionStore) {
         extraHeaders: Map<String, String> = emptyMap(),
         timeoutMs: Int = TIMEOUT_MS,
         followRedirects: Boolean = true,
+        explicitCookie: String? = null,
     ): ByteArray {
         val connection = open(url, timeoutMs)
         try {
@@ -167,7 +173,9 @@ class SodaHttp(private val store: SodaSessionStore) {
             connection.setRequestProperty("Referer", REFERER)
             if (userAgent != null) connection.setRequestProperty("User-Agent", userAgent)
             if (attachCookie) {
-                sessionCookieHeader()?.let { connection.setRequestProperty("Cookie", it) }
+                sessionCookieHeader(explicitCookie)?.let {
+                    connection.setRequestProperty("Cookie", it)
+                }
             }
             for ((key, value) in extraHeaders) connection.setRequestProperty(key, value)
             if (body != null) {

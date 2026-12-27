@@ -152,11 +152,11 @@ import kotlinx.coroutines.withContext
  * （点行 seek，不再有封面/歌词切换态），左上收起圆钮、右上更多圆钮
  * （iOS RegularNowPlayingMenu，评论/音源/音质/模式都在里面）；无歌词
  * 且不在加载时右列不出现、左列居中（iOS band 560）。四模式的横屏
- * 差异只保留 iOS 本体就有的与安卓已有的：黑胶左列是唱片（点唱片
- * 播放/暂停，照 iOS regular）、沉浸封面带白边、经典/简洁无白边暂停
- * 缩小；控制行沉浸/黑胶大传输 + 四圆钮（评论/漫游/音量/队列，挪到
- * 右列歌词下方，横屏高度放不下左列两行控制）、经典小圆钮行（更多
- * 槽位换音量，更多已在右上）、简洁五槽传输 + 歌名行爱心。队列打开
+ * 差异只保留黑胶左列是唱片（点唱片播放/暂停，照 iOS regular）；
+ * 封面尺寸照 iOS 公式 max(120, min(340, 宽*0.32, 高-300))，无白边
+ * 圆角 18、暂停缩 0.95；控制行四模式统一 iOS regular 小圆钮行
+ * （爱心/队列/上一首/白圆播放/下一首/音量），评论/漫游走右上更多
+ * 菜单。队列打开
  * 时右列换队列（照 iOS 评论占右列）。底栏（胶囊 + 迷你条）在播放页
  * 打开时由 PinelyApp 整排不组合，横竖屏一致。
  *
@@ -191,6 +191,7 @@ fun ImmersivePlayerScreen(
     isResolving: Boolean? = null,
     resolvingSourceName: String? = null,
     lyricsLoading: Boolean = false,
+    queueToggleSignal: Int = 0,
 ) {
     val mode = settings.nowPlayingMode
     // iOS: onAppear / mode 变化时 showLyrics = (mode == .immersive)，队列关闭；
@@ -280,6 +281,9 @@ fun ImmersivePlayerScreen(
                 }
             }
         }
+    }
+    LaunchedEffect(queueToggleSignal) {
+        if (queueToggleSignal > 0) showQueue = !showQueue
     }
     LaunchedEffect(mode) {
         showLyrics = mode == NowPlayingMode.IMMERSIVE
@@ -1029,16 +1033,34 @@ private fun LandscapeLayout(
     onToggleQueue: () -> Unit,
 ) {
     val mode = state.settings.nowPlayingMode
-    // iOS hasLyricsColumn：有歌词或还在加载就占右列（布局不跳），
-    // 确认无歌词才收起右列。
-    val hasLyricsColumn = state.lyrics.isNotEmpty() || state.lyricsLoading
-    val showsRightColumn = hasLyricsColumn || state.showQueue
-    val hasSecondaryRow = mode == NowPlayingMode.IMMERSIVE ||
-        mode == NowPlayingMode.VINYL
+    // 横屏右列永远占位（歌词/加载中/暂无歌词/队列）：之前无歌词
+    // 就收起右列，旋转重建后歌词没重拉时整列消失、左列居中，
+    // 看起来像封面歌词全没了。占位后布局不跳。
+    val showsRightColumn = true
+    // iOS regularLayout 左列控制行统一（爱心/队列/上一首/白圆播放/
+    // 下一首/音量），不再有沉浸四圆钮第二行占右列底部。
     // iOS：横向 padding 48，高 < 500 时纵向 padding 24 否则 40；
-    // 安卓横屏宽 < 720dp 时横向收 32，免得双列被挤没。
+    // 安卓横屏宽 < 720dp 时横向收 32，免得双列被挤没；矮屏再收
+    // 纵向 padding，免得封面被剩余高度挤成小圆。
     val horizontalPadding = if (maxWidthDp < 720.dp) 32.dp else 48.dp
-    val verticalPadding = if (maxHeightDp < 500.dp) 24.dp else 40.dp
+    val verticalPadding = when {
+        maxHeightDp < 420.dp -> 12.dp
+        maxHeightDp < 500.dp -> 24.dp
+        else -> 40.dp
+    }
+    val columnSpacing = if (maxHeightDp < 420.dp) 12.dp else 26.dp
+    // 封面边长按左列高度预算算：先扣掉歌名/歌手、进度条、控制行
+    // 和纵向 padding，剩多少给封面（上限照 iOS 340 / 宽*0.32）。
+    // 之前拿剩余高度算被挤没、后来固定最小 120 又可能顶爆矮屏
+    // （界面大小放大后有效高度更小）；预算式保证封面永远可见、
+    // 控制行不被挤出屏幕。
+    val reservedHeight = verticalPadding * 2 + columnSpacing +
+        54.dp + 14.dp + 48.dp + 14.dp + 64.dp
+    val artworkSize = minOf(
+        340.dp,
+        maxWidthDp * 0.32f,
+        maxHeightDp - reservedHeight,
+    ).coerceIn(48.dp, 340.dp)
     // 横屏封面点击：开专辑设置开时进专辑；黑胶照 iOS regular 点唱片
     // 播放/暂停；其余模式歌词已常显右列，点封面无动作。
     val artworkClick: (() -> Unit)? = when {
@@ -1073,113 +1095,86 @@ private fun LandscapeLayout(
                         .padding(end = if (showsRightColumn) 30.dp else 0.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    BoxWithConstraints(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        // iOS 封面上限 340；再受左列宽与剩余高约束，
-                        // 矮屏自动缩小而不是顶掉下面的控制行。
-                        if (mode == NowPlayingMode.VINYL) {
-                            // 唱片舞台高 = 宽 * 1.2584（VinylDisc）。
-                            val discSize = minOf(
-                                maxWidth,
-                                maxHeight / 1.2584f,
-                                340.dp,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clickable(
-                                        interactionSource = remember {
-                                            MutableInteractionSource()
-                                        },
-                                        indication = null,
-                                        onClick = artworkClick ?: {},
-                                    )
-                                    .semantics {
-                                        contentDescription = if (
-                                            state.settings
-                                                .openAlbumOnArtworkClick
-                                        ) {
-                                            artworkClickLabel(state)
-                                        } else if (state.isPlaying) {
-                                            t("暂停")
-                                        } else {
-                                            t("播放")
-                                        }
+                    Spacer(Modifier.weight(1f))
+                    if (mode == NowPlayingMode.VINYL) {
+                        // 唱片舞台高 = 宽 * 1.2584（VinylDisc），舞台高
+                        // 对齐 iOS artworkSize。
+                        Box(
+                            modifier = Modifier
+                                .clickable(
+                                    interactionSource = remember {
+                                        MutableInteractionSource()
                                     },
-                            ) {
-                                VinylDisc(
-                                    coverUrl = state.track.coverUrl,
-                                    isPlaying = state.isPlaying,
-                                    modifier = Modifier.width(discSize),
-                                    trackKey = state.track.key,
+                                    indication = null,
+                                    onClick = artworkClick ?: {},
                                 )
-                            }
-                        } else {
-                            BigCover(
-                                coverUrl = state.track.coverUrl,
-                                size = minOf(maxWidth, maxHeight, 340.dp),
-                                whiteBorder = mode == NowPlayingMode.IMMERSIVE,
-                                pausedScale = if (
-                                    mode == NowPlayingMode.IMMERSIVE ||
-                                    state.isPlaying
-                                ) {
-                                    1f
-                                } else {
-                                    0.95f
+                                .semantics {
+                                    contentDescription = if (
+                                        state.settings
+                                            .openAlbumOnArtworkClick
+                                    ) {
+                                        artworkClickLabel(state)
+                                    } else if (state.isPlaying) {
+                                        t("暂停")
+                                    } else {
+                                        t("播放")
+                                    }
                                 },
-                                onClick = artworkClick,
-                                clickLabel = artworkClickLabel(state),
+                        ) {
+                            VinylDisc(
+                                coverUrl = state.track.coverUrl,
+                                isPlaying = state.isPlaying,
+                                modifier = Modifier.width(
+                                    artworkSize / 1.2584f,
+                                ),
+                                trackKey = state.track.key,
                             )
                         }
+                    } else {
+                        // iOS regular 封面无白边、圆角 18、暂停缩 0.95，
+                        // 四模式一致（白边是竖屏沉浸的）。
+                        BigCover(
+                            coverUrl = state.track.coverUrl,
+                            size = artworkSize,
+                            whiteBorder = false,
+                            pausedScale = if (state.isPlaying) 1f else 0.95f,
+                            onClick = artworkClick,
+                            clickLabel = artworkClickLabel(state),
+                        )
                     }
-                    Spacer(Modifier.height(14.dp))
-                    // 歌名/歌手居中（iOS trackMetaView 21 / 13.5）；
-                    // 经典爱心在控制行里，其余模式歌名行右侧爱心，
-                    // 左侧同宽占位保持歌名居中。
-                    Row(
+                    Spacer(Modifier.height(columnSpacing))
+                    // 歌名/歌手居中（iOS trackMetaView 21 / 13.5，
+                    // 爱心在下方控制行首槽，歌名行不带爱心）。
+                    Column(
                         modifier = Modifier
                             .widthIn(max = 400.dp)
                             .fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        if (mode != NowPlayingMode.CLASSIC) {
-                            Spacer(Modifier.width(44.dp))
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                text = state.track.title.ifBlank {
-                                    t("未知歌曲")
-                                },
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(Modifier.height(5.dp))
-                            Text(
-                                text = state.track.artists.ifBlank {
-                                    state.track.platform.displayName
-                                },
-                                fontSize = 13.5.sp,
-                                color = Color.White.copy(alpha = 0.65f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                        if (mode != NowPlayingMode.CLASSIC) {
-                            HeartButton(state = state, callbacks = callbacks)
-                        }
+                        Text(
+                            text = state.track.title.ifBlank {
+                                t("未知歌曲")
+                            },
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = state.track.artists.ifBlank {
+                                state.track.platform.displayName
+                            },
+                            fontSize = 13.5.sp,
+                            color = Color.White.copy(alpha = 0.65f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
                     PlayerScrubber(
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
@@ -1188,45 +1183,23 @@ private fun LandscapeLayout(
                             .widthIn(max = 380.dp)
                             .fillMaxWidth(),
                     )
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(14.dp))
                     Box(
                         modifier = Modifier
                             .widthIn(max = 420.dp)
                             .fillMaxWidth(),
                     ) {
-                        when (mode) {
-                            NowPlayingMode.IMMERSIVE,
-                            NowPlayingMode.VINYL -> BigTransport(
-                                state = state,
-                                callbacks = callbacks,
-                            )
-                            NowPlayingMode.CLASSIC -> ClassicControls(
-                                state = state,
-                                callbacks = callbacks,
-                                onToggleQueue = onToggleQueue,
-                                showMore = false,
-                            )
-                            NowPlayingMode.MINIMAL -> MinimalTransport(
-                                state = state,
-                                callbacks = callbacks,
-                                onToggleQueue = onToggleQueue,
-                            )
-                        }
+                        // iOS regular 控制行四模式统一：爱心/队列/上一首/
+                        // 白圆播放/下一首/音量（ClassicControls 横屏版）。
+                        ClassicControls(
+                            state = state,
+                            callbacks = callbacks,
+                            onToggleQueue = onToggleQueue,
+                            showMore = false,
+                            landscape = true,
+                        )
                     }
-                    if (hasSecondaryRow && !showsRightColumn) {
-                        Spacer(Modifier.height(12.dp))
-                        Box(
-                            modifier = Modifier
-                                .widthIn(max = 420.dp)
-                                .fillMaxWidth(),
-                        ) {
-                            SecondaryControlsRow(
-                                state = state,
-                                callbacks = callbacks,
-                                onToggleQueue = onToggleQueue,
-                            )
-                        }
-                    }
+                    Spacer(Modifier.weight(1f))
                 }
                 // 右列：歌词常显，队列打开时换队列面板
                 if (showsRightColumn) {
@@ -1256,24 +1229,25 @@ private fun LandscapeLayout(
                                     queueContent()
                                 }
                             } else {
-                                FullLyricsColumn(
-                                    state = state,
-                                    callbacks = callbacks,
-                                    activeSize = 26,
-                                    inactiveSize = 20,
-                                    lineSpacing = 26.dp,
-                                    lineSeek = true,
-                                    onTapBackground = null,
-                                )
+                                // iOS lyricsColumn 横向 padding 24，
+                                // 大字 26/20、行距 26（已对齐）。
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 20.dp),
+                                ) {
+                                    FullLyricsColumn(
+                                        state = state,
+                                        callbacks = callbacks,
+                                        activeSize = 26,
+                                        inactiveSize = 20,
+                                        lineSpacing = 26.dp,
+                                        lineSeek = true,
+                                        onTapBackground = null,
+                                        verticalContentPadding = 24.dp,
+                                    )
+                                }
                             }
-                        }
-                        if (hasSecondaryRow) {
-                            Spacer(Modifier.height(12.dp))
-                            SecondaryControlsRow(
-                                state = state,
-                                callbacks = callbacks,
-                                onToggleQueue = onToggleQueue,
-                            )
                         }
                     }
                 }
@@ -1644,6 +1618,7 @@ private fun FullLyricsColumn(
     lineSpacing: Dp,
     lineSeek: Boolean,
     onTapBackground: (() -> Unit)?,
+    verticalContentPadding: Dp = 72.dp,
 ) {
     val tapInteraction = remember { MutableInteractionSource() }
     if (state.lyrics.isEmpty()) {
@@ -1711,7 +1686,7 @@ private fun FullLyricsColumn(
     LazyColumn(
         state = listState,
         modifier = modifier,
-        contentPadding = PaddingValues(vertical = 72.dp),
+        contentPadding = PaddingValues(vertical = verticalContentPadding),
         verticalArrangement = Arrangement.spacedBy(lineSpacing),
     ) {
         itemsIndexed(
@@ -2170,6 +2145,7 @@ private fun ClassicControls(
     // 横屏更多已在右上圆钮，控制行末槽位换音量（iOS regular 的
     // 路由/音量槽位），免得两个更多钮。
     showMore: Boolean = true,
+    landscape: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2182,7 +2158,7 @@ private fun ClassicControls(
         ) {
             HeartIcon(favorite = state.isFavorite, size = 19.dp)
         }
-        ClassicCircleButton(
+        if (!landscape) ClassicCircleButton(
             label = if (state.showQueue) t("关闭播放队列") else t("显示播放队列"),
             onClick = onToggleQueue,
             modifier = Modifier.weight(1f),
@@ -2257,7 +2233,9 @@ private fun ClassicControls(
                 size = 20.dp,
             )
         }
-        if (showMore) {
+        if (landscape) {
+            // 横屏四按钮（评论/漫游/音量/队列）全进右上三点菜单。
+        } else if (showMore) {
             ClassicCircleButton(
                 label = t("更多操作"),
                 onClick = callbacks.onMore,
@@ -2805,6 +2783,11 @@ private fun AlbumOverlay(
     onClose: () -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
 ) {
+    // 专辑里横屏封面流（播放页本就无底栏/迷你条）。
+    if (data != null && LandscapeTrackCoverFlow(
+            data.name, data.tracks, onPlayTrack, onClose,
+        )
+    ) return
     Column(
         modifier = Modifier
             .fillMaxSize()

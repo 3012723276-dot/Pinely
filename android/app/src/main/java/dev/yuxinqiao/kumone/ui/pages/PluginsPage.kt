@@ -417,8 +417,7 @@ fun PluginsPage(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            // iOS declarationText: 未启用 / 正在读取脚本声明… /
-                            // 源（音质/音质） · 源…，原文照搬。
+                            // 声明行只显示平台中文名（用户要求改短）。
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = declarationText(
@@ -472,17 +471,24 @@ fun PluginsPage(
     }
 }
 
-/** iOS CustomSourcesSection.declarationText, verbatim states. */
+/**
+ * 自定义音源声明行（用户 2026-12-27 要求改短）：只显示平台中文名一行，
+ * 不带码率串。只改显示，插件声明数据与音源功能不动。
+ */
 private fun declarationText(
     plugin: InstalledPlugin,
     sources: Map<String, LXSourceDeclaration>?,
 ): String {
     if (!plugin.isEnabled) return t("未启用")
     if (sources.isNullOrEmpty()) return t("正在读取脚本声明…")
-    return sources.keys.sorted().joinToString(" · ") { key ->
-        val qualitys = sources[key]?.qualitys?.joinToString("/").orEmpty()
-        if (qualitys.isEmpty()) key else "$key（$qualitys）"
-    }
+    val names = mapOf(
+        "wy" to "网易云",
+        "tx" to "QQ音乐",
+        "kw" to "酷我",
+        "kg" to "酷狗",
+        "mg" to "咪咕",
+    )
+    return sources.keys.sorted().joinToString(" · ") { key -> names[key] ?: key }
 }
 
 private fun importOne(

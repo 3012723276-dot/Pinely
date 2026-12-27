@@ -451,6 +451,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 ?: return false
             if (uri.scheme != "https") return false
             val host = uri.host?.lowercase() ?: return false
+            // Static assets (captcha/passport JS bundles such as
+            // index.umd.production.js) are not verification pages;
+            // opening one shows raw source as text. Reject them.
+            val path = (uri.path ?: "").lowercase()
+            if (STATIC_ASSET_EXTENSIONS.any { path.endsWith(it) }) {
+                return false
+            }
             return VERIFY_HOST_SUFFIXES.any {
                 host == it || host.endsWith(".$it")
             }
@@ -462,6 +469,12 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 ?: return "(无法解析)"
             return "https://${uri.host}${uri.path}"
         }
+
+        private val STATIC_ASSET_EXTENSIONS = listOf(
+            ".js", ".mjs", ".css", ".json", ".map", ".png", ".jpg",
+            ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff",
+            ".woff2", ".ttf",
+        )
 
         private val VERIFY_HOST_SUFFIXES = listOf(
             "douyin.com", "qishui.com", "iesdouyin.com",
@@ -580,9 +593,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // for the run log so the contract can be pinned from a
               // user log when no URL is offered.
               function challengeInfo(value) {
+                // NOTE: no generic 'url'/'captcha_url' — those carry
+                // captcha JS bundle assets (index.umd.production.js),
+                // which render as raw source text if opened as a page.
                 var urlFields = ['verify_url', 'verification_url',
-                  'verifyUrl', 'redirect_url', 'jump_url', 'auth_url',
-                  'captcha_url', 'url'];
+                  'verifyUrl', 'redirect_url', 'jump_url', 'auth_url'];
                 var found = '', ways = '', hasTicket = false;
                 var shape = [];
                 function walk(node, path, depth) {
@@ -594,7 +609,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                       : typeof v));
                     if (!found && urlFields.indexOf(k) >= 0 &&
                         typeof v === 'string' &&
-                        v.indexOf('https://') === 0) found = v;
+                        v.indexOf('https://') === 0 &&
+                        !/\.(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)(\?|#|$)/i
+                          .test(v)) found = v;
                     if ((k === 'verify_way_name_list' ||
                          k === 'verify_ways' || k === 'verify_way') &&
                         typeof v === 'string') ways = v.slice(0, 120);

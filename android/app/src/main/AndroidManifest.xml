@@ -27,8 +27,18 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
+        <!-- configChanges: rotation must NOT recreate the Activity.
+             Without this, 横屏 rebuilt everything and navigation state
+             (tab/sub-page/player) reset to 推荐. Compose recomposes
+             with the new configuration (LocalConfiguration / constraints)
+             so landscape layouts still switch. screenOrientation=sensor:
+             unspecified followed the system rotation lock, so 推荐/精选/漫游
+             never rotated when auto-rotate was off; sensor rotates on
+             physical orientation (portrait + both landscapes, iOS-style). -->
         <activity
             android:name=".MainActivity"
+            android:screenOrientation="sensor"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

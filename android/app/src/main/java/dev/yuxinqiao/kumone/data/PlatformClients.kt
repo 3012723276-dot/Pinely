@@ -94,7 +94,8 @@ class NeteasePlatformClient(
             }.getOrDefault(emptyList())
             if (lines.isNotEmpty()) return lines
         }
-        return repository.lyrics(track.id.toLong()).lines.map { it.toLyricLine() }
+        val numericId = id ?: return emptyList()
+        return repository.lyrics(numericId).lines.map { it.toLyricLine() }
     }
 }
 

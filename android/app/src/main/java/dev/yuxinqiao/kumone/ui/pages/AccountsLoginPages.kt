@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -131,7 +132,8 @@ fun AccountsPage(
             ?: SodaPlatformClientImpl(context)
     }
 
-    var subPage by remember { mutableStateOf<LoginSubPage?>(null) }
+    // rememberSaveable: recreation stays on the QQ/汽水 login sub-page
+    var subPage by rememberSaveable { mutableStateOf<LoginSubPage?>(null) }
     var version by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf<AccountSlot?>(null) }
     var pendingDeletion by remember { mutableStateOf<AccountSlot?>(null) }

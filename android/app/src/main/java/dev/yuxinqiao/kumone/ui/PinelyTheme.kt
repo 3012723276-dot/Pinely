@@ -1,19 +1,33 @@
 package dev.yuxinqiao.kumone.ui
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Pinely color rules (mirrors iOS):
@@ -189,13 +203,16 @@ private val PinelyTypography = Typography(
  * Pinely theme: monochrome emphasis. Appearance follows the in-app setting
  * （设置 → 外观 → 主题）: auto follows the system, light/dark pin the mode.
  * [uiScale] （设置 → 外观 → 界面大小， Android-only) scales the whole UI
- * through LocalDensity.
+ * through LocalDensity. [customBackgroundPath] （设置 → 外观 → 自定义背景图，
+ * Android-only) paints the picked image behind the whole app; page
+ * backgrounds go transparent so it shows through, cards stay opaque.
  */
 @Composable
 fun PinelyTheme(
     appearance: dev.yuxinqiao.kumone.data.AppAppearance =
         dev.yuxinqiao.kumone.data.AppAppearance.AUTO,
     uiScale: Float = 1f,
+    customBackgroundPath: String? = null,
     content: @Composable () -> Unit,
 ) {
     val darkTheme = when (appearance) {
@@ -222,11 +239,83 @@ fun PinelyTheme(
             fontScale = baseDensity.fontScale,
         )
     }
+    val customBackground by rememberCustomBackground(customBackgroundPath)
     CompositionLocalProvider(LocalDensity provides scaledDensity) {
         MaterialTheme(
-            colorScheme = baseColors.copy(background = ambientBackground),
+            // With a custom image the page background must be transparent
+            // or every page's opaque background box would hide the image;
+            // surface cards keep their colour for readability. Without an
+            // image (or if the file is gone/undecodable) the ambient /
+            // default background is exactly as before.
+            colorScheme = baseColors.copy(
+                background = if (customBackground != null) {
+                    Color.Transparent
+                } else {
+                    ambientBackground
+                },
+            ),
             typography = PinelyTypography,
-            content = content,
-        )
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                val bitmap = customBackground
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Readability scrim in the theme's own background
+                    // colour: titles/list text sit directly on the image.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                baseColors.background.copy(
+                                    alpha = if (darkTheme) 0.62f else 0.55f,
+                                ),
+                            ),
+                    )
+                }
+                content()
+            }
+        }
     }
 }
+
+/**
+ * Decodes the custom background off the main thread, sampled down to a
+ * screen-sized bitmap so a huge gallery photo cannot OOM the app.
+ * Missing/undecodable file resolves to null (default background).
+ */
+@Composable
+private fun rememberCustomBackground(path: String?) =
+    produceState<ImageBitmap?>(initialValue = null, path) {
+        value = if (path == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(path)
+                    if (!file.isFile) return@runCatching null
+                    val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeFile(path, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        return@runCatching null
+                    }
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 1440 ||
+                        bounds.outHeight / (sample * 2) >= 2560
+                    ) {
+                        sample *= 2
+                    }
+                    BitmapFactory.decodeFile(
+                        path,
+                        BitmapFactory.Options().apply { inSampleSize = sample },
+                    )?.asImageBitmap()
+                }.getOrNull()
+            }
+        }
+    }
