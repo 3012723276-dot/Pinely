@@ -83,7 +83,7 @@ class QQMusicApi(private val store: QQSessionStore) {
     internal suspend fun musicu(module: String, method: String, param: JSONObject): ByteArray =
         withContext(Dispatchers.IO) {
             val comm = musicuComm()
-            authst(explicitCookie)?.let { comm.put("authst", it) }
+            authst()?.let { comm.put("authst", it) }
             val body = JSONObject()
                 .put(
                     "req_1",

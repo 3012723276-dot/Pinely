@@ -904,7 +904,6 @@ fun DownloadedPage(
             }
         }
     }
-}
 
 // ---------------------------------------------------------------------------
 // 本地音乐 (MediaStore scan + file import; iOS LocalMusicView shape)
@@ -6124,4 +6123,3 @@ fun RecentPlaysPage(
             }
         }
     }
-}
