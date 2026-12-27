@@ -55,6 +55,7 @@ struct StemModelsSettingsSection: View {
             Button("下载") { downloader.download(spec) }
         case .failed:
             Button("重试") { downloader.download(spec) }
+                .foregroundStyle(Theme.specifiedBlue)
         }
     }
 

@@ -23,6 +23,7 @@ struct PluginsView: View {
             Section {
                 Toggle("启用插件音源", isOn: $settings.enablePluginAudioSources)
                     .tint(.green)
+                    .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
                 Text("官方音源始终优先；灰色歌曲再按设置「查看音源」里的排序依次尝试各音源。插件脚本在沙箱中运行，只能通过受限的 HTTPS 请求联网，无法访问账号凭据与本地文件。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

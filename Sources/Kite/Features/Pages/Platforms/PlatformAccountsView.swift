@@ -44,6 +44,10 @@ struct PlatformAccountsView: View {
             Section("网易云音乐") {
                 ForEach(accounts("netease")) { info in
                     accountRow(info)
+                        .snowLandingSurface(
+                            enabled: info.id == accounts("netease").first?.id,
+                            grainYOffset: -11, topOffset: -11,
+                            fullWidthCard: true)
                 }
                 Button {
                     openLogin()
@@ -147,14 +151,17 @@ struct PlatformAccountsView: View {
         .task { await profileStore.refresh() }
         .sheet(isPresented: $showsQQLogin) {
             NavigationStack { QQQRLoginView() }
+                .sheetSnowfall()
         }
         #if os(iOS)
         .sheet(isPresented: $showsQishuiLogin) {
             NavigationStack { QishuiLoginView() }
+                .sheetSnowfall()
         }
         #endif
         .sheet(item: $editingProfile) { info in
             AccountProfileEditorSheet(info: info)
+                .sheetSnowfall()
         }
         .confirmationDialog(
             deletionTitle,

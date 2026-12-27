@@ -127,14 +127,14 @@ struct LoginSheet: View {
                         case .expired:
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .font(.system(size: 34))
-                                .foregroundStyle(Theme.accent)
+                                .foregroundStyle(Theme.specifiedBlue)
                             Text("二维码已失效")
                                 .font(.system(size: 12, weight: .medium))
                             Button("刷新") {
                                 startLogin()
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Theme.accent)
+                            .tint(Theme.specifiedBlue)
                             .controlSize(.small)
                         case .scanned(let nickname):
                             Image(systemName: "checkmark.circle.fill")

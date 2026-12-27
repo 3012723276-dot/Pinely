@@ -34,6 +34,7 @@ struct StorageSpaceView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
             }
 
             Section {

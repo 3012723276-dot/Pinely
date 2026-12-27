@@ -199,6 +199,7 @@ struct MainWindow: View {
         }
         .sheet(isPresented: $showLogin) {
             LoginSheet()
+                .sheetSnowfall()
         }
         .overlay {
             // The page is put away while the window is off screen

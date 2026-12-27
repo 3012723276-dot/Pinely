@@ -73,6 +73,7 @@ struct ChangelogView: View {
             RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
+        .snowLandingSurface()
     }
 
     private func refresh() async {

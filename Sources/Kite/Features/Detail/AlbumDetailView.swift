@@ -87,7 +87,7 @@ struct AlbumDetailView: View {
             #endif
             if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise").foregroundStyle(Theme.specifiedBlue) }
                         .accessibilityLabel("重试")
                         .help("重试")
                 }

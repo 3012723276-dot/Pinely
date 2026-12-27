@@ -529,7 +529,7 @@ struct LikedSongsView: View {
                     .frame(minHeight: 240)
                 Button("重试") { Task { await loadPlatformLiked(force: true) } }
                     .buttonStyle(.borderedProminent)
-                    .tint(Theme.updateBlue)
+                    .tint(Theme.specifiedBlue)
                 PlayerClearanceSpacer()
             }
         }

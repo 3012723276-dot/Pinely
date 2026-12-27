@@ -255,11 +255,13 @@ struct DownloadTasksView: View {
                         }
                     }
                     Menu {
-                        Button("重试失败任务") {
+                        Button {
                             let count = downloads.pendingJobs.filter { [.failed, .unavailable].contains($0.status) }.count
                             MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                                 Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
                             }
+                        } label: {
+                            Text("重试失败任务").foregroundStyle(Theme.specifiedBlue)
                         }
                         Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
                     } label: {

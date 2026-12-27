@@ -170,6 +170,7 @@ struct SupportAuthorView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
             } header: {
                 Text("支持 / 赞赏")
             } footer: {
@@ -310,6 +311,7 @@ struct BugReportView: View {
                 // Auto-detected from the user's own device; read-only.
                 Text(verbatim: DeviceInfo.modelIdentifier)
                     .foregroundStyle(.secondary)
+                    .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
             }
             Section("手机系统版本") {
                 Text(verbatim: DeviceInfo.systemVersion)

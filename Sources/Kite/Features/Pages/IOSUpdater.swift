@@ -275,6 +275,7 @@ struct IOSUpdaterSheet: View {
                         }
                     }
             }
+            .sheetSnowfall()
             .presentationDetents([.large])
         }
     }

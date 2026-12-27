@@ -457,6 +457,7 @@ struct SettingsView: View {
         .sheet(isPresented: $showOnboarding) {
             OnboardingView()
                 .environmentObject(settings)
+                .sheetSnowfall()
         }
         #endif
     }

@@ -28,6 +28,7 @@ struct AboutView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+                .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
             }
 
             Section("版本") {

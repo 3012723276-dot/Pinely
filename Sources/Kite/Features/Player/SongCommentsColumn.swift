@@ -114,7 +114,7 @@ struct SongCommentsColumn: View {
                     Task { await loadFirstPage() }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.specifiedBlue)
             }
             .padding(.bottom, 24)
         } else if allComments.isEmpty {

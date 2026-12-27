@@ -213,7 +213,7 @@ struct PlaylistDetailView: View {
                 .toolbar {
                     if model.errorMessage != nil, downloads.network.connected, model.detail != nil {
                         ToolbarItem(placement: .primaryAction) {
-                            Button { Task { await loadPlaylist() } } label: { Image(systemName: "arrow.clockwise") }
+                            Button { Task { await loadPlaylist() } } label: { Image(systemName: "arrow.clockwise").foregroundStyle(Theme.specifiedBlue) }
                                 .accessibilityLabel("重试")
                                 .help("重试")
                         }
@@ -478,6 +478,7 @@ struct PlaylistDetailView: View {
                     .foregroundStyle(.secondary)
                 Button("重试") { Task { await loadPlaylist() } }
                     .buttonStyle(.bordered)
+                    .tint(Theme.specifiedBlue)
             }
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)

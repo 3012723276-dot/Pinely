@@ -82,7 +82,7 @@ struct QQMusicBrowseView: View {
                         .frame(minHeight: 180)
                     Button("重试") { Task { await loadToplists(force: true) } }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.updateBlue)
+                        .tint(Theme.specifiedBlue)
                 }
             } else if toplists.isEmpty {
                 EmptyStateView(icon: "chart.bar", title: "暂无排行榜数据")
@@ -266,7 +266,7 @@ struct QishuiSceneDetailView: View {
                             .frame(minHeight: 220)
                         Button("重试") { Task { await load() } }
                             .buttonStyle(.borderedProminent)
-                            .tint(Theme.updateBlue)
+                            .tint(Theme.specifiedBlue)
                     }
                 } else {
                     if !neteasePlaylists.isEmpty {

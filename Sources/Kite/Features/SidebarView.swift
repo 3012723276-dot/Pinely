@@ -5,6 +5,7 @@ struct SidebarView: View {
     @Binding var showLogin: Bool
 
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
     @State private var avatarImage: PlatformImage?
@@ -200,6 +201,10 @@ struct SidebarView: View {
         }
         .background(.ultraThinMaterial)
 #if os(iOS)
+        .onChange(of: showSettings) { covered in
+            SnowLandingRegistry.shared
+                .setMainLayerCovered("settings", covered)
+        }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 SettingsView()
@@ -210,6 +215,20 @@ struct SidebarView: View {
                             Button("完成") { showSettings = false }
                         }
                     }
+            }
+            // 设置是单独界面，主界面那层雪盖不过来，
+            // 弹窗自己挂一层满屏雪（主层同时暂停）。
+            .overlay {
+                if settings.winterSnowfall {
+                    WinterSnowfallView(
+                        size: settings.winterSnowfallSize,
+                        count: settings.winterSnowfallCount,
+                        speed: settings.winterSnowfallSpeed,
+                        tiltEnabled: settings.winterSnowfallTilt,
+                        tiltIntensity: settings.winterSnowfallTiltIntensity,
+                        isSheetLayer: true
+                    )
+                }
             }
         }
 #endif
@@ -253,6 +272,7 @@ private struct AccountChip: View {
     let avatarImage: PlatformImage?
 
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     @State private var showPopover = false
     @State private var isHovering = false
 

@@ -512,7 +512,7 @@ struct LocalPlaylistsView: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
             Button("重试", action: retry)
-                .foregroundStyle(Theme.accent)
+                .foregroundStyle(Theme.specifiedBlue)
         }
     }
 

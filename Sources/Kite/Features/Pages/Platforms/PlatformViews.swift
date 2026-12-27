@@ -364,6 +364,7 @@ struct AggregateSearchView: View {
                 Task { await load(force: true) }
             }
             .buttonStyle(.bordered)
+            .tint(Theme.specifiedBlue)
         }
         .frame(maxWidth: .infinity)
     }
@@ -392,6 +393,7 @@ struct AggregateSearchView: View {
                         Task { await load(force: true) }
                     }
                     .font(.subheadline)
+                    .foregroundStyle(Theme.specifiedBlue)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
@@ -674,7 +676,7 @@ struct PlatformPlaylistView: View {
                         .frame(minHeight: 200)
                     Button("重试") { Task { await load() } }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.updateBlue)
+                        .tint(Theme.specifiedBlue)
                 }
             } else if tracks.isEmpty {
                 EmptyStateView(icon: "music.note.list", title: "歌单里还没有歌曲")
@@ -1094,7 +1096,7 @@ struct PlatformArtistView: View {
                         .frame(minHeight: 200)
                     Button("重试") { Task { await load() } }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.updateBlue)
+                        .tint(Theme.specifiedBlue)
                 }
             } else if showsCoverFlow {
                 #if os(iOS)

@@ -684,6 +684,17 @@ final class SettingsManager: ObservableObject {
         preferredPlaybackSource ?? playbackSourceOrder.first ?? .netease
     }
 
+    /// 静态助手：init 里嵌套函数会报 closure captures
+    /// 'self' before all members were initialized，抽出来。
+    private static func rebasedSnowfallValue(
+        _ defaults: UserDefaults, key: String,
+        range: ClosedRange<Double>, rebased: Bool
+    ) -> Double {
+        guard let stored = defaults.object(forKey: key) as? Double else { return 1.0 }
+        let value = rebased ? stored : stored * 2
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
     private init() {
         let defaults = UserDefaults.standard
         hasSeenOnboarding = defaults.object(forKey: Keys.hasSeenOnboarding) as? Bool ?? false
@@ -706,13 +717,12 @@ final class SettingsManager: ObservableObject {
         // 50% 的升级后显示 100%、雪还是那么大那么多）；
         // 没存过的新用户直接默认 100%。
         let snowfallRebased = defaults.object(forKey: Keys.winterSnowfallRebased) as? Bool ?? false
-        func rebasedSnowfallValue(_ key: String, range: ClosedRange<Double>) -> Double {
-            guard let stored = defaults.object(forKey: key) as? Double else { return 1.0 }
-            let value = snowfallRebased ? stored : stored * 2
-            return min(max(value, range.lowerBound), range.upperBound)
-        }
-        winterSnowfallSize = rebasedSnowfallValue(Keys.winterSnowfallSize, range: Self.winterSnowfallSizeRange)
-        winterSnowfallCount = rebasedSnowfallValue(Keys.winterSnowfallCount, range: Self.winterSnowfallCountRange)
+        winterSnowfallSize = Self.rebasedSnowfallValue(
+            defaults, key: Keys.winterSnowfallSize,
+            range: Self.winterSnowfallSizeRange, rebased: snowfallRebased)
+        winterSnowfallCount = Self.rebasedSnowfallValue(
+            defaults, key: Keys.winterSnowfallCount,
+            range: Self.winterSnowfallCountRange, rebased: snowfallRebased)
         if !snowfallRebased {
             defaults.set(winterSnowfallSize, forKey: Keys.winterSnowfallSize)
             defaults.set(winterSnowfallCount, forKey: Keys.winterSnowfallCount)

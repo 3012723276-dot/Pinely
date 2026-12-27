@@ -172,12 +172,12 @@ struct QQQRLoginView: View {
                         case .expired:
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .font(.system(size: 34))
-                                .foregroundStyle(Theme.updateBlue)
+                                .foregroundStyle(Theme.specifiedBlue)
                             Text("二维码已失效")
                                 .font(.system(size: 12, weight: .medium))
                             Button("刷新") { start() }
                                 .buttonStyle(.borderedProminent)
-                                .tint(Theme.updateBlue)
+                                .tint(Theme.specifiedBlue)
                                 .controlSize(.small)
                         case .scanned(let nickname):
                             Image(systemName: "checkmark.circle.fill")
@@ -461,6 +461,7 @@ struct QishuiLoginView: View {
                     .padding(.horizontal, 32)
             }
             Button("刷新二维码") { Task { await startPCLogin() } }
+                .foregroundStyle(Theme.specifiedBlue)
                 .padding(.top, 16)
             Spacer()
             if let saveError {

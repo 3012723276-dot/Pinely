@@ -190,15 +190,18 @@ public struct IOSMainWindow: View {
             }
             .sheet(isPresented: $updater.showSheet) {
                 IOSUpdaterSheet()
+                    .sheetSnowfall()
             }
             .sheet(isPresented: $showLogin) {
                 LoginCenterView()
                     .environmentObject(account)
                     .environmentObject(toasts)
+                    .sheetSnowfall()
             }
             .fullScreenCover(isPresented: $showOnboarding) {
                 OnboardingView()
                     .environmentObject(settings)
+                    .sheetSnowfall()
             }
             .overlay(alignment: .top) {
                 VStack(spacing: 8) {
@@ -603,6 +606,7 @@ private struct NowPlayingLoginPresenter: ViewModifier {
             .sheet(isPresented: $showLogin) {
                 LoginCenterView()
                     .environmentObject(account)
+                    .sheetSnowfall()
             }
     }
 }
@@ -880,42 +884,19 @@ struct IOSLibraryView: View {
                 .accessibilityLabel("设置")
             }
         }
-        .onChange(of: showSettings) { covered in
-            SnowLandingRegistry.shared
-                .setMainLayerCovered("settings", covered)
-        }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                SettingsView()
-                    // 设置弹窗里也下雪、卡片顶边也积雪；
-                    // 主界面那层同时暂停，不在看不见的
-                    // 地方积。
-                    .overlay {
-                        if settings.winterSnowfall {
-                            WinterSnowfallView(
-                                size: settings.winterSnowfallSize,
-                                count: settings.winterSnowfallCount,
-                                speed: settings.winterSnowfallSpeed,
-                                tiltEnabled: settings.winterSnowfallTilt,
-                                tiltIntensity: settings.winterSnowfallTiltIntensity,
-                                isSheetLayer: true
-                            )
-                        }
-                    }
-                    .navigationTitle(AppLanguageBundle.localizedString("设置"))
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") {
-                                showSettings = false
-                            }
-                        }
-                    }
-            }
-            // Settings sheet only (beta2): values, the Done button and
-            // row icons use the primary color — white in dark mode —
-            // instead of the app-wide red accent. Toggles keep their own
-            // green tint and the slider its primary tint inside Settings.
-            .tint(.primary)
+        // 设置改成单独界面（2026-12-27 定）：从「我的」推
+        // 进去的整页，左上角系统返回，不再是弹窗、没有右上
+        // 角「完成」。推页在主界面雪层底下，设置里照常满屏
+        // 下雪、卡片顶边照常积雪，不用再单独挂一层雪。
+        .navigationDestination(isPresented: $showSettings) {
+            SettingsView()
+                .navigationTitle(AppLanguageBundle.localizedString("设置"))
+                // Settings page only (beta2): values and row
+                // icons use the primary color — white in dark
+                // mode — instead of the app-wide red accent.
+                // Toggles keep their own green tint and the
+                // slider its primary tint inside Settings.
+                .tint(.primary)
         }
     }
 

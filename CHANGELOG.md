@@ -33,6 +33,8 @@
 ·Landscape Cover Flow now covers Daily Recommendations, cloud, collections, local music, cross-platform favorites, downloads, albums, artists and playlists.
 ·Recommend, Picks, Roaming, Search, Recent, Listening Report, Download Tasks and Settings no longer rotate to landscape.
 ·Removed plugin source priority; playback order follows Audio Sources sorting.
+·Settings is now a standalone page with a back button at the top left, and snowfall shows there too.
+·Retry and refresh buttons are now blue.
 
 The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
 
@@ -62,6 +64,8 @@ The above is only an introduction to the general content of this update. Please 
 ·每日推荐、我的云盘、我的收藏、本地音乐、跨平台收藏、已下载、专辑、歌手主页、歌单横屏改为封面流。
 ·推荐、精选、漫游、搜索、最近播放、听歌报告、下载任务、设置横屏不做任何反应。
 ·删除音源优先级，调用音源的播放顺序根据设置里的查看音源排序。
+·设置改为单独界面，左上角返回，设置里也会下雪。
+·重试、刷新按钮改为蓝色。
 
 以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
 

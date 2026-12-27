@@ -37,6 +37,10 @@ struct WinterSnowfallView: View {
 
     var body: some View {
         ZStack {
+            // Color.clear 先把雪层撑满整个界面：设置是单独
+            // 界面时，UIViewRepresentable 本身没有固有尺寸，
+            // 不撑满会塌成顶部一条、设置里看着就不下雪。
+            Color.clear
             #if os(iOS)
             if !reduceMotion {
                 SnowSimulationView(
@@ -48,6 +52,7 @@ struct WinterSnowfallView: View {
             }
             #endif
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -287,7 +292,47 @@ private struct SnowLandingSurfaceModifier: ViewModifier {
     }
 }
 
+/// 弹窗（sheet / fullScreenCover）自己的一层雪：
+/// 主界面那层雪在弹窗底下看不见，设置里点进去的
+/// 弹窗（新手引导、登录、编辑资料、更新提示等）
+/// 挂这个才下雪。弹窗打开时主界面那层暂停，
+/// 看不见的地方不积雪；关掉恢复。
+private struct SheetSnowfallModifier: ViewModifier {
+    @ObservedObject private var settings = SettingsManager.shared
+    @State private var coverReason = "sheetSnowfall-\(UUID().uuidString)"
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if settings.winterSnowfall {
+                    WinterSnowfallView(
+                        size: settings.winterSnowfallSize,
+                        count: settings.winterSnowfallCount,
+                        speed: settings.winterSnowfallSpeed,
+                        tiltEnabled: settings.winterSnowfallTilt,
+                        tiltIntensity: settings.winterSnowfallTiltIntensity,
+                        isSheetLayer: true
+                    )
+                }
+            }
+            .onAppear {
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered(coverReason, true)
+            }
+            .onDisappear {
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered(coverReason, false)
+            }
+    }
+}
+
 extension View {
+    /// 弹窗里下雪（见 SheetSnowfallModifier）。只在
+    /// iOS 生效，macOS 是空操作。
+    func sheetSnowfall() -> some View {
+        modifier(SheetSnowfallModifier())
+    }
+
     /// 卡片顶边接雪：雪花落到这条顶边上，部分积住，
     /// 过一段时间慢慢淡化消失。只在 iOS 生效。
     func snowLandingSurface(
@@ -670,6 +715,9 @@ private final class SnowSimulationUIView: UIView {
 }
 #else
 extension View {
+    /// 非 iOS 不下雪，弹窗雪层是空操作。
+    func sheetSnowfall() -> some View { self }
+
     /// 非 iOS 不下雪，顶边登记是空操作。
     func snowLandingSurface(
         enabled: Bool = true,
