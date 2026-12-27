@@ -367,6 +367,7 @@ struct NowPlayingView: View {
                             trackId: player.currentTrack?.id,
                             size: discDimension,
                             onTap: {
+                                if openArtworkAlbum() { return }
                                 withAnimation(AppAnimation.standard) {
                                     showLyricsOnMobile = true
                                 }
@@ -548,12 +549,21 @@ struct NowPlayingView: View {
     private func immersiveArtworkContent(artworkDimension: CGFloat) -> some View {
         VStack(spacing: 18) {
             Spacer(minLength: 8)
+            // The visible cover floats in the overlay with hit-testing
+            // disabled, so the tap has to land on this placeholder —
+            // without it portrait immersive artwork taps did nothing.
             Color.clear
                 .frame(width: artworkDimension, height: artworkDimension)
                 .anchorPreference(
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.expanded: $0] }
+                .contentShape(Rectangle())
+                .onTapGesture { openArtworkAlbum() }
+                .accessibilityAddTraits(artworkAlbum != nil ? .isButton : [])
+                .accessibilityLabel(
+                    artworkAlbum.map { "打开专辑：\($0.name)" } ?? ""
+                )
             MiniLyricsView(onOpen: showImmersiveLyrics)
                 .frame(maxWidth: .infinity, maxHeight: 96)
             Spacer(minLength: 0)
@@ -646,13 +656,27 @@ struct NowPlayingView: View {
                     .contentShape(Rectangle())
                     .onTapGesture(perform: toggleMinimalLyrics)
 
-                artworkView(size: artworkDimension)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: toggleMinimalLyrics)
+                // When artwork-tap opens the album, artworkView already
+                // carries that Button — a tap gesture layered over it
+                // swallows the button action, so only attach the lyrics
+                // toggle when the album tap is not in play.
+                Group {
+                    if artworkAlbum != nil {
+                        artworkView(size: artworkDimension)
+                    } else {
+                        artworkView(size: artworkDimension)
+                            .contentShape(Rectangle())
+                            .onTapGesture(perform: toggleMinimalLyrics)
+                    }
+                }
                     .accessibilityIdentifier("immersiveArtwork")
-                    .accessibilityLabel("显示歌词")
+                    .accessibilityLabel(
+                        artworkAlbum.map { "打开专辑：\($0.name)" } ?? "显示歌词"
+                    )
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { toggleMinimalLyrics() }
+                    .accessibilityAction {
+                        if !openArtworkAlbum() { toggleMinimalLyrics() }
+                    }
                     .opacity(showLyricsOnMobile ? 0 : 1)
                     .allowsHitTesting(!showLyricsOnMobile)
 
@@ -745,10 +769,27 @@ struct NowPlayingView: View {
         #endif
     }
 
+    /// Album the artwork tap should open, when the setting is on and the
+    /// current track carries a usable album reference.
+    private var artworkAlbum: AlbumRef? {
+        guard settings.openAlbumOnArtworkClick,
+              let album = player.currentTrack?.album,
+              album.id > 0, !album.name.isEmpty else { return nil }
+        return album
+    }
+
+    /// Opens the current album from an artwork tap. Returns false when the
+    /// tap should fall through to the mode's own artwork action (lyrics).
+    @discardableResult
+    private func openArtworkAlbum() -> Bool {
+        guard let album = artworkAlbum else { return false }
+        onOpenDestination(.album(album.id))
+        return true
+    }
+
     private func artworkContent(size: CGFloat) -> some View {
         Group {
-            if settings.openAlbumOnArtworkClick,
-               let album = player.currentTrack?.album, album.id > 0, !album.name.isEmpty {
+            if let album = artworkAlbum {
                 Button {
                     onOpenDestination(.album(album.id))
                 } label: {
@@ -1449,6 +1490,8 @@ private struct CompactTrackHeader: View {
                         NowPlayingQualityMenu()
 
                         SleepTimerMenu(player: player)
+
+                        NowPlayingModeMenu()
 
                         Divider()
                         #endif
@@ -2302,6 +2345,8 @@ private struct MinimalTrackInfoRow: View {
             NowPlayingQualityMenu()
 
             SleepTimerMenu(player: player)
+
+            NowPlayingModeMenu()
 
             Divider()
             #endif

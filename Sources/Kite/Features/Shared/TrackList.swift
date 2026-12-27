@@ -630,6 +630,9 @@ struct TrackListView: View {
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var selection: Binding<Set<Int>>?
     var layout: Layout = .stack
+    /// Search results: tapping joins the current queue instead of
+    /// replacing it with this list.
+    var insertIntoCurrentQueueOnPlay = false
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
@@ -678,8 +681,12 @@ struct TrackListView: View {
                 ? nil
                 : { replacement in recommendationHandler?(track, replacement) }
         ) {
-            player.play(tracks: playableTracks, source: source, startAt: track,
-                        context: context)
+            if insertIntoCurrentQueueOnPlay {
+                player.playInsertedIntoCurrentQueue(track)
+            } else {
+                player.play(tracks: playableTracks, source: source, startAt: track,
+                            context: context)
+            }
         }
         return VStack(spacing: 0) {
             if let selection {

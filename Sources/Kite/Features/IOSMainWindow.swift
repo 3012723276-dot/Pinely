@@ -1,10 +1,43 @@
 import SwiftUI
 
 #if os(iOS)
+import UIKit
+
+/// Dynamic portrait lock for pages that must not rotate on iPhone
+/// (2026-12-27): 推荐/精选/漫游/搜索 roots, 最近播放, 听歌报告,
+/// 下载任务 and 设置. The app delegate reads `supportedOrientations`;
+/// `IOSMainWindow` updates it as the visible page changes. Other
+/// pages (我的 Cover Flow, playlists, albums, artists, player)
+/// keep landscape. Android is unaffected — this is iOS-only.
+public enum IOSOrientationLock {
+    nonisolated(unsafe) public static private(set) var supportedOrientations: UIInterfaceOrientationMask = .portrait
+
+    static func update(lockedToPortrait: Bool) {
+        supportedOrientations = lockedToPortrait ? .portrait : .allButUpsideDown
+        DispatchQueue.main.async {
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                scene.windows.forEach {
+                    $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+                if lockedToPortrait {
+                    // Entering a locked page from landscape (e.g. closing
+                    // the player or tapping 推荐 from Cover Flow) must
+                    // rotate back to portrait immediately.
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+                }
+            }
+        }
+    }
+}
+
 public struct IOSMainWindow: View {
     @StateObject private var player = PlayerService.shared
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
+    // Observed so hidesTabBarForLandscapeCoverFlow re-evaluates
+    // when the first/last local playlist appears or goes.
+    @ObservedObject private var localPlaylists =
+        LocalAggregatePlaylistStore.shared
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var updater = IOSUpdater.shared
     @StateObject private var artworkStore = NowPlayingArtworkStore()
@@ -20,6 +53,7 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
+    @State private var showSettings = false
 
     /// Returning from the lock screen every few minutes must not rescan
 
@@ -37,8 +71,39 @@ public struct IOSMainWindow: View {
 
     public init() {}
 
+    /// Pages locked to portrait on iPhone (2026-12-27): the
+    /// 推荐/精选/漫游/搜索 roots plus 最近播放/听歌报告/下载任务
+    /// wherever they are pushed, and the 设置 sheet. Pushed
+    /// playlist/album/artist pages and the player stay free to
+    /// rotate (Cover Flow / landscape player); iPad never locks.
+    private var locksPortraitForCurrentPage: Bool {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        if showSettings { return true }
+        guard !player.showNowPlaying else { return false }
+        switch binding(for: selectedTab).wrappedValue.last {
+        case .recents, .listeningReport, .downloadTasks, .search(_):
+            return true
+        case .some:
+            return false
+        case nil:
+            break
+        }
+        switch selectedTab {
+        case .home, .explore, .fm, .search:
+            return true
+        case .library:
+            return false
+        }
+    }
+
     public var body: some View {
         presentationRoot
+            .onAppear {
+                IOSOrientationLock.update(lockedToPortrait: locksPortraitForCurrentPage)
+            }
+            .onChange(of: locksPortraitForCurrentPage) { locked in
+                IOSOrientationLock.update(lockedToPortrait: locked)
+            }
             .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !player.showNowPlaying))
             .modifier(MeteredDownloadAlert(enabled: !player.showNowPlaying))
             .environmentObject(player)
@@ -219,12 +284,13 @@ public struct IOSMainWindow: View {
         .modifier(NowPlayingLoginPresenter())
     }
 
-    /// Beta17: in iPhone landscape Cover Flow (the「我的」playlist
-    /// wall and playlist-track flow) the whole bottom tab row —
-    /// 推荐/精选/漫游/我的 plus search — is removed and only the
-    /// mini player stays, pinned to the very bottom. Rotating back
-    /// to portrait restores the tab bar. Other landscape pages keep
-    /// the tab bar; this only applies where Cover Flow is showing.
+    /// Standing rule (2026-12-27): in iPhone landscape Cover Flow
+    /// (the「我的」playlist wall and every playlist-track flow) the
+    /// bottom tab row — 推荐/精选/漫游/我的 plus search — AND the
+    /// mini player (playback-status bar) are always removed, same
+    /// as Android. Rotating back to portrait restores both. Other
+    /// landscape pages keep them; this only applies where Cover
+    /// Flow is showing.
     private var hidesTabBarForLandscapeCoverFlow: Bool {
         guard settings.coverFlowEnabled, verticalSizeClass == .compact else {
             return false
@@ -237,8 +303,42 @@ public struct IOSMainWindow: View {
                 || PlatformAccountStore.storedQishuiCookie != nil
         }
         switch binding(for: selectedTab).wrappedValue.last {
-        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_):
+        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_),
+             .localPlaylist(_), .album(_), .artist(_),
+             .platformArtist(_), .downloaded, .localMusic,
+             .crossPlatformFavorites:
+            // 专辑里/歌手主页/已下载/本地音乐/跨平台收藏横屏
+            // 同样封面流（2026-12-27 补齐），底栏+播放条整排
+            // 删；歌单三入口（网易云/平台/本地）本来就在。
+            // 本地歌单详情横屏同样是曲目封面流
+            // (LocalPlaylistsView.showsTrackCoverFlow)，此前漏了
+            // 这个入口，底栏+播放条还在、挡封面。
             return true
+        case .likedSongs, .library:
+            // Beta18:「我喜欢」/资料库横屏同样是封面流，底下
+            // 播放条+底栏整排删掉（此前漏了这两个入口，底栏
+            // 还在、挡封面）。没登录时是列表/登录提示，保留底栏。
+            return account.hasAuthCookie
+                || PlatformAccountStore.storedQQUin != nil
+                || PlatformAccountStore.storedQishuiCookie != nil
+        case .cloud, .collections:
+            // 音乐云盘/我的收藏横屏封面流：网易云登录后有内容
+            // 才是封面墙；没登录是空状态列表，保留底栏。
+            return account.hasAuthCookie
+        case .daily:
+            // 每日推荐横屏封面流（DailySongsView.showsCoverFlow）：
+            // 网易云登录后有曲目才是封面墙，底栏+播放条整排
+            // 删掉；没登录时是登录提示列表，保留底栏。
+            return account.hasAuthCookie
+        case .localPlaylists:
+            // 我的歌单横屏封面流（LocalPlaylistsView.showsCoverFlow）：
+            // 有本地歌单或任一平台登录时是封面墙，底栏+播放条
+            // 整排删掉；全空时是列表（创建/导入/同步提示），
+            // 保留底栏。
+            return !localPlaylists.playlists.isEmpty
+                || account.hasAuthCookie
+                || PlatformAccountStore.storedQQUin != nil
+                || PlatformAccountStore.storedQishuiCookie != nil
         default:
             return false
         }
@@ -256,21 +356,11 @@ public struct IOSMainWindow: View {
     }
 
     /// Landscape Cover Flow chrome: the selected tab's stack with
-    /// no tab bar at all, and the mini player alone at the bottom
-    /// (material overlay form, same as the pre-iOS 26 interface).
+    /// no tab bar at all. Beta18: the mini player (playback-status
+    /// bar) is gone here too — it covered the covers/track titles
+    /// at the bottom. Portrait and other pages keep the bar.
     private var landscapeCoverFlowInterface: some View {
-        ZStack(alignment: .bottom) {
-            selectedTabStack
-
-            if player.hasCurrentTrack {
-                IOSMiniPlayerBar(presentation: .legacyOverlay)
-                    .nowPlayingTransitionSource(in: nowPlayingTransition)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(AppAnimation.standard, value: player.hasCurrentTrack)
+        selectedTabStack
     }
 
     @ViewBuilder
@@ -280,7 +370,7 @@ public struct IOSMainWindow: View {
         case .explore: tabStack(.explore) { ExploreView() }
         case .fm: tabStack(.fm) { FMView() }
         case .search: tabStack(.search) { SearchView(query: "") }
-        case .library: tabStack(.library) { IOSLibraryView(showLogin: $showLogin) }
+        case .library: tabStack(.library) { IOSLibraryView(showLogin: $showLogin, showSettings: $showSettings) }
         }
     }
 
@@ -322,7 +412,7 @@ public struct IOSMainWindow: View {
             }
 
             Tab("我的", systemImage: "person.crop.circle", value: .library) {
-                tabStack(.library) { IOSLibraryView(showLogin: $showLogin) }
+                tabStack(.library) { IOSLibraryView(showLogin: $showLogin, showSettings: $showSettings) }
             }
 
             Tab(value: .search, role: .search) {
@@ -344,7 +434,7 @@ public struct IOSMainWindow: View {
                 page(.explore) { tabStack(.explore) { ExploreView() } }
                 page(.fm) { tabStack(.fm) { FMView() } }
                 page(.search) { tabStack(.search) { SearchView(query: "") } }
-                page(.library) { tabStack(.library) { IOSLibraryView(showLogin: $showLogin) } }
+                page(.library) { tabStack(.library) { IOSLibraryView(showLogin: $showLogin, showSettings: $showSettings) } }
             }
 
             VStack(spacing: 8) {
@@ -530,55 +620,17 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
     let presentation: Presentation
 
-    /// Beta17: the system only minimises the tab bar (and moves this
-    /// accessory inline) on scroll — there is no API to trigger it —
-    /// so after the configured idle time with no tap on this bar we
-    /// collapse the bar's own layout to the same small inline form
-    /// (no prev/next, smaller artwork/text). Any tap on the bar
-    /// expands it again and restarts the idle timer.
-    @State private var idleCollapsed = false
-    @State private var interactionToken = 0
-
-    private var isInline: Bool { presentation.isInline || idleCollapsed }
+    /// Beta18: the Beta17 idle auto-collapse is gone — the bar
+    /// stays in its full form. The only small form left is the
+    /// system-owned inline accessory placement (iOS 26 tab bar
+    /// minimised on scroll), which the system drives itself.
+    private var isInline: Bool { presentation.isInline }
 
     var body: some View {
         playerBarSurface
             .simultaneousGesture(expandGesture)
-            .animation(AppAnimation.standard, value: idleCollapsed)
-            .task(id: idleTimerKey) { await collapseWhenIdle() }
-            .onChange(of: presentation.isInline) { systemInline in
-                // Scrolling back up re-expands the system bar; show
-                // the full bar and restart the idle countdown.
-                if !systemInline { registerInteraction() }
-            }
-            .onChange(of: player.currentTrack?.id) { _ in
-                registerInteraction()
-            }
-            .onChange(of: settings.miniPlayerAutoCollapseDelay) { _ in
-                // Changing the delay (incl. 关闭） expands first,
-                // then the new countdown runs from zero.
-                registerInteraction()
-            }
-    }
-
-    private var idleTimerKey: String {
-        "\(interactionToken)-\(settings.miniPlayerAutoCollapseDelay)-\(presentation.isInline)"
-    }
-
-    private func collapseWhenIdle() async {
-        let delay = settings.miniPlayerAutoCollapseDelay
-        guard delay > 0, !presentation.isInline, !idleCollapsed else { return }
-        try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
-        guard !Task.isCancelled else { return }
-        idleCollapsed = true
-    }
-
-    private func registerInteraction() {
-        idleCollapsed = false
-        interactionToken += 1
     }
 
     @ViewBuilder
@@ -606,7 +658,7 @@ struct IOSMiniPlayerBar: View {
             .accessibilityHint("打开正在播放")
 
             if !isInline {
-                Button(action: { registerInteraction(); player.previous() }) {
+                Button(action: { player.previous() }) {
                     Image(systemName: "backward.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -619,7 +671,7 @@ struct IOSMiniPlayerBar: View {
                 .accessibilityLabel("上一首")
             }
 
-            Button(action: { registerInteraction(); player.togglePlayPause() }) {
+            Button(action: { player.togglePlayPause() }) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.primary)
@@ -630,7 +682,7 @@ struct IOSMiniPlayerBar: View {
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             if !isInline {
-                Button(action: { registerInteraction(); player.next() }) {
+                Button(action: { player.next() }) {
                     Image(systemName: "forward.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -644,10 +696,6 @@ struct IOSMiniPlayerBar: View {
         .padding(.leading, 12)
         .padding(.trailing, 6)
         .padding(.vertical, 4)
-        // Idle-collapsed (but not system-inline): cap the width so
-        // the bar itself reads as the small bar, centred in the
-        // accessory/overlay instead of stretching full width.
-        .frame(maxWidth: idleCollapsed && !presentation.isInline ? 300 : .infinity)
     }
 
     private var trackSummary: some View {
@@ -713,13 +761,6 @@ struct IOSMiniPlayerBar: View {
     }
 
     private func showNowPlaying() {
-        // First tap on the idle-collapsed bar only expands it;
-        // tapping the expanded bar opens the player as before.
-        if idleCollapsed {
-            registerInteraction()
-            return
-        }
-        registerInteraction()
         if #available(iOS 18.0, *) {
             player.showNowPlaying = true
         } else {
@@ -735,9 +776,9 @@ struct IOSMiniPlayerBar: View {
 struct IOSLibraryView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Binding var showLogin: Bool
+    @Binding var showSettings: Bool
     @EnvironmentObject private var account: AccountStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @State private var showSettings = false
 
     /// Stage 3: iPhone landscape turns「我的」into a Cover Flow of the
     /// user's playlists; portrait keeps the list.

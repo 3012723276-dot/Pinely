@@ -77,6 +77,9 @@ struct CoverFlowItem: Identifiable {
     let title: String
     let subtitle: String
     let coverURL: URL?
+    /// Local playlists may carry a custom cover as raw data
+    /// instead of a URL (LocalAggregatePlaylist.coverData).
+    var coverData: Data? = nil
     var destination: Destination? = nil
     var onActivate: (() -> Void)? = nil
 }
@@ -97,7 +100,11 @@ struct CoverFlowView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let coverSize = min(230, max(140, geo.size.height * 0.58))
+            // Beta18: size by total column height (cover +
+            // reflection + labels ≈ 1.34×cover + 56) so the
+            // centred cover never overflows its frame and covers
+            // the switcher above / chrome below in landscape.
+            let coverSize = min(230, max(120, (geo.size.height - 56) / 1.34))
             let stride = CoverFlowMath.stride(coverSize: coverSize)
             ZStack {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -111,6 +118,7 @@ struct CoverFlowView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
             .contentShape(Rectangle())
             .gesture(dragGesture(coverSize: coverSize))
             .accessibilityElement(children: .contain)
@@ -125,7 +133,7 @@ struct CoverFlowView: View {
     private func cover(
         _ item: CoverFlowItem, index: Int, size: CGFloat, distance: Double
     ) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 4) {
             VStack(spacing: 2) {
                 artwork(item, size: size)
                 // Floor reflection: flipped copy fading out under the cover.
@@ -144,15 +152,19 @@ struct CoverFlowView: View {
                 Text(item.title)
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
-                PlatformBadge(platformID: item.platformID)
                 Text(item.subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                PlatformBadge(platformID: item.platformID)
             }
             .frame(width: size + 40)
             .opacity(abs(distance) < 0.5 ? 1 : 0)
+            // Beta21: labels up a touch — the platform badge
+            // capsule was getting swallowed by the bottom edge.
+            .offset(y: -6)
         }
+        .padding(.bottom, 10)
         .scaleEffect(CoverFlowMath.scale(forDistance: distance))
         .opacity(CoverFlowMath.opacity(forDistance: distance))
         .rotation3DEffect(
@@ -182,7 +194,15 @@ struct CoverFlowView: View {
     }
 
     private func artwork(_ item: CoverFlowItem, size: CGFloat) -> some View {
-        CachedAsyncImage(url: item.coverURL, animated: false)
+        Group {
+            if let data = item.coverData, let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                CachedAsyncImage(url: item.coverURL, animated: false)
+            }
+        }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
             .shadow(color: .black.opacity(0.3), radius: 14, y: 6)

@@ -70,6 +70,8 @@ struct LocalPlaylistsView: View {
     @ObservedObject private var store = LocalAggregatePlaylistStore.shared
     @ObservedObject private var account = AccountStore.shared
     @ObservedObject private var platformAccounts = PlatformAccountStore.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showEditor = false
     @State private var showImporter = false
     @State private var errorMessage: String?
@@ -88,26 +90,117 @@ struct LocalPlaylistsView: View {
     @State private var sodaShareText = ""
     @State private var sodaShareImporting = false
 
-    var body: some View {
-        List {
-            localSection
-            if !isSelecting {
-                neteaseSection
-                qqSection
-                sodaSection
-            }
-            Section {
-                PlayerClearanceSpacer()
-                    .listRowBackground(Color.clear)
+    /// 我的歌单横屏封面流: same wall as「我的」/资料库 — local
+    /// playlists pinned first, then 常用音乐软件, then the other
+    /// platforms, mirroring the portrait list order. Portrait,
+    /// the 设置 switch off, multi-select, or nothing to browse
+    /// (signed out everywhere and no local playlists) keeps the
+    /// list with its create/import/sync hints. The bottom tab
+    /// row + mini player are removed while this shows
+    /// (IOSMainWindow.hidesTabBarForLandscapeCoverFlow).
+    private var showsCoverFlow: Bool {
+        settings.coverFlowEnabled
+            && verticalSizeClass == .compact
+            && !isSelecting
+            && !coverFlowItems.isEmpty
+    }
+
+    private var coverFlowItems: [CoverFlowItem] {
+        var items: [CoverFlowItem] = store.playlists.map { playlist in
+            CoverFlowItem(
+                id: "local:\(playlist.id.uuidString)",
+                platformID: String(localized: "本地歌单"),
+                title: playlist.name,
+                subtitle: String(localized: "\(playlist.entries.count) 首"),
+                coverURL: playlist.entries.first?.track.album.picUrl?
+                    .resizedImageURL(512),
+                coverData: playlist.coverData,
+                destination: .localPlaylist(playlist.id)
+            )
+        }
+        let ordered = [settings.commonMusicPlatform]
+            + [PlaybackSourceID.netease, .qqmusic, .qishui]
+                .filter { $0 != settings.commonMusicPlatform }
+        for platform in ordered {
+            switch platform {
+            case .qqmusic:
+                guard let qqPlaylists else { continue }
+                items += qqPlaylists.created.map {
+                    Self.coverFlowItem($0, kind: "创建的歌单")
+                }
+                items += qqPlaylists.subscribed.map {
+                    Self.coverFlowItem($0, kind: "收藏的歌单")
+                }
+            case .qishui:
+                guard let sodaPlaylists else { continue }
+                items += sodaPlaylists.map {
+                    Self.coverFlowItem($0, kind: nil)
+                }
+            default:
+                guard account.isLoggedIn else { continue }
+                items += account.createdPlaylists.map { playlist in
+                    CoverFlowItem(
+                        id: "netease:created:\(playlist.id)",
+                        platformID: "netease",
+                        title: playlist.name,
+                        subtitle: String(localized: "\(playlist.trackCount) 首")
+                            + " · " + String(localized: "创建的歌单"),
+                        coverURL: playlist.coverURL?.resizedImageURL(512),
+                        destination: .playlist(playlist.id)
+                    )
+                }
+                items += account.subscribedPlaylists.map { playlist in
+                    CoverFlowItem(
+                        id: "netease:subscribed:\(playlist.id)",
+                        platformID: "netease",
+                        title: playlist.name,
+                        subtitle: String(localized: "\(playlist.trackCount) 首")
+                            + " · " + String(localized: "收藏的歌单"),
+                        coverURL: playlist.coverURL?.resizedImageURL(512),
+                        destination: .playlist(playlist.id)
+                    )
+                }
             }
         }
-        .listStyle(.plain)
+        return items
+    }
+
+    private static func coverFlowItem(
+        _ ref: PlatformPlaylistRef, kind: String?
+    ) -> CoverFlowItem {
+        var subtitle = ref.trackCount.map {
+            String(localized: "\($0) 首")
+        } ?? ""
+        if let kind {
+            let kindText = kind == "收藏的歌单"
+                ? String(localized: "收藏的歌单")
+                : String(localized: "创建的歌单")
+            subtitle += (subtitle.isEmpty ? "" : " · ") + kindText
+        }
+        return CoverFlowItem(
+            id: "\(ref.id):\(kind ?? "own")",
+            platformID: ref.platformID,
+            title: ref.title,
+            subtitle: subtitle,
+            coverURL: ref.coverURL?.resizedImageURL(512),
+            destination: .platformPlaylist(ref)
+        )
+    }
+
+    var body: some View {
+        Group {
+            if showsCoverFlow {
+                CoverFlowView(items: coverFlowItems)
+            } else {
+                list
+            }
+        }
         .navigationTitle("我的歌单")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if isSelecting {
                     Button("完成") { exitSelection() }
-                } else if !store.playlists.isEmpty {
+                } else if !showsCoverFlow, !store.playlists.isEmpty {
                     Button("多选") { isSelecting = true }
                 }
             }
@@ -185,7 +278,47 @@ struct LocalPlaylistsView: View {
             Text(errorMessage ?? "")
         }
         .task { await syncPlatformPlaylists() }
+    }
+
+    private var list: some View {
+        List {
+            // 本地歌单常驻置顶，then 常用音乐软件's platform
+            // section, then the other platforms.
+            // Display only — playback order is 查看音源's.
+            localSection
+            if !isSelecting {
+                platformSection(settings.commonMusicPlatform)
+            }
+            if !isSelecting {
+                ForEach([PlaybackSourceID.netease, .qqmusic,
+                         .qishui].filter {
+                             $0 != settings.commonMusicPlatform
+                         }) { platform in
+                    platformSection(platform)
+                }
+            }
+            Section {
+                PlayerClearanceSpacer()
+                    .listRowBackground(Color.clear)
+                    // Only the spacer's own bottom separator goes:
+                    // without this the page ends in two stacked
+                    // lines (last row's + spacer's). The line above
+                    // the spacer stays, like every inter-row line.
+                    .listRowSeparator(.hidden, edges: .bottom)
+            }
+        }
+        .listStyle(.plain)
         .refreshable { await refreshAll() }
+    }
+
+    @ViewBuilder
+    private func platformSection(
+        _ platform: PlaybackSourceID) -> some View {
+        switch platform {
+        case .qqmusic: qqSection
+        case .qishui: sodaSection
+        default: neteaseSection
+        }
     }
 
     // MARK: Local playlists (the only deletable ones)
@@ -657,61 +790,45 @@ struct LocalPlaylistDetailView: View {
     let playlistID: UUID
 
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var store = LocalAggregatePlaylistStore.shared
+    @ObservedObject private var favorites = CrossPlatformFavoritesStore.shared
+    @ObservedObject private var account = AccountStore.shared
     @State private var showEditor = false
     @State private var showAddSongs = false
     @State private var exportURL: URL?
 
     private var playlist: LocalAggregatePlaylist? { store.playlist(id: playlistID) }
 
+    /// Beta21: landscape local playlist tracks use the same
+    /// Cover Flow as 我喜欢/平台歌单 (was still a list).
+    private var showsTrackCoverFlow: Bool {
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+    }
+
     var body: some View {
         Group {
             if let playlist {
-                List {
-                    Section {
-                        header(playlist)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                    Section {
-                        if playlist.entries.isEmpty {
-                            Text("歌单里还没有歌曲，去搜索或歌单里长按歌曲添加到这里")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                Group {
+                    if showsTrackCoverFlow, !playlist.entries.isEmpty {
+                        TrackCoverFlowView(tracks: playlist.tracks) { index in
+                            player.play(tracks: playlist.tracks,
+                                        source: .none,
+                                        startAt: playlist.tracks[index],
+                                        preserveTrackSources: true)
                         }
-                        ForEach(playlist.entries) { entry in
-                            Button {
-                                player.play(tracks: playlist.tracks, source: .none,
-                                            startAt: entry.track,
-                                            preserveTrackSources: true)
-                            } label: {
-                                entryRow(entry)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .onMove { offsets, destination in
-                            store.moveEntries(in: playlistID,
-                                              fromOffsets: offsets,
-                                              toOffset: destination)
-                        }
-                        .onDelete { offsets in
-                            for offset in offsets {
-                                store.removeEntry(playlist.entries[offset].id,
-                                                  from: playlistID)
-                            }
-                        }
-                    }
-                    Section {
-                        PlayerClearanceSpacer()
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
+                    } else {
+                        trackList(playlist)
                     }
                 }
-                .listStyle(.plain)
                 .navigationTitle(playlist.name)
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        EditButton()
+                    if !showsTrackCoverFlow {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            EditButton()
+                        }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
@@ -746,14 +863,62 @@ struct LocalPlaylistDetailView: View {
         }
     }
 
+    private func trackList(_ playlist: LocalAggregatePlaylist) -> some View {
+                List {
+                    Section {
+                        header(playlist)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                    Section {
+                        if playlist.entries.isEmpty {
+                            Text("歌单里还没有歌曲，去搜索或歌单里长按歌曲添加到这里")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(playlist.entries) { entry in
+                            Button {
+                                player.play(tracks: playlist.tracks, source: .none,
+                                            startAt: entry.track,
+                                            preserveTrackSources: true)
+                            } label: {
+                                entryRow(entry)
+                            }
+                            .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(
+                                top: 2, leading: 16,
+                                bottom: 2, trailing: 16))
+                            .listRowSeparator(.hidden)
+                        }
+                        .onMove { offsets, destination in
+                            store.moveEntries(in: playlistID,
+                                              fromOffsets: offsets,
+                                              toOffset: destination)
+                        }
+                        .onDelete { offsets in
+                            for offset in offsets {
+                                store.removeEntry(playlist.entries[offset].id,
+                                                  from: playlistID)
+                            }
+                        }
+                    }
+                    Section {
+                        PlayerClearanceSpacer()
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                }
+                .listStyle(.plain)
+    }
+
     private func header(_ playlist: LocalAggregatePlaylist) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                LocalPlaylistCoverView(playlist: playlist, size: 96)
+                LocalPlaylistCoverView(playlist: playlist, size: 120)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(playlist.name)
-                        .font(.title3.weight(.bold))
-                        .lineLimit(2)
+                        .font(.system(size: 16, weight: .bold))
+                        .lineLimit(3)
                     if !playlist.intro.isEmpty {
                         Text(playlist.intro)
                             .font(.subheadline)
@@ -761,7 +926,7 @@ struct LocalPlaylistDetailView: View {
                             .lineLimit(3)
                     }
                     Text("\(playlist.entries.count) 首 · 仅保存在本机")
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -806,43 +971,73 @@ struct LocalPlaylistDetailView: View {
         .padding(.vertical, 6)
     }
 
+    /// Beta24: same row as NetEase's playlist page (图2) —
+    /// 48pt cover, callout title, footnote artist, heart
+    /// before fixed-width duration. Beta26: source badge
+    /// after the artist (本地歌单要标注音源).
     private func entryRow(_ entry: LocalPlaylistEntry) -> some View {
-        HStack(spacing: 10) {
-            CachedAsyncImage(url: entry.track.album.picUrl?.resizedImageURL(96),
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: entry.track.album.picUrl?.resizedImageURL(160),
                              animated: false)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small,
                                             style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.track.name)
-                    .font(.system(size: 14))
+                    .font(.callout.weight(.medium))
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    if let ref = entry.track.platformRef {
-                        PlatformBadge(platformID: ref.platformID)
-                    } else {
-                        Text("网易云")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Theme.accent.opacity(0.12), in: Capsule())
-                            .foregroundStyle(Theme.accent)
-                    }
                     Text(entry.track.artistNames)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    PlatformBadge(
+                        platformID: entry.track.platformRef?.platformID
+                            ?? "netease")
                 }
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+            heartButton(entry)
             if entry.track.durationMS > 0 {
                 Text(Formatters.duration(entry.track.duration))
-                    .font(.caption)
+                    .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .frame(width: 36, alignment: .trailing)
+            }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func heartButton(_ entry: LocalPlaylistEntry) -> some View {
+        if let ref = entry.track.platformRef {
+            let liked = favorites.contains(ref)
+            Button {
+                favorites.toggle(ref)
+            } label: {
+                Image(systemName: liked ? "heart.fill" : "heart")
+                    .font(.system(size: 12))
+                    .foregroundStyle(liked
+                                     ? Theme.favoriteRed : .secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(liked ? "取消收藏" : "收藏")
+        } else if entry.track.id > 0 {
+            let liked = account.isLiked(entry.track.id)
+            Button {
+                Task { await account.toggleLike(trackID: entry.track.id) }
+            } label: {
+                Image(systemName: liked ? "heart.fill" : "heart")
+                    .font(.system(size: 12))
+                    .foregroundStyle(liked
+                                     ? Theme.favoriteRed : .secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(liked ? "取消收藏" : "收藏")
+        }
     }
 
     /// Writes the backup to a temp file so ShareLink can hand it to
@@ -938,7 +1133,8 @@ struct AddSongsToLocalPlaylistSheet: View {
                         ForEach(store.playlists.filter { $0.id != playlistID }) { playlist in
                             sourceRow(LocalizedStringKey(playlist.name),
                                       icon: "music.note.list",
-                                      badge: "本地歌单") {
+                                      badge: "本地歌单",
+                                      localPlaylist: playlist) {
                                 show(playlist.entries.map(\.track),
                                      title: LocalizedStringKey(playlist.name))
                             }
@@ -947,14 +1143,20 @@ struct AddSongsToLocalPlaylistSheet: View {
                                 + account.subscribedPlaylists) { playlist in
                             sourceRow(LocalizedStringKey(playlist.name),
                                       icon: "music.note.list",
-                                      badge: "网易云") {
+                                      badge: "网易云",
+                                      coverURL: playlist.coverURL?
+                                        .resizedImageURL(192),
+                                      showsPlaylistCover: true) {
                                 await loadNeteasePlaylist(playlist)
                             }
                         }
                         ForEach(qqPlaylists + sodaPlaylists) { ref in
                             sourceRow(LocalizedStringKey(ref.title),
                                       icon: "music.note.list",
-                                      platformID: ref.platformID) {
+                                      platformID: ref.platformID,
+                                      coverURL: ref.coverURL?
+                                        .resizedImageURL(192),
+                                      showsPlaylistCover: true) {
                                 await loadPlatformPlaylist(ref)
                             }
                         }
@@ -1020,17 +1222,52 @@ struct AddSongsToLocalPlaylistSheet: View {
         }
     }
 
+    /// `showsPlaylistCover` rows (已有歌单) lead with the playlist's
+    /// real cover at the same 40pt size AddToLocalPlaylistSheet
+    /// uses; the icon is only the no-cover fallback, sized into
+    /// the same slot so rows stay aligned. Local playlists go
+    /// through LocalPlaylistCoverView (custom cover, else first
+    /// track's album art, else its gradient icon). Liked-music
+    /// rows keep the plain heart icon.
     private func sourceRow(_ title: LocalizedStringKey, icon: String,
                            badge: LocalizedStringKey? = nil,
                            platformID: String? = nil,
+                           coverURL: URL? = nil,
+                           localPlaylist: LocalAggregatePlaylist? = nil,
+                           showsPlaylistCover: Bool = false,
                            action: @escaping () async -> Void) -> some View {
         Button {
             Task { await action() }
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 28)
+                if let localPlaylist {
+                    LocalPlaylistCoverView(playlist: localPlaylist,
+                                           size: 40)
+                } else if showsPlaylistCover {
+                    if let coverURL {
+                        CachedAsyncImage(url: coverURL, animated: false)
+                            .frame(width: 40, height: 40)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: Theme.Radius.standard,
+                                style: .continuous))
+                    } else {
+                        ZStack {
+                            Theme.accentGradient
+                            Image(systemName: icon)
+                                .font(.system(size: 17,
+                                              weight: .semibold))
+                                .foregroundStyle(Theme.onAccent)
+                        }
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: Theme.Radius.standard,
+                            style: .continuous))
+                    }
+                } else {
+                    Image(systemName: icon)
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 28)
+                }
                 Text(title).foregroundStyle(.primary).lineLimit(1)
                 if let platformID {
                     PlatformBadge(platformID: platformID)

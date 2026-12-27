@@ -2,6 +2,7 @@
 import Combine
 import AVFoundation
 import Foundation
+import UIKit
 
 enum RepeatMode: String, CaseIterable {
     case off, all, one
@@ -132,10 +133,9 @@ final class PlayerService: ObservableObject {
     /// local files). Drives the player menu's checked row and the
     /// quality names.
     @Published private(set) var currentPlaybackSource: PlaybackSourceID?
-    /// Beta8: queues whose tracks carry an explicit platform link
-    /// (local aggregate playlists, platform playlists, aggregate
-    /// search, downloads) keep their own source; other queues follow
-    /// the manual pin / 播放源顺序 chain.
+    /// Beta8 explicit-link queue marker, kept for call-site
+    /// compatibility. Beta18 原平台优先 applies to every
+    /// queue now, so resolution no longer branches on it.
     private var preserveTrackSources = false
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
@@ -191,6 +191,7 @@ final class PlayerService: ObservableObject {
     }
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var stallObserver: NSObjectProtocol?
     private var audioResourceLoader: CachingAudioResourceLoader?
     private var pendingAudioResourceLoader: CachingAudioResourceLoader?
     private var audioCacheLease: UUID?
@@ -276,12 +277,7 @@ final class PlayerService: ObservableObject {
             .flatMap(RepeatMode.init) ?? .off
 
         #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            print("Failed to activate audio session: \(error)")
-        }
+        Self.activateAudioSession()
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
@@ -300,11 +296,57 @@ final class PlayerService: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
-                      reason == .oldDeviceUnavailable, self.isPlaying else { return }
-                self.pause()
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
+                else { return }
+                if reason == .oldDeviceUnavailable, self.isPlaying {
+                    self.pause()
+                } else if self.isPlaying, self.engine.rate == 0,
+                          reason == .newDeviceAvailable
+                            || reason == .categoryChange
+                            || reason == .override
+                            || reason == .wakeFromSleep {
+                    // Beta22 后台没声：切后台/换输出后会话可能
+                    // 已被系统停掉，isPlaying 还是 true 但没声。
+                    // rate==0 才动手，避免自己 setCategory 触发
+                    // categoryChange 又回来重激活打转。
+                    Self.activateAudioSession()
+                    self.engine.playImmediately(atRate: 1)
+                }
             }
         }
+        // 媒体服务被系统重置（偶发，后台更容易撞上）：会话和
+        // AVPlayer 一起失效，item 还在、界面播放中，就是没声，
+        // play() 也救不回来，必须重激活会话并重装当前曲。
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                RunLogStore.shared.log(
+                    "媒体服务被系统重置，重激活音频会话",
+                    level: .warning, category: "player")
+                Self.activateAudioSession()
+                if self.isPlaying, let track = self.currentTrack {
+                    self.startPlaying(track, resumeAt: self.progress)
+                }
+            }
+        }
+        // 回前台发现播放中却没声（后台被抢会话/打断恢复失败
+        // 漏掉的那种），立刻重激活续播，别等用户自己切歌。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPlaying,
+                      self.engine.currentItem != nil,
+                      self.engine.rate == 0 else { return }
+                Self.activateAudioSession()
+                self.engine.playImmediately(atRate: 1)
+            }
+        }
+        startSilenceWatchdog()
         #endif
 
         timeObserver = engine.addPeriodicTimeObserver(
@@ -359,6 +401,94 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    /// 静音看门狗状态：上次播放进度真正往前走的时刻。
+    private var lastProgressAdvanceAt = Date()
+    private var lastObservedPlaybackTime: TimeInterval = -1
+    private var silenceWatchdog: Timer?
+    private var lastWatchdogNudgeAt = Date.distantPast
+    /// 看门狗重装当前曲只许一次（按曲目+位置记），免得慢网
+    /// 缓冲时反复重装越装越慢。
+    private var watchdogReloadKey: String?
+
+    /// Beta22 后台没声：会话只在 init 激活过一次。切后台、
+    /// 来电/语音打断、别的 App 抢会话之后，AVAudioSession
+    /// 可能已 inactive，engine.play() 照样调用、界面显示
+    /// 播放中，就是没声音。每次真正出声前都重新激活。
+    @discardableResult
+    static func activateAudioSession() -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(
+                .playback, mode: .default,
+                policy: .longFormAudio, options: [])
+            try AVAudioSession.sharedInstance().setActive(true)
+            return true
+        } catch {
+            RunLogStore.shared.log(
+                "音频会话激活失败：\(error.localizedDescription)",
+                level: .warning, category: "player")
+            return false
+        }
+    }
+
+    /// 后台偶尔没声的兜底：isPlaying=true、item 已装好，
+    /// 但进度长时间不动（会话被停、stall 后 automaticallyWaits
+    /// 一直等、打断恢复时 setActive 失败……通知那几条路都
+    /// 漏掉时就靠它）。先重激活会话续播，还不动就重装
+    /// 当前曲从原位置播。暂停/打断中 isPlaying=false 不管；
+    /// 还在解析音源 currentItem=nil 不管；拖进度条不管。
+    private func startSilenceWatchdog() {
+        silenceWatchdog?.invalidate()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.silenceWatchdogTick() }
+        }
+        // .common：滚动/后台 runloop 模式切换时也照常跑。
+        RunLoop.main.add(timer, forMode: .common)
+        silenceWatchdog = timer
+    }
+
+    private func silenceWatchdogTick() {
+        guard isPlaying, !isScrubbing,
+              let item = engine.currentItem,
+              item.status == .readyToPlay,
+              let track = currentTrack else {
+            lastProgressAdvanceAt = Date()
+            lastObservedPlaybackTime = -1
+            return
+        }
+        let now = engine.currentTime().seconds
+        if now.isFinite, abs(now - lastObservedPlaybackTime) > 0.05 {
+            lastObservedPlaybackTime = now
+            lastProgressAdvanceAt = Date()
+            return
+        }
+        let silentFor = Date().timeIntervalSince(lastProgressAdvanceAt)
+        // 正常缓冲给足时间；超过 10 秒没动静才算真没声。
+        guard silentFor > 10 else { return }
+        if silentFor <= 25 {
+            // 续播最多 8 秒一次，别每 2 秒刷日志/反复激活；
+            // 但停滞计时不能重置，不然永远到不了重装那步。
+            guard Date().timeIntervalSince(lastWatchdogNudgeAt) > 8 else { return }
+            lastWatchdogNudgeAt = Date()
+            RunLogStore.shared.log(
+                "播放中进度停滞 \(Int(silentFor)) 秒，重激活音频会话续播",
+                level: .warning, category: "player")
+            Self.activateAudioSession()
+            engine.playImmediately(atRate: 1)
+            return
+        }
+        let key = "\(track.id)|\(Int(progress))"
+        guard watchdogReloadKey != key else {
+            lastProgressAdvanceAt = Date()
+            return
+        }
+        watchdogReloadKey = key
+        RunLogStore.shared.log(
+            "播放中长时间没声音，重装当前曲恢复",
+            level: .warning, category: "player")
+        lastProgressAdvanceAt = Date()
+        lastObservedPlaybackTime = -1
+        startPlaying(track, resumeAt: progress)
+    }
 
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -375,12 +505,30 @@ final class PlayerService: ObservableObject {
         case .ended:
             let optionsValue = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
+            // Beta22: shouldResume 不是每次都给（切后台被
+            // 其他 App 抢会话时经常没有），此前直接 return，
+            // 回来就是播放中没声音。打断前在播就恢复。
+            guard wasPlayingBeforeInterruption else { return }
+            _ = options
             wasPlayingBeforeInterruption = false
-            try? AVAudioSession.sharedInstance().setActive(true)
-            engine.play()
             isPlaying = true
+            Self.activateAudioSession()
+            engine.playImmediately(atRate: 1)
             NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+            // 打断刚结束那一刻 setActive 经常失败（对方还没
+            // 释放会话），一次失败就永久没声。延迟重试两次，
+            // 已经出声（rate>0）或用户已暂停就停手。
+            Task { @MainActor [weak self] in
+                for delay in [0.6, 2.0] {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard let self, self.isPlaying,
+                          self.engine.currentItem != nil,
+                          self.engine.rate == 0 else { return }
+                    Self.activateAudioSession()
+                    self.engine.playImmediately(atRate: 1)
+                }
+            }
         @unknown default:
             break
         }
@@ -396,6 +544,8 @@ final class PlayerService: ObservableObject {
               context: PlayContext? = nil,
               preserveTrackSources: Bool = false) {
         guard !tracks.isEmpty else { return }
+        // 新队列清除手动钉选，回各歌原平台。
+        SettingsManager.shared.preferredPlaybackSource = nil
         if let context { recordRecent(context) }
         isFMMode = false
         self.preserveTrackSources = preserveTrackSources
@@ -412,6 +562,35 @@ final class PlayerService: ObservableObject {
         startPlaying(activeQueue[currentIndex])
     }
 
+
+    /// Search tap: join the current queue and play now, instead of
+    /// replacing the queue with the search result list.
+    func playInsertedIntoCurrentQueue(_ track: Track,
+                                      preserveTrackSources: Bool = false) {
+        guard !activeQueue.isEmpty, currentIndex >= 0 else {
+            play(tracks: [track], source: .none,
+                 preserveTrackSources: preserveTrackSources)
+            return
+        }
+        isFMMode = false
+        self.preserveTrackSources = preserveTrackSources
+        if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
+            currentIndex = idx
+            startPlaying(activeQueue[idx])
+            return
+        }
+        playNextList.removeAll { $0.id == track.id }
+        let insertAt = min(currentIndex + 1, activeQueue.count)
+        if shuffleEnabled {
+            shuffledQueue.insert(track, at: insertAt)
+            queue.append(track)
+        } else {
+            queue.insert(track, at: insertAt)
+        }
+        currentIndex = insertAt
+        startPlaying(track)
+    }
+
     func playTrack(_ track: Track) {
         if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
@@ -423,9 +602,11 @@ final class PlayerService: ObservableObject {
 
     /// Beta8: manual 播放源 switch from the player menu. Pins the
     /// source (persisted, ahead of the order) and restarts the
-    /// current song from the matched track on that platform.
-    /// Subsequent queue tracks follow the pin, falling back down the
-    /// order when a song is missing there.
+    /// current song from the matched track on that platform —
+    /// that track's own source is the chosen one, so it plays
+    /// there. Beta18: subsequent queue tracks go back to
+    /// their own platform first （不要跳）; the pin only orders
+    /// the last-resort cross-platform fallback.
     func switchPlaybackSource(to source: PlaybackSourceID,
                               matchedTrack: Track) {
         SettingsManager.shared.preferredPlaybackSource = source
@@ -454,6 +635,7 @@ final class PlayerService: ObservableObject {
             startPlaying(track, resumeAt: progress)
             return
         } else {
+            Self.activateAudioSession()
             engine.play()
             isPlaying = true
             scrobbleStartIfNeeded()
@@ -780,6 +962,7 @@ final class PlayerService: ObservableObject {
         if repeatMode == .one, !isFMMode {
             scrobbled = false
             seek(to: 0)
+            Self.activateAudioSession()
             engine.play()
             isPlaying = true
             return
@@ -801,6 +984,10 @@ final class PlayerService: ObservableObject {
         if let old = endObserver {
             NotificationCenter.default.removeObserver(old)
             endObserver = nil
+        }
+        if let old = stallObserver {
+            NotificationCenter.default.removeObserver(old)
+            stallObserver = nil
         }
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
@@ -870,8 +1057,7 @@ final class PlayerService: ObservableObject {
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil,
                                 skipsLocalCopies: Bool = false,
-                                resumeAt: TimeInterval = 0,
-                                rerouted: Bool = false) async {
+                                resumeAt: TimeInterval = 0) async {
         // Imported local files play straight from disk: no URL resolution,
         // no cache, no unblock. A missing file is simply unplayable.
         if track.isLocal {
@@ -891,55 +1077,23 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        // Beta8: follow the manual pin / 播放源顺序 chain. The first
-        // source that has this song serves it; the track's own source
-        // always matches itself, so the chain can only move playback
-        // to an earlier source. Explicit-link queues opt out via
-        // `preserveTrackSources`.
-        if !preserveTrackSources, !rerouted, !usesOfflineQueue,
-           let own = PlaybackSourceID.of(track) {
-            let settings = SettingsManager.shared
-            let chain = PlaybackSourceID.fallbackChain(
-                manual: settings.preferredPlaybackSource,
-                order: settings.playbackSourceOrder)
-            if chain.first != own {
-                // Sources ahead of the track's own, in priority
-                // order. Beta9: searched concurrently under a total
-                // budget (and cached) instead of one serial search
-                // per source — a hung 汽水/QQ search used to stall
-                // every track change for its full 15s timeout
-                // before the next source was even asked.
-                var earlier: [PlaybackSourceID] = []
-                for source in chain {
-                    if source == own { break }
-                    if source == .plugin,
-                       !PlaybackSourceMatcher.pluginSourceAvailable {
-                        continue
-                    }
-                    earlier.append(source)
-                }
-                if let hit = await PlaybackSourceMatcher.matchFirst(
-                    track, sources: earlier) {
-                    guard generation == resolveGeneration else { return }
-                    let matched = hit.track
-                    currentTrack = matched
-                    currentPlaybackSource = hit.source
-                    duration = matched.duration
-                    NowPlayingManager.shared.updateMetadata(
-                        for: matched, duration: matched.duration)
-                    lyricsTask?.cancel()
-                    lyricsTask = Task {
-                        await loadLyrics(for: matched,
-                                         generation: generation)
-                    }
-                    await resolveAndLoad(matched, generation: generation,
-                                         resumeAt: resumeAt,
-                                         rerouted: true)
-                    return
-                }
-                guard generation == resolveGeneration else { return }
-            }
-        }
+        // Beta18 原平台音源优先不跳（用户原话：「我在哪个音乐
+        // 软件歌单收藏的歌就优先用那个音乐软件的音源，不要
+        // 跳」）：the Beta8 chain used to reroute a track to
+        // whichever source sat ahead of its own in the manual
+        // pin / 播放源顺序 before its own platform was even
+        // asked — that is why 汽水歌单的歌老跳 QQ音乐音源.
+        // Now the track's own platform always resolves first
+        // and is stuck with: own-platform retry and same-name
+        // fallback happen inside `resolveAndLoadPlatform`
+        // (QQ音乐/汽水音乐） and the NetEase leg below. Other
+        // platforms are only a last resort via
+        // `fallbackToOtherPlatform`, after the own platform
+        // truly has no corresponding version. The manual pin
+        // / 播放源顺序 now only order that last-resort
+        // fallback; a manual source switch still plays the
+        // matched track it was tapped on (its own source is
+        // the chosen one).
 
         // Stage 5: QQ / plugin-platform tracks resolve through their own
         // platform, never NetEase. No offline/cache/unblock legs.
@@ -1037,9 +1191,24 @@ final class PlayerService: ObservableObject {
         if let urlString = data?.url {
             resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
         }
+        // Beta32 灰度不试听（用户原话：「点击音乐软件的歌如果
+        // 没有vip听不了哪怕是试听也直接不要试听，就是别为灰度
+        // 歌曲，然后开始试音乐源里的，不要直接跳过，除非那些
+        // 音源也播放不了」）：a trial clip is not a playable
+        // version — drop it and treat the track as gray, so
+        // the 查看音源 chain below gets its turn in order and
+        // the track is only skipped when every source fails.
+        let isTrialOnly = data?.freeTrialInfo != nil
+        if isTrialOnly {
+            RunLogStore.shared.log(
+                "网易云只有试听片段，按灰度歌曲试音源，不播试听：《\(track.name)》",
+                level: .warning, category: "netease")
+            resolvedURL = nil
+        }
 
-        // NetEase refused — try third-party sources (UnblockNeteaseMusic-style).
-        if resolvedURL == nil || data?.freeTrialInfo != nil, allowsUnblock {
+        // NetEase refused / trial-only — try the audio
+        // sources in 查看音源 order (UnblockNeteaseMusic-style).
+        if resolvedURL == nil, allowsUnblock {
             if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
         }
         guard generation == resolveGeneration else { return }
@@ -1053,83 +1222,409 @@ final class PlayerService: ObservableObject {
             ) {
                 return
             }
+            guard generation == resolveGeneration else { return }
+            // Beta18 原平台优先：网易云官方取链（含标准音质
+            // 重试）和第三方解灰都失败后，先在网易云内按
+            // 歌名+歌手搜同名版本，实在没有才兜底其他平台
+            // 音源（QQ音乐/汽水音乐/插件，按播放源顺序）。
+            if await loadNetEaseSameNameFallback(
+                track, generation: generation, resumeAt: resumeAt) {
+                return
+            }
+            guard generation == resolveGeneration else { return }
+            // Trial-only is a confirmed gray track (no full
+            // version for this account), so after the audio
+            // sources the cross-platform last resort may run
+            // too; only then is the track skipped.
+            if await fallbackToOtherPlatform(
+                track, generation: generation, resumeAt: resumeAt,
+                ownHasNoVersion: isTrialOnly) {
+                return
+            }
+            guard generation == resolveGeneration else { return }
             handleUnplayable(track)
             return
         }
 
         servedQuality = data?.level ?? prefetched?.servedQuality
-        if data?.freeTrialInfo != nil {
-            isTrial = true
-            ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
-        }
+        isTrial = false
         _ = await loadResolvedURL(track, url: url,
                                   durationMS: data?.time ?? prefetched?.durationMS,
                                   generation: generation, resumeAt: resumeAt)
     }
 
-    /// Stage 5 platform resolution: QQ via vkey, plugin platforms via
-    /// their audio-source handler. Failure is unplayable (the queue
-    /// advances), with the reason in the run log.
+    /// Stage 5 platform resolution, Beta18 原平台优先不跳：
+    /// the track's own platform is stuck with first — QQ音乐
+    /// retries vkey once, then searches QQ音乐 itself for a
+    /// same-name version; 汽水音乐 resolves by the entity's
+    /// real media_type and searches 汽水音乐 itself for a
+    /// same-name version (inside `SodaMusicClient`), and a
+    /// preview-only answer counts as no full version, never
+    /// as something to play. Beta32: when the own platform
+    /// cannot serve the full track （没 VIP/灰度）, the track
+    /// is gray — the 查看音源 chain is tried in the user's
+    /// order before anything is skipped, then the
+    /// cross-platform last resort; only when every source
+    /// fails is the track unplayable, with the own-platform
+    /// reason toasted and logged.
     private func resolveAndLoadPlatform(_ track: Track, ref: PlatformTrackRef,
                                         generation: Int,
                                         resumeAt: TimeInterval) async {
-        let quality = SettingsManager.shared.audioQuality
-        let url: URL?
-        // Beta9: prefetched QQ/汽水 stream URL (see prefetchNextTrack).
-        let prefetched = prefetchedURL(forKey: Self.prefetchKey(
-            ref: ref, quality: quality.rawValue))
-        if let prefetched {
-            url = prefetched.url
-            unblockSource = ref.platformID == QQMusicClient.platformID
-                ? QQMusicClient.displayName
-                : SodaMusicClient.displayName
-        } else if ref.platformID == QQMusicClient.platformID {
-            url = try? await QQMusicClient.playbackURL(
-                ref: ref, quality: quality.rawValue)
-            if url != nil { unblockSource = QQMusicClient.displayName }
-        } else if ref.platformID == SodaMusicClient.platformID {
-            do {
-                url = try await SodaMusicClient.playbackURL(ref: ref)
-                unblockSource = SodaMusicClient.displayName
-            } catch {
-                url = nil
-                RunLogStore.shared.log(
-                    "汽水曲目无法播放：\(error.localizedDescription)",
-                    level: .warning, category: "qishui")
-                ToastCenter.shared.show(error.localizedDescription)
-            }
-        } else if let plugin = PluginManager.shared.plugin(id: ref.platformID),
-                  plugin.isEnabled {
-            let resolved = await PluginRuntime.shared.resolveAudioSource(
-                plugin: plugin, track: track, quality: quality)
-            url = resolved?.url
-            if let resolved { unblockSource = resolved.displayName }
-        } else {
-            url = nil
-            RunLogStore.shared.log(
-                "平台曲目无法播放：插件未启用或不存在（\(ref.platformID)）",
-                level: .warning, category: "platforms")
-        }
+        var own = await resolveOwnPlatformURL(
+            track, ref: ref, allowPrefetch: true)
         guard generation == resolveGeneration else { return }
-        guard let url else {
-            handleUnplayable(track)
+        if let url = own.url {
+            isTrial = false
+            let loadResult = await loadResolvedURL(
+                track, url: url, durationMS: nil,
+                generation: generation, resumeAt: resumeAt)
+            if case .loaded = loadResult { return }
+            guard generation == resolveGeneration else { return }
+            // The stream itself failed (expired signature,
+            // CDN hiccup): re-resolve on the own platform
+            // once before even considering another source.
+            RunLogStore.shared.log(
+                "原平台音源加载失败，重新取链重试：《\(track.name)》",
+                level: .warning, category: "platforms")
+            prefetchedURLs[Self.prefetchKey(
+                ref: ref,
+                quality: SettingsManager.shared.audioQuality
+                    .rawValue)] = nil
+            own = await resolveOwnPlatformURL(
+                track, ref: ref, allowPrefetch: false)
+            guard generation == resolveGeneration else { return }
+            if let retryURL = own.url {
+                let retryResult = await loadResolvedURL(
+                    track, url: retryURL, durationMS: nil,
+                    generation: generation, resumeAt: resumeAt)
+                if case .loaded = retryResult { return }
+                guard generation == resolveGeneration else { return }
+            }
+        }
+        // Beta32 灰度试音源不跳过：own platform exhausted
+        // (no VIP / preview-only / no version) — walk the
+        // 查看音源 list in order; the track is skipped only
+        // when those sources cannot play it either.
+        if SettingsManager.shared.canResolveUnblockedTracks {
+            RunLogStore.shared.log(
+                "原平台听不了整曲，按灰度歌曲试音源：《\(track.name)》",
+                level: .warning, category: "platforms")
+            if await resolveAndLoadUnblocked(
+                track, generation: generation,
+                resumeAt: resumeAt) {
+                return
+            }
+            guard generation == resolveGeneration else { return }
+        }
+        if await fallbackToOtherPlatform(
+            track, generation: generation, resumeAt: resumeAt,
+            ownHasNoVersion: own.hasNoVersion) {
             return
         }
-        isTrial = false
-        let loadResult = await loadResolvedURL(
-            track, url: url, durationMS: nil,
-            generation: generation, resumeAt: resumeAt)
-        if case .loaded = loadResult { return }
         guard generation == resolveGeneration else { return }
+        if let message = own.failureMessage {
+            ToastCenter.shared.show(message)
+        }
         handleUnplayable(track)
     }
 
-    /// Gray-track fallback chain after the official URL fails. Order is
-    /// user-configurable (stage 4): built-in unblock sources and enabled
-    /// plugin / custom-source scripts, defaulting to built-in first.
-    /// Plugin sources additionally require their own opt-in switch and
-    /// per-plugin enablement; every failure falls through to the next
-    /// step and is recorded in the run log by `PluginRuntime`.
+    /// One own-platform resolution attempt. `hasNoVersion`
+    /// marks the Beta18「原平台无对应版本」case （汽水音乐
+    /// same-name search found nothing) so the cross-platform
+    /// fallback and the final toast can say exactly that.
+    private func resolveOwnPlatformURL(
+        _ track: Track, ref: PlatformTrackRef, allowPrefetch: Bool
+    ) async -> (url: URL?, failureMessage: String?,
+                hasNoVersion: Bool) {
+        let quality = SettingsManager.shared.audioQuality
+        // Beta9: prefetched QQ/汽水 stream URL (see prefetchNextTrack).
+        if allowPrefetch,
+           let prefetched = prefetchedURL(forKey: Self.prefetchKey(
+               ref: ref, quality: quality.rawValue)) {
+            unblockSource = ref.platformID == QQMusicClient.platformID
+                ? QQMusicClient.displayName
+                : SodaMusicClient.displayName
+            return (prefetched.url, nil, false)
+        }
+        if ref.platformID == QQMusicClient.platformID {
+            // QQ音乐内走完：vkey 顺序降档取链，失败重试一次，
+            // 还失败就在 QQ音乐内搜同名版本；不直接跳其他源。
+            for attempt in 1...2 {
+                if Task.isCancelled { return (nil, nil, false) }
+                do {
+                    let url = try await QQMusicClient.playbackURL(
+                        ref: ref, quality: quality.rawValue)
+                    unblockSource = QQMusicClient.displayName
+                    return (url, nil, false)
+                } catch {
+                    RunLogStore.shared.log(
+                        "QQ音乐取链失败（第\(attempt)次）："
+                        + error.localizedDescription,
+                        level: .warning, category: "qqmusic")
+                }
+            }
+            if let url = await qqSameNameFallbackURL(
+                track, ref: ref, quality: quality.rawValue) {
+                unblockSource = QQMusicClient.displayName
+                return (url, nil, false)
+            }
+            return (nil,
+                    String(localized:
+                        "QQ音乐未能提供播放地址，且 QQ音乐内无同名版本可兜底"),
+                    false)
+        }
+        if ref.platformID == SodaMusicClient.platformID {
+            do {
+                // Media_type-true resolution + same-name
+                // fallback inside 汽水音乐 live in the client.
+                let url = try await SodaMusicClient.playbackURL(ref: ref)
+                unblockSource = SodaMusicClient.displayName
+                return (url, nil, false)
+            } catch let error as SodaMusicClient.ClientError {
+                RunLogStore.shared.log(
+                    "汽水曲目无法播放：\(error.localizedDescription)",
+                    level: .warning, category: "qishui")
+                if case .noCorrespondingVersion = error {
+                    return (nil, error.localizedDescription, true)
+                }
+                return (nil, error.localizedDescription, false)
+            } catch {
+                RunLogStore.shared.log(
+                    "汽水曲目无法播放：\(error.localizedDescription)",
+                    level: .warning, category: "qishui")
+                return (nil, error.localizedDescription, false)
+            }
+        }
+        if let plugin = PluginManager.shared.plugin(id: ref.platformID),
+           plugin.isEnabled {
+            let resolved = await PluginRuntime.shared.resolveAudioSource(
+                plugin: plugin, track: track, quality: quality)
+            if let resolved {
+                unblockSource = resolved.displayName
+                return (resolved.url, nil, false)
+            }
+            return (nil, nil, false)
+        }
+        RunLogStore.shared.log(
+            "平台曲目无法播放：插件未启用或不存在（\(ref.platformID)）",
+            level: .warning, category: "platforms")
+        return (nil, nil, false)
+    }
+
+    /// Same title+artist version inside QQ音乐 itself,
+    /// duration-close preferred (the matcher's scoring),
+    /// resolved through QQ音乐 vkey. Nil when QQ音乐 has no
+    /// match or the match will not resolve either.
+    private func qqSameNameFallbackURL(
+        _ track: Track, ref: PlatformTrackRef, quality: String
+    ) async -> URL? {
+        let keyword = track.artistNames.isEmpty
+            ? track.name : "\(track.name) \(track.artistNames)"
+        guard let result = try? await QQMusicClient.searchSongs(
+            keyword: keyword, pageSize: 10) else { return nil }
+        let candidates = result.tracks.filter {
+            $0.trackID != ref.trackID
+        }
+        let wanted = PlaybackSourceMatcher.Candidate(
+            title: track.name, artist: track.artistNames,
+            durationMS: track.durationMS)
+        let shapes = candidates.map {
+            PlaybackSourceMatcher.Candidate(
+                title: $0.title, artist: $0.artist,
+                durationMS: $0.durationMS ?? 0)
+        }
+        guard let index = PlaybackSourceMatcher.bestIndex(
+            wanted: wanted, candidates: shapes) else {
+            RunLogStore.shared.log(
+                "QQ音乐内无同名版本：《\(track.name)》",
+                level: .warning, category: "qqmusic")
+            return nil
+        }
+        let candidate = candidates[index]
+        RunLogStore.shared.log(
+            "QQ音乐原曲取链失败，改用 QQ音乐同名版本 track="
+            + candidate.trackID,
+            level: .warning, category: "qqmusic")
+        return try? await QQMusicClient.playbackURL(
+            ref: candidate, quality: quality)
+    }
+
+    /// Same title+artist version inside 网易云 itself,
+    /// loaded in place (queue identity stays the original
+    /// track). False when 网易云 has no match or it will
+    /// not resolve/load either.
+    private func loadNetEaseSameNameFallback(
+        _ track: Track, generation: Int,
+        resumeAt: TimeInterval
+    ) async -> Bool {
+        let keyword = track.artistNames.isEmpty
+            ? track.name : "\(track.name) \(track.artistNames)"
+        guard let result = try? await NeteaseAPI.search(
+            keyword, type: .songs, limit: 10),
+              let songs = result.songs else { return false }
+        let candidates = songs.filter { $0.id != track.id }
+        let wanted = PlaybackSourceMatcher.Candidate(
+            title: track.name, artist: track.artistNames,
+            durationMS: track.durationMS)
+        let shapes = candidates.map {
+            PlaybackSourceMatcher.Candidate(
+                title: $0.name, artist: $0.artistNames,
+                durationMS: $0.durationMS)
+        }
+        guard let index = PlaybackSourceMatcher.bestIndex(
+            wanted: wanted, candidates: shapes) else {
+            RunLogStore.shared.log(
+                "网易云内无同名版本：《\(track.name)》",
+                level: .warning, category: "netease")
+            return false
+        }
+        let candidate = candidates[index]
+        guard generation == resolveGeneration else { return false }
+        var data = try? await NeteaseAPI.songURL(
+            ids: [candidate.id],
+            level: SettingsManager.shared.audioQuality.neteaseLevel
+        ).first
+        if data?.url == nil {
+            data = try? await NeteaseAPI.songURL(
+                ids: [candidate.id],
+                level: AudioQuality.standard.rawValue).first
+        }
+        guard generation == resolveGeneration,
+              let urlString = data?.url,
+              data?.freeTrialInfo == nil,
+              let url = URL(string: urlString.replacingOccurrences(
+                  of: "http://", with: "https://")) else {
+            return false
+        }
+        RunLogStore.shared.log(
+            "网易云原曲取链失败，改用网易云同名版本 id=\(candidate.id)",
+            level: .warning, category: "netease")
+        isTrial = false
+        let loadResult = await loadResolvedURL(
+            track, url: url, durationMS: data?.time,
+            generation: generation, resumeAt: resumeAt)
+        if case .loaded = loadResult { return true }
+        return false
+    }
+
+    /// Beta18 last resort, and the only place playback may
+    /// leave the track's own platform: the own platform has
+    /// been tried, retried and same-name-searched already.
+    /// Other sources are walked in manual-pin / 查看音源-derived
+    /// order; the first whose match actually resolves and
+    /// loads serves the song, with a toast naming both
+    /// platforms in full. False when no other platform has
+    /// a playable corresponding version either.
+    private func fallbackToOtherPlatform(
+        _ track: Track, generation: Int, resumeAt: TimeInterval,
+        ownHasNoVersion: Bool
+    ) async -> Bool {
+        // 不要跳：只有原平台确认无对应版本才允许跨平台；
+        // 网络/登录/签名等失败一律留在原平台报错跳下一首。
+        guard ownHasNoVersion, !usesOfflineQueue,
+              let own = PlaybackSourceID.of(track) else {
+            return false
+        }
+        let settings = SettingsManager.shared
+        let chain = PlaybackSourceID.fallbackChain(
+            manual: settings.preferredPlaybackSource,
+            order: settings.playbackSourceOrder)
+        for source in chain where source != own {
+            guard generation == resolveGeneration else { return false }
+            if source == .plugin,
+               !PlaybackSourceMatcher.pluginSourceAvailable {
+                continue
+            }
+            guard let matched = await PlaybackSourceMatcher.match(
+                track, on: source) else { continue }
+            guard generation == resolveGeneration else { return false }
+            RunLogStore.shared.log(
+                "原平台（\(own.displayName)）无可用音源，兜底"
+                + "\(source.displayName)同名版本：《\(track.name)》",
+                level: .warning, category: "platforms")
+            if await loadMatchedFallback(
+                matched, source: source, generation: generation,
+                resumeAt: resumeAt) {
+                // 队列身份保持原平台，只换本次音频流来源。
+                currentPlaybackSource = source
+                ToastCenter.shared.show(ownHasNoVersion
+                    ? String(localized:
+                        "\(own.displayName)里没有这首歌的对应版本，已改用\(source.displayName)音源")
+                    : String(localized:
+                        "\(own.displayName)音源不可用，已改用\(source.displayName)音源"))
+                return true
+            }
+        }
+        RunLogStore.shared.log(
+            "其他平台也无对应版本：《\(track.name)》"
+            + "（原平台 \(own.displayName)）",
+            level: .warning, category: "platforms")
+        return false
+    }
+
+    /// Resolves and loads one cross-platform matched track
+    /// without recursing into `resolveAndLoad` (whose failure
+    /// path would advance the queue before the next fallback
+    /// source was tried). Own-platform legs of the matched
+    /// track still apply: QQ音乐/汽水音乐 same-name fallback
+    /// inside `resolveOwnPlatformURL`, 网易云 standard-quality
+    /// retry plus the unblock chain.
+    private func loadMatchedFallback(
+        _ matched: Track, source: PlaybackSourceID,
+        generation: Int, resumeAt: TimeInterval
+    ) async -> Bool {
+        if let ref = matched.platformRef {
+            let own = await resolveOwnPlatformURL(
+                matched, ref: ref, allowPrefetch: false)
+            guard generation == resolveGeneration,
+                  let url = own.url else { return false }
+            isTrial = false
+            let loadResult = await loadResolvedURL(
+                matched, url: url, durationMS: nil,
+                generation: generation, resumeAt: resumeAt)
+            if case .loaded = loadResult { return true }
+            return false
+        }
+        var data = try? await NeteaseAPI.songURL(
+            ids: [matched.id],
+            level: SettingsManager.shared.audioQuality.neteaseLevel
+        ).first
+        if data?.url == nil {
+            data = try? await NeteaseAPI.songURL(
+                ids: [matched.id],
+                level: AudioQuality.standard.rawValue).first
+        }
+        guard generation == resolveGeneration else { return false }
+        if let urlString = data?.url,
+           data?.freeTrialInfo == nil,
+           let url = URL(string: urlString.replacingOccurrences(
+               of: "http://", with: "https://")) {
+            isTrial = false
+            servedQuality = data?.level
+            let loadResult = await loadResolvedURL(
+                matched, url: url, durationMS: data?.time,
+                generation: generation, resumeAt: resumeAt)
+            if case .loaded = loadResult { return true }
+            guard generation == resolveGeneration else { return false }
+        }
+        if SettingsManager.shared.canResolveUnblockedTracks {
+            return await resolveAndLoadUnblocked(
+                matched, generation: generation, resumeAt: resumeAt)
+        }
+        return false
+    }
+
+    /// Gray-track fallback chain after the official URL
+    /// fails. Beta31: enabled sources are tried one by
+    /// one in the user's 查看音源 order — locked built-ins,
+    /// bundled plugin sources and 酷狗/酷我 in a single
+    /// list. Plugin sources additionally require their
+    /// own opt-in switch and per-plugin enablement.
+    /// Beta32: platform tracks enter the chain too, but
+    /// only after their own platform has been exhausted
+    /// （原平台优先不跳 still holds — callers run this
+    /// last), and the track's own platform source is
+    /// skipped in the list since it just failed.
     private func resolveAndLoadUnblocked(
         _ track: Track,
         generation: Int,
@@ -1139,35 +1634,89 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration,
               !requiresActivePlayback || isPlaying
         else { return false }
+        // The source that is the track's own platform (or
+        // its own plugin) already had its turn.
+        let ownBuiltinID: AudioSourceID? =
+            track.platformRef.flatMap { ref -> AudioSourceID? in
+                if ref.platformID == QQMusicClient.platformID {
+                    return AudioSourceID.qqmusic
+                }
+                if ref.platformID == SodaMusicClient.platformID {
+                    return AudioSourceID.qishui
+                }
+                return nil
+            }
 
         let settings = SettingsManager.shared
-        let builtinAvailable = !settings.enabledAudioSourceIDs.isEmpty
-        let pluginAvailable = settings.enablePluginAudioSources
-            && !PluginManager.shared.enabledAudioSourcePlugins.isEmpty
-        let steps = PluginSourcePriority.attemptOrder(
-            priority: settings.pluginSourcePriority,
-            builtinAvailable: builtinAvailable,
-            pluginAvailable: pluginAvailable)
-
-        for step in steps {
+        for token in settings.audioSourceOrder {
             guard generation == resolveGeneration,
                   !requiresActivePlayback || isPlaying
             else { return false }
-            switch step {
-            case .builtin:
+            if token == "builtin:kugouKuwo" {
+                for id in [AudioSourceID.kugou, .kuwo]
+                where settings.enabledAudioSourceIDs.contains(id)
+                    && !attemptedUnblockSources.contains(id) {
+                    if await loadFromBuiltinUnblock(
+                        track, sources: [id],
+                        generation: generation,
+                        requiresActivePlayback:
+                            requiresActivePlayback,
+                        resumeAt: resumeAt) {
+                        return true
+                    }
+                }
+            } else if token.hasPrefix("builtin:"),
+                      let id = AudioSourceID(rawValue: String(
+                        token.dropFirst("builtin:".count))),
+                      id != ownBuiltinID,
+                      settings.enabledAudioSourceIDs.contains(id),
+                      !attemptedUnblockSources.contains(id) {
                 if await loadFromBuiltinUnblock(
-                    track, generation: generation,
+                    track, sources: [id],
+                    generation: generation,
                     requiresActivePlayback: requiresActivePlayback,
                     resumeAt: resumeAt) {
                     return true
                 }
-            case .plugin:
+            } else if token.hasPrefix("plugin:"),
+                      settings.enablePluginAudioSources,
+                      let plugin = PluginManager.shared.plugin(
+                        id: String(token.dropFirst("plugin:".count))),
+                      plugin.id != track.platformRef?.platformID,
+                      plugin.isEnabled,
+                      plugin.manifest.capabilities
+                        .contains(.audioSource),
+                      !attemptedPluginSourceIDs.contains(plugin.id) {
                 if await loadFromPluginSources(
-                    track, generation: generation,
+                    track, plugins: [plugin],
+                    generation: generation,
                     requiresActivePlayback: requiresActivePlayback,
                     resumeAt: resumeAt) {
                     return true
                 }
+            }
+        }
+        // Beta32: imported plugin sources sync into
+        // 查看音源 and are tried in the loop above; this
+        // only catches any enabled plugin source that
+        // somehow is not in the ordered list yet.
+        if settings.enablePluginAudioSources {
+            let orderedIDs = Set(settings.audioSourceOrder
+                .filter { $0.hasPrefix("plugin:") }
+                .map { String($0.dropFirst("plugin:".count)) })
+            let rest = PluginManager.shared
+                .enabledAudioSourcePlugins
+                .filter {
+                    !orderedIDs.contains($0.id)
+                        && $0.id != track.platformRef?.platformID
+                }
+            if !rest.isEmpty,
+               await loadFromPluginSources(
+                track, plugins: rest,
+                generation: generation,
+                requiresActivePlayback: requiresActivePlayback,
+                resumeAt: resumeAt) {
+                return true
             }
         }
         return false
@@ -1175,17 +1724,19 @@ final class PlayerService: ObservableObject {
 
     private func loadFromBuiltinUnblock(
         _ track: Track,
+        sources: Set<AudioSourceID>,
         generation: Int,
         requiresActivePlayback: Bool,
         resumeAt: TimeInterval
     ) async -> Bool {
-        let enabledSources = SettingsManager.shared.enabledAudioSourceIDs
-        guard !enabledSources.isEmpty else { return false }
+        guard !sources.isEmpty else { return false }
 
         let resolution = await UnblockService.resolve(
             track,
-            enabledSources: enabledSources,
-            excluding: attemptedUnblockSources
+            enabledSources: sources,
+            excluding: attemptedUnblockSources,
+            orderedSources: AudioSourceID.priorityOrder
+                .filter { sources.contains($0) }
         )
         attemptedUnblockSources.formUnion(resolution.attemptedSources)
         guard let unblocked = resolution.source else { return false }
@@ -1214,12 +1765,13 @@ final class PlayerService: ObservableObject {
 
     private func loadFromPluginSources(
         _ track: Track,
+        plugins: [InstalledPlugin],
         generation: Int,
         requiresActivePlayback: Bool,
         resumeAt: TimeInterval
     ) async -> Bool {
         let quality = SettingsManager.shared.audioQuality
-        for plugin in PluginManager.shared.enabledAudioSourcePlugins
+        for plugin in plugins
         where !attemptedPluginSourceIDs.contains(plugin.id) {
             attemptedPluginSourceIDs.insert(plugin.id)
             guard let resolved = await PluginRuntime.shared.resolveAudioSource(
@@ -1286,7 +1838,10 @@ final class PlayerService: ObservableObject {
 
         var asset = AVURLAsset(url: remote)
         var resourceLoader: CachingAudioResourceLoader?
-        if SettingsManager.shared.enableAudioCache, !isTrial {
+        // Beta32: Soda full tracks arrive as a local decrypted
+        // file; the caching loader is for remote streams only.
+        if SettingsManager.shared.enableAudioCache, !isTrial,
+           !remote.isFileURL {
             let cacheLimitMB = await SettingsManager.shared.effectiveAudioCacheSizeMB()
             guard generation == resolveGeneration else { return .superseded }
             let source: AudioCacheSource = unblockSource.map(AudioCacheSource.unblock) ?? .netease
@@ -1401,10 +1956,11 @@ final class PlayerService: ObservableObject {
         }
 
         let item = AVPlayerItem(asset: asset)
-        // Start audible playback after ~2s of buffer instead of the
-        // system's larger default pre-roll; the stream keeps filling
-        // behind playback either way.
-        item.preferredForwardBufferDuration = 2
+        // 前向缓冲别只留 2 秒：后台网络被系统限速/抖动时
+        // 2 秒一耗完就 stall 没声，stall 后还可能一直等。
+        // 20 秒缓冲垫着，后台偶尔断网也能撑过去；起播仍由
+        // isPlaybackLikelyToKeepUp 决定，不用等满 20 秒。
+        item.preferredForwardBufferDuration = 20
         if let assetTrack,
            let mix = AudioSpectrum.shared.makeAudioMix(for: assetTrack) {
             item.audioMix = mix
@@ -1476,8 +2032,28 @@ final class PlayerService: ObservableObject {
             _ = await engine.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
             guard generation == resolveGeneration else { return .superseded }
         }
+        // Beta22 后台没声：后台缓冲跟不上时 item 会 stall，
+        // 此前没人管，回来一直静音。stall 时重激活会话并
+        // 立即续播。
+        if let old = stallObserver {
+            NotificationCenter.default.removeObserver(old)
+        }
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.playbackStalledNotification,
+            object: item, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPlaying else { return }
+                Self.activateAudioSession()
+                self.engine.playImmediately(atRate: 1)
+                RunLogStore.shared.log(
+                    "播放缓冲中断，已重激活音频会话续播",
+                    level: .warning, category: "player")
+            }
+        }
         if isPlaying {
-            engine.play()
+            Self.activateAudioSession()
+            engine.playImmediately(atRate: 1)
             scrobbleStartIfNeeded()
         }
 
@@ -1519,6 +2095,15 @@ final class PlayerService: ObservableObject {
             guard isPlaying else { return }
             guard loaded else {
                 guard generation == resolveGeneration else { return }
+                // Beta18: own platform + unblock exhausted —
+                // other platforms are the last resort.
+                if await fallbackToOtherPlatform(
+                    track, generation: generation,
+                    resumeAt: progress > 1 ? progress : 0,
+                    ownHasNoVersion: false) {
+                    return
+                }
+                guard generation == resolveGeneration else { return }
                 handleUnplayable(track)
                 return
             }
@@ -1557,6 +2142,13 @@ final class PlayerService: ObservableObject {
             )
             guard isPlaying else { return }
             guard loaded else {
+                guard generation == resolveGeneration else { return }
+                if await fallbackToOtherPlatform(
+                    track, generation: generation,
+                    resumeAt: progress > 1 ? progress : 0,
+                    ownHasNoVersion: false) {
+                    return
+                }
                 guard generation == resolveGeneration else { return }
                 handleUnplayable(track)
                 return
@@ -1611,42 +2203,20 @@ final class PlayerService: ObservableObject {
               !next.isLocal
         else { return }
         prefetchTask?.cancel()
-        let preserve = preserveTrackSources
         prefetchTask = Task { [weak self] in
             // Let the current stream's first seconds settle.
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, !Task.isCancelled else { return }
-            await self.prefetchResolution(for: next, preserve: preserve)
+            await self.prefetchResolution(for: next)
         }
     }
 
-    private func prefetchResolution(for track: Track,
-                                    preserve: Bool) async {
-        var target = track
-        // Mirror resolveAndLoad's reroute decision so the prefetched
-        // URL is for the copy that will actually play; the match
-        // itself lands in PlaybackSourceMatcher's cache either way.
-        if !preserve, let own = PlaybackSourceID.of(track) {
-            let settings = SettingsManager.shared
-            let chain = PlaybackSourceID.fallbackChain(
-                manual: settings.preferredPlaybackSource,
-                order: settings.playbackSourceOrder)
-            if chain.first != own {
-                var earlier: [PlaybackSourceID] = []
-                for source in chain {
-                    if source == own { break }
-                    if source == .plugin,
-                       !PlaybackSourceMatcher.pluginSourceAvailable {
-                        continue
-                    }
-                    earlier.append(source)
-                }
-                if let hit = await PlaybackSourceMatcher.matchFirst(
-                    track, sources: earlier) {
-                    target = hit.track
-                }
-            }
-        }
+    private func prefetchResolution(for track: Track) async {
+        // Beta18 原平台优先：prefetch the track's own platform
+        // only — the old reroute mirror prefetched whichever
+        // earlier-chain source matched first, priming the
+        // jump to QQ音乐 before playback even started.
+        let target = track
         guard !Task.isCancelled else { return }
         let quality = SettingsManager.shared.audioQuality.rawValue
         if let ref = target.platformRef {
@@ -1726,12 +2296,21 @@ final class PlayerService: ObservableObject {
                 return
             }
             Task {
-                guard SettingsManager.shared.canResolveUnblockedTracks,
-                      await resolveAndLoadUnblocked(track, generation: generation) else {
-                    guard generation == resolveGeneration else { return }
-                    handleUnplayable(track)
+                if SettingsManager.shared.canResolveUnblockedTracks,
+                   await resolveAndLoadUnblocked(track, generation: generation) {
                     return
                 }
+                guard generation == resolveGeneration else { return }
+                // Beta18: own platform reload + unblock both
+                // exhausted — cross-platform last resort.
+                if await fallbackToOtherPlatform(
+                    track, generation: generation,
+                    resumeAt: progress > 1 ? progress : 0,
+                    ownHasNoVersion: false) {
+                    return
+                }
+                guard generation == resolveGeneration else { return }
+                handleUnplayable(track)
             }
             return
         }
@@ -1798,18 +2377,14 @@ final class PlayerService: ObservableObject {
         // No NetEase lyrics for imported local files (sidecar .lrc is a
         // later stage).
         guard !track.isLocal else { return }
-        // Stage 5: platform tracks take lyrics from their own platform,
-        // then the multi-platform fallback (plugins → QQ).
+        // Beta36: lyrics come from the track's own platform
+        // only （从对应的软件里提取歌词）. No cross-platform
+        // fallback — 汽水音乐 songs used to show QQ音乐
+        // lyrics because Soda had no lyric path and the
+        // fallback searched QQ by title.
         if let ref = track.platformRef {
             if let result = await AggregatePlatformService.platformLyrics(ref: ref),
                let parsed = AggregatePlatformService.parsedLyrics(from: result) {
-                guard generation == resolveGeneration else { return }
-                lyrics = parsed
-                updateLyricsCursor(at: progress)
-                return
-            }
-            if let parsed = await AggregatePlatformService.fallbackLyrics(
-                title: track.name, artist: track.artistNames) {
                 guard generation == resolveGeneration else { return }
                 lyrics = parsed
                 updateLyricsCursor(at: progress)
@@ -1828,15 +2403,6 @@ final class PlayerService: ObservableObject {
         if let response {
             lyrics = LyricsParser.parse(response)
             updateLyricsCursor(at: progress)
-        }
-        // Stage 5 lyrics preference: NetEase has none → plugins → QQ.
-        if lyrics?.isEmpty != false, lyrics?.isInstrumental != true,
-           let parsed = await AggregatePlatformService.fallbackLyrics(
-               title: track.name, artist: track.artistNames) {
-            guard generation == resolveGeneration else { return }
-            lyrics = parsed
-            updateLyricsCursor(at: progress)
-            return
         }
         guard let response else { return }
         if let scope, SettingsManager.shared.enableAudioCache || DownloadManager.shared.isDownloaded(trackID: track.id) {

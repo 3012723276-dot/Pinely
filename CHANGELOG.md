@@ -7,6 +7,508 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.1.8 - 2026-12-27
+
+### **Added**
+
+·Added a changelog page in Settings.
+·Added “View changelog” in the update prompt.
+·Added 3 built-in audio source plugins, replacing the previous 6.
+
+### **Fixed**
+
+·Fixed search playback replacing the current queue.
+·Fixed local playlists not staying at the top.
+·Fixed tapping artwork not opening the album in portrait.
+·Fixed occasional silent playback in the background.
+·Fixed some known issues.
+
+### **Improved**
+
+·Landscape Cover Flow now covers Daily Recommendations, cloud, collections, local music, cross-platform favorites, downloads, albums, artists and playlists.
+·Recommend, Picks, Roaming, Search, Recent, Listening Report, Download Tasks and Settings no longer rotate to landscape.
+·Removed plugin source priority; playback order follows Audio Sources sorting.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### **新增**
+
+·新增更新日志功能（设置内查看）。
+·新增检测到更新时查看更新日志功能。
+·新增 3 种内置音源插件，替换原来的 6 种。
+
+### **修复**
+
+·修复搜索页点击播放会替换当前播放列表的问题。
+·修复本地歌单没有常驻置顶的问题。
+·修复竖屏播放页点击封面打不开专辑的问题。
+·修复后台听歌偶尔没声音的问题。
+·解决了一些已知问题。
+
+### **改进**
+
+·每日推荐、我的云盘、我的收藏、本地音乐、跨平台收藏、已下载、专辑、歌手主页、歌单横屏改为封面流。
+·推荐、精选、漫游、搜索、最近播放、听歌报告、下载任务、设置横屏不做任何反应。
+·删除音源优先级，调用音源的播放顺序根据设置里的查看音源排序。
+
+以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
+
+## iOS 0.1.7 - 2026-12-26
+
+### Added
+
+- Two new sign-in options: QQ Music and Soda Music (multiple accounts can be signed in on the same platform at once).
+- Plugin support: import audio-source plugins.
+- 6 built-in audio-source plugins (on by default, can be turned off manually).
+- Playlist sync.
+- Local playlists: import songs from different apps; playlists stay on device but can be exported as backups.
+- Listening report: NetEase and QQ Music listening in this app syncs back to those apps, increasing play counts, listening time and history; Soda Music is counted locally only.
+- Landscape Cover Flow (on by default, can be turned off in Settings).
+- Flowing-light background (on by default, can be turned off in Settings).
+- Onboarding guide.
+- Platform account management.
+- Run log viewer (in Settings).
+- Bug feedback (in Settings).
+- Support / appreciation (in Settings).
+- Dynamic Island and Live Activity lyrics.
+- Audio-source ordering.
+- Korean language.
+
+### Fixed
+
+- Fixed the previous song still playing after switching tracks.
+- Fixed slow song loading.
+- Fixed some known issues.
+
+### Improved
+
+- App renamed to Pinely.
+- Common Music App setting picks which platform opens first for liked songs and playlists.
+- Playlist, album and artist pages unified across platforms, with in-playlist search.
+
+---
+
+### **新增**
+
+·新增 2 种登录方式：QQ音乐和汽水音乐（可同时在同一平台登录多个账号）。
+·新增插件功能，可导入音源插件。
+·新增 6 种内置音源插件（默认开启，可手动关闭）。
+·新增同步歌单功能。
+·新增本地歌单功能，可导入来自不同软件的歌曲，歌单只存在于本机，但可导出备份。
+·新增听歌报告功能，网易云音乐与 QQ音乐在本机的听歌会同步上传到相应软件，增加听歌次数、时长和记录；汽水音乐则只做本机统计。
+·新增横屏封面流（默认开启，设置内可关闭）。
+·新增流光背景（默认开启，设置内可关闭）。
+·新增新手引导。
+·新增平台账号管理。
+·新增查看运行日志功能（设置内查看）。
+·新增反馈 Bug 功能（设置内查看）。
+·新增支持 / 赞赏功能（设置内查看）。
+·新增灵动岛、实时活动显示歌词功能。
+·新增音源排序功能。
+·新增韩文。
+
+### **修复**
+
+·修复切歌后上一首歌还在播放的问题。
+·修复播放歌曲加载慢的问题。
+·解决了一些已知问题。
+
+### **改进**
+
+·软件改名 Pinely。
+·设置新增「常用音乐软件」，决定我喜欢和我的歌单优先打开哪个平台。
+·各平台歌单、专辑、歌手页样式统一，歌单内可查找歌曲。
+
+以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
+
+## iOS 0.1.7-Beta36 - 2026-12-26
+
+### Fixed
+- Soda Music lyrics now come from Soda Music itself. The Soda client had no lyric path at all, so every Soda track fell through to the cross-platform fallback, which searched QQ Music by title and showed QQ Music lyrics under a Soda song (log: 歌词来自QQ音乐）. Lyrics are read from the PC track detail (`pc/track_v2` `lyric.content`, with `lang_translations`), converting Soda's word-timed format to LRC plus verbatim word timing so the karaoke wipe keeps Soda's own per-word times; the log now reads 歌词来自汽水音乐. The cross-platform lyric fallback is deleted entirely: each track takes lyrics from its own platform （网易云/QQ音乐/汽水音乐/插件）, and a platform with no lyric shows none instead of another platform's.
+
+---
+
+### 修复
+- 汽水音乐歌词现在从汽水音乐自己取。之前汽水客户端根本没有取歌词的路，每首汽水歌都掉进跨平台兜底，按歌名去 QQ音乐搜、把 QQ音乐的歌词显示在汽水歌下面（日志写着「歌词来自QQ音乐」）。现在从 PC 曲目详情读歌词（`pc/track_v2` 的 `lyric.content`，带 `lang_translations` 翻译），把汽水逐字格式转成 LRC 加逐字时间，卡拉 OK 高亮用汽水自己的逐字时间；日志改成「歌词来自汽水音乐」。跨平台歌词兜底整条删掉：每首歌只从它对应的软件取歌词（网易云/QQ音乐/汽水音乐/插件），原平台没有歌词就不显示，不拿别的平台的凑。
+
+## iOS 0.1.7-Beta35 - 2026-12-26
+
+### Fixed
+- Soda Music listening duration and play count now actually get reported. Beta34 only wrote recently-played history (`{track_ids:[id]}`), which lands but carries neither seconds nor a count, so the Soda app's 听歌时长/次数 never moved. Play start now also sends the applog `audio_play` event and the `pc/action` play action; play finish sends applog `audio_over` + `audio_finish` + `player_metrics(finish)` with the actual played milliseconds, in an identity envelope (account user_id + the same PC device_id). The applog channel is unsigned; `pc/action` officially needs the PC signer Pinely does not have and answers 200 even anonymous, so its log line says sent, not counted — whether Soda credits duration/count is verified in the Soda app, not claimed here.
+- Run log levels for Soda Music: successes （整曲取链成功/已解密/最近播放上报成功/已注册/票据续期） are info now, not warnings. One helper hardcoded warning for every Soda line, so a healthy log read as all failures. The recently-played outbox also stops retrying a track that never lands after 3 attempts (one track re-logged 未生效 on every play), and failure lines now include the server's `status_info` message instead of field names only.
+
+---
+
+### 修复
+- 汽水音乐听歌时长和播放次数现在真的上报了。Beta34 只写最近播放历史（`{track_ids:[id]}`），能落地但不带秒数也不带计数，所以汽水音乐 App 里的听歌时长/次数一直不动。开播现在同时发 applog `audio_play` 事件和 `pc/action` 播放动作；播完发 applog `audio_over` + `audio_finish` + `player_metrics(finish)`，带实际播放毫秒数，信封里带账号 user_id 和与业务请求同一份 PC device_id。applog 通道不用签名；`pc/action` 官方需要 PC 签名器、Pinely 没有，而且匿名也回 200，所以日志只写已发送、不写已计数——汽水到底计不计时长/次数去汽水音乐 App 里核对，不在这里吹。
+- 汽水音乐运行日志级别：成功类（整曲取链成功/已解密/最近播放上报成功/已注册/票据续期）改成信息，不再是警告。之前一个函数把汽水所有日志写死警告，正常的日志看起来全是失败。最近播放 outbox 里一直不落地的曲目重试 3 次后放弃（之前有一首每次播放都刷一条未生效），失败日志也带上服务器 `status_info` 原文，不再只有字段名。
+
+## iOS 0.1.7-Beta34 - 2026-12-26
+
+### Fixed
+- Soda Music full-track key extraction now reads the PC player-info PlayAuth shape the device actually returns (log: head=11, length 52): a 2-char "11" tag and plaintext "1" + 32 hex key + "1". Beta32/33 only accepted a base36 key-length prefix or an exact 32/64 hex run, so this 34-char all-hex plaintext never yielded a key, every leg answered preview-only, and the track only played via another source. The V2 transform also subtracts the correct rolling previous byte now. This was a code bug in extraction, not the PC route: login and the full-track encrypted stream were already arriving.
+- The long-press profile-editing hint on the platform-accounts page moves from the very bottom to directly under the 平台账号 title, above 网易云音乐.
+
+---
+
+### 修复
+- 汽水音乐整曲密钥提取改认 PC player-info 实际返回的 PlayAuth 形状（日志 head=11、长度 52）：2 字符「11」标签，明文是「1」+ 32 位 hex 密钥 +「1」。Beta32/33 只认 base36 密钥长度前缀或正好 32/64 位的 hex 段，这段 34 位全 hex 的明文永远解不出密钥，每条路都只回试听，最后靠别的音源才出声。V2 变换减的滚动前一字节也改对了。这是提取代码写错，不是 PC 这条路行不通：登录和整曲加密流本来就已经拿到了。
+- 平台账号页长按编辑资料的小字提示从页面最底下挪到「平台账号」标题正下方、网易云音乐上面。
+
+## iOS 0.1.7-Beta33 - 2026-12-26
+
+### Added
+- 设置 → 常用音乐软件 (NetEase Cloud Music / QQ Music / Soda Music), a menu picker in the same shape as the language picker. It is display only: 我喜欢的音乐 opens on the chosen platform and 我的歌单 shows that platform's section first. It never influences audio-source playback order, which stays with the 查看音源 list; it starts from the old 播放源顺序 head platform so the default tab does not jump.
+
+### Removed
+- 设置 → 播放源顺序 is deleted. Cross-platform fallback and the player source menu now derive their order from the 查看音源 list (pyncmd stands in for NetEase, plugin sources collapse to the single 插件 source), so there is one sortable list instead of two.
+
+### Fixed
+- Soda Music full-track decryption now understands the V2 PlayAuth (spade) layout (head app_v2/web_v2: swapped byte pairs, previous-byte transform). Beta32 only knew V1, so device logs showed PlayAuth解不出密钥, every fallback leg answered the same 60-second preview, and the track only played after the gray-source chain found it elsewhere. The key is also validated before downloading the ciphertext.
+- Soda Music playback is faster and no longer shows the car channel for catalog tracks: PC login has no car ticket and car mget is risk-gated preview-only, so that leg is gone; the four serial h5 legs collapse to one, and a preview-only catalog track skips the (currently empty) same-name search and goes straight to the 查看音源 chain. Car stays for non-track entities and roaming.
+
+---
+
+### 新增
+- 设置里加「常用音乐软件」（网易云 / QQ音乐 / 汽水音乐），做成和语言一样的菜单选择格式。这个选项只管显示：点「我喜欢的歌」优先打开选的这个平台，「我的歌单」优先显示这个平台的歌单区；它不干预音源播放顺序，播放顺序还是「查看音源」那份排序。默认值接旧「播放源顺序」排第一的平台，升级后默认页不跳。
+
+### 删除
+- 设置里的「播放源顺序」删了。跨平台兜底和播放页播放源菜单的顺序改从「查看音源」列表推导（pyncmd 代表网易云、插件音源合并成一个「插件」源），只剩一份能排序的列表，不再两份打架。
+
+### 修复
+- 汽水音乐整曲解密补上 V2 版 PlayAuth（spade）布局（head 为 app_v2/web_v2：相邻字节对交换、变换多减前一字节）。Beta32 只认 V1，真机日志报 PlayAuth解不出密钥，后面每条兜底路都只回同一个 60 秒试听，最后靠灰度音源链在别处找到才出声。密钥也改成下载密文之前先验证。
+- 汽水音乐播放提速，目录曲目不再显示车机：PC 登录没有车机票据、车机 mget 被风控且只有试听，这条路删掉；四条串行 h5 路并成一条；只有试听的目录曲目跳过当前返回空的同名搜索，直接进「查看音源」链。车机保留给非 track 实体和漫游。
+
+## iOS 0.1.7-Beta32 - 2026-12-26
+
+### Added
+- Imported plugin sources sync into 设置 → 查看音源 automatically: importing a plugin source adds its row there with its own switch, sortable in the same list, and gray tracks try it in that order. Plugins imported before this sync join on launch, deleting a plugin removes its row, and a hint under the list says so.
+- Long-press profile editing (avatar + nickname) now works for every account on all three platforms, not just Soda Music, with a hint at the bottom of the platform-accounts page. Edits are stored per account on this device only, never uploaded, and show in sync in the「我的」account header and switcher; deleting an account clears its local edits. Existing Soda custom avatar/nickname carry over.
+
+### Removed
+- Soda Music web sign-in is gone: the 网页登录 tab, its web view, and the Save Login State flow are deleted now that PC QR sign-in works. Soda sign-in is the PC client QR only.
+- The 洛雪独家音源 and 独家音源V5 plugin sources are deleted: both threw TypeError on load (they were byte-identical scripts). Existing installs purge the seeded copies on launch, and their rows leave 查看音源; the other six bundled sources stay.
+
+### Fixed
+- No VIP means gray, never a preview: a NetEase trial clip or a Soda Music preview-only answer is no longer played (or downloaded) — the track is treated as gray and the 查看音源 sources are tried one by one in the user's order, QQ Music / Soda Music tracks included after their own platform is exhausted (their own source is skipped in the list, pyncmd matches the NetEase version first instead of using a synthetic id). The track is skipped only when every enabled source fails too.
+- Soda Music full tracks actually play: the PC full-track stream is CENC-encrypted MP4, and Beta31 handed the ciphertext straight to the player after resolving it (log: pc/track整曲）, so nothing sounded while plain previews had always worked. The PlayInfo entry's PlayAuth is now decoded to the AES key, the stream is downloaded and CENC AES-CTR decrypted on device to a local file (enca patched back to mp4a/fLaC), and that file plays. Downloads of Soda tracks save the decrypted file too.
+- Soda Music play reporting shape: the recently-played write is exactly `{track_ids:[id]}` sent at play start with the PC client identity and verified by native readback. Beta31 sent invented duration fields at finish with an empty-device web identity and the write landed nowhere (no status_code, no readback row). Listening-duration applog / play-count pc/action still need the official signer and are not faked.
+
+---
+
+### 新增
+- 导入的插件音源会自动同步到设置里的「查看音源」：导入后那里就多一行，有自己的开关，可以在同一个列表里排序，灰度歌曲按排的顺序试它。之前导入的插件启动时也会同步进去，删掉插件那行也跟着没，列表下面有小字提示。
+- 长按编辑资料（头像和昵称）三平台所有账号都能用了，不再只有汽水音乐，平台账号页底下加了小字提示。编辑按账号只存在本机、不会上传，「我的」账号栏和切换列表同步显示；删账号时清掉它的本机编辑。汽水原有的自定义头像/昵称保留。
+
+### 删除
+- 汽水音乐网页登录删了：PC 扫码能登录后，「网页登录」分段、网页和「保存登录态」整套去掉，汽水只剩 PC 客户端扫码登录。
+- 洛雪独家音源和独家音源V5 两个插件音源删了：俩一加载就报 TypeError（本来就是同一份脚本）。已装的会在启动时清掉种下的副本，「查看音源」里也不再有这两行；其余六个内置音源保留。
+
+### 修复
+- 没 VIP 就是灰度歌曲，绝不播试听：网易云的试听片段、汽水音乐只有试听的回答都不再播放（下载也不下试听），歌曲按灰度处理，按「查看音源」排的顺序依次试每个音源；QQ音乐/汽水音乐的歌在原平台走完后也进音源链（列表里跳过它自己的那个源，pyncmd 先匹配网易云同名版本再取链，不拿假 id 乱查）。所有开启的音源都播不了，才跳过这首。
+- 汽水音乐整曲能播了：PC 整曲流是 CENC 加密的 MP4，Beta31 取到链后把密文直接塞给播放器（日志显示 pc/track整曲），所以没声音，明文试听以前一直能播。现在把 PlayInfo 里的 PlayAuth 解成 AES 密钥，下载后在本机做 CENC AES-CTR 解密成本地文件（enca 改回 mp4a/fLaC）再播放。下载汽水歌曲存的也是解密后的文件。
+- 汽水音乐播放上报形状修正：最近播放写入就是 `{track_ids:[id]}`，开播时以 PC 客户端身份发送、原生回读验证。Beta31 在播完时塞自创的时长字段、用空设备网页身份发，写入没落地（无 status_code、回读无此曲）。听歌时长 applog 和播放次数 pc/action 还需要官方签名器，不假装已同步。
+
+## iOS 0.1.7-Beta31 - 2026-12-26
+
+### Fixed
+- Soda Music sign-in is the PC client again, done properly: the QR flow now runs inside an isolated web view loading the official security SDK (ttwid + bdms), because manual HTTP polling answered error_code=7 after every scan (Beta27-30, PC and Android alike). The QR encodes the dedicated scan_login entry with the token from qrcode_index_url while polling keeps the response token — the two tickets are no longer mixed up, and the generic SDK URL is no longer shown. Playback tries the PC client identity first again.
+
+### Added
+- 查看音源 is one reorderable list: long-press and drag to sort every source, including the three locked ones (QQ音乐 / 汽水音乐 / pyncmd stay always on and cannot be switched off, but they can move). Switches turn on and off normally, and gray tracks try enabled sources one by one in exactly the order shown, with a hint under 音源 explaining that the order decides which source is tried first.
+- 运行日志 gains a share button that exports the log as a text file, so it can be saved to Files or sent on.
+
+---
+
+### 修复
+- 汽水音乐登录改回 PC 客户端接口，这次做对：扫码流程放进隔离网页里加载官方安全 SDK（ttwid + bdms），因为手工 HTTP 轮询每次扫完都回 error_code=7（Beta27-30，PC 和安卓机都一样）。二维码编码的是专用 scan_login 入口、带 qrcode_index_url 里的票据，轮询用响应里的另一个票据，两个票据不再混，通用 SDK 链接也不再拿来当二维码。播放取链也先走 PC 客户端身份。
+
+### 新增
+- 查看音源改成一个可排序列表：长按拖动就能给所有音源排序，包括锁定的三个（QQ音乐 / 汽水音乐 / pyncmd 固定开启、不能关，但可以挪位置）。开关可以正常打开关闭，灰度歌曲按列表排的顺序依次试每个音源能不能播放，音源下面有小字提示说明排序决定先试哪个。
+- 运行日志加了分享按钮，日志导出成文本文件，可以保存到文件或发出去。
+
+## iOS 0.1.7-Beta30 - 2026-12-25
+
+### Changed
+- Soda Music sign-in and playback now present as an Android device (com.luna.music) instead of the PC client, the same bypass QQ Music uses for its Android channel: Android device registration, passport QR with Android parameters, and the first playback leg tries the Android identity (/luna/track and h5/track_v2 with Android client parameters and the session) before PC/h5/car. The PC QR still scanned to error_code=7 on device and the account's free_vip entitlement is a mobile one.
+- Account swipe-delete button is red on the platform accounts page and the account switcher.
+
+---
+
+### 变更
+- 汽水音乐登录和播放改成安卓机身份（com.luna.music），和 QQ音乐走安卓通道绕一下同理，不再用 PC 客户端：安卓设备注册、带安卓参数的 passport 取码/轮询，播放取链先走安卓身份（带安卓客户端参数和登录态的 /luna/track 与 h5/track_v2），再走 PC/h5/车机。PC 码真机扫了还是 error_code=7，而且账号的 free_vip 权益本来就是移动端的。
+- 平台账号页和账号切换的左滑删除按钮改红色。
+
+## iOS 0.1.7-Beta29 - 2026-12-25
+
+### Fixed
+- SettingsManager init: the Beta28 default-on migration mutated `enablePluginAudioSources` / `enabledAudioSourceIDs` before the remaining stored properties were initialized (self access during partial initialization, build error around line 571). Values are now computed into locals and assigned once.
+
+### Changed
+- Platform accounts page lists every signed-in account per platform (not just one "signed in" row): QQ Music shows avatar + nickname with QQ号 underneath, Soda Music shows 抖音号 underneath when the profile reports it. The bottom logout buttons are gone — swipe left on an account, tap Delete, then confirm in the final dialog to delete exactly that account. Tapping an account makes it current.
+- Soda Music long-press 编辑资料: edit avatar and nickname locally on this device only; the Soda account under「我的」updates in sync and refresh never overwrites it.
+
+---
+
+### 修复
+- SettingsManager 初始化：Beta28 默认开启迁移在剩余存储属性初始化前就改 `enablePluginAudioSources` / `enabledAudioSourceIDs`，部分初始化阶段访问 self，构建在 571 行附近报错。改成先算到局部变量再一次性赋值。
+
+### 变更
+- 平台账号页把每个平台登录的账号全部列出来（不再只显示一个「已登录」）：QQ音乐显示头像和昵称、底下附 QQ号，汽水音乐底下附抖音号（资料里有才显示）。底下的退出登录按钮删了，改成左滑账号点删除、再在最终确认弹窗点确定，才删掉那一个账号。点账号可设为当前。
+- 汽水音乐长按编辑资料：头像和昵称只在本机编辑保存，「我的」里的汽水账号同步更新，刷新不会冲掉。
+
+## iOS 0.1.7-Beta28 - 2026-12-25
+
+### Fixed
+- Soda Music PC QR sign-in: the QR now encodes `qrcode_index_url` verbatim — decoding the official passport response's own QR image showed that is its exact content. Beta27 rendered an invented `scan_login` deep link instead; scanning it invalidated the token and polling answered `error_code=7` with no reaction in the app. A dead token (error 7) now auto-refreshes the QR instead of polling forever.
+
+### Changed
+- The eight bundled plugin audio sources and 酷狗/酷我音乐 now default ON (one-time flip for existing installs); turn any of them off manually in 查看音源 and it stays off.
+
+### 修复
+- 汽水音乐 PC 扫码登录：二维码改为编码 `qrcode_index_url` 原链接——把官方 passport 响应自带的二维码图解码后确认，里面就是这个链接。Beta27 自己拼了个 `scan_login` 专用链接，扫完 token 就废了，轮询一直回 `error_code=7`、App 里没反应。token 废了（error 7）现在自动刷新二维码，不再死等。
+
+### 变更
+- 新加的八个插件音源和酷狗/酷我音乐默认开启（老安装一次性打开）；在查看音源里手动关掉后保持关闭。
+
+## iOS 0.1.7-Beta27 - 2026-12-25
+
+### Fixed
+
+- Soda Music sign-in QR is now the PC client code: the car OAuth QR (Douyin scan, ticket-guard credential) is replaced by the official SodaMusic PC login flow — desktop device registration, passport QR with PC client parameters, and the scan_login deep link scanned with the Soda Music app, yielding a real PC session. Playback tries the PC client identity first (/luna/track and /luna/pc/track_v2 with the PC session and client parameters) before the h5 and car legs, since the car channel stayed risk-gated with preview-only results for this account.
+
+---
+
+### 修复
+
+- 汽水音乐扫码换成 PC 客户端的码：删掉车机 OAuth 二维码（抖音扫码、票据凭证），换官方汽水音乐 PC 登录流程——桌面设备注册、带 PC 客户端参数的 passport 取码、汽水音乐 App 扫 scan_login 专用码，拿到真正的 PC 登录态。播放取链先走 PC 客户端身份（带 PC 登录态和客户端参数的 /luna/track 与 /luna/pc/track_v2），再走 h5 和车机垫底，因为车机通道对这个账号一直被风控挡着、只有试听。
+
+## iOS 0.1.7-Beta26 - 2026-12-25
+
+### Fixed
+
+- Soda Music full track: the h5 leg mistook the GetPlayInfo API URL itself (its query carries stream_type=eaudio) for an audio stream and returned it as success, so the web-login cookie never actually got to ask for the full song and only the car-channel 60-second preview played. The playable-URL parser no longer accepts GetPlayInfo endpoints, h5 with the web login now goes first (anonymous h5, then car channel after), preview markers (only_vip_playable / preview entity / video_model_type=2) classify previews alongside duration, every leg logs its outcome, and the anonymous retry is truly cookie-free.
+- Plugin artist pages searched Soda Music by fallthrough; they now search their own plugin.
+
+### Added
+
+- Long-press menu on QQ Music / Soda Music / plugin / aggregate search songs now matches NetEase search: Play, Download (into local music), Play Next, Add to Liked, Collect to Playlist, Add to Local Playlist, View Album, View Artist, Copy Link where the platform has a share URL.
+- Eight bundled lx custom sources (洛雪独家音源, 全豆要聚合音源, 星澜聚合音源, 星海音乐源, 独家音源V5, 念心音源, 墨澜音乐源, 长青SVIP音源) seeded disabled, each with its own switch; Settings audio sources collapse behind a View Audio Sources button with switches and hints inside, Kugou/Kuwo last. Local playlist rows show a source badge; NetEase gets a sign-out button matching QQ Music / Soda Music.
+
+### Improved
+
+- Support page and README WeChat / USDT (TRON) QR codes replaced with the new white-background versions (same accounts).
+
+---
+
+### 修复
+
+- 汽水音乐整曲：h5 那条路把 GetPlayInfo 接口地址本身（查询里带 stream_type=eaudio）误认成音频流当成功返回，网页登录 cookie 从没真正去要过整曲，最后只能播车机通道的 60 秒试听。现在播放地址解析不再接受 GetPlayInfo 接口，带网页登录的 h5 优先（然后匿名 h5、车机通道垫底），试听判定加上 only_vip_playable/试听实体/video_model_type=2 标记，每条路都记日志，匿名重试真免 cookie。
+- 插件平台歌手页此前误走汽水音乐搜索，现在搜自己的插件。
+
+### 新增
+
+- QQ音乐/汽水音乐/插件平台/聚合搜索歌曲长按菜单与网易云搜索一致：播放、下载（到本地音乐）、下一首播放、添加到「我喜欢」、收藏到歌单…、添加到本地歌单…、查看专辑、查看歌手、有分享链接的平台可复制链接。
+- 内置导入 8 个 lx 音源（洛雪独家音源、全豆要聚合音源、星澜聚合音源、星海音乐源、独家音源V5、念心音源、墨澜音乐源、长青SVIP音源），默认关闭、各自独立开关；设置音源收进「查看音源」按钮，开关和提示移到点开后的界面，酷狗/酷我音乐放最下面。本地歌单歌曲标注音源徽章；网易云音乐加退出登录按钮，与 QQ音乐/汽水音乐一致。
+
+### 改进
+
+- 支持页与 README 的微信/USDT (TRON) 收款码换成新的白底版（同一账号）。
+
+## iOS 0.1.7-Beta25 - 2026-12-25
+
+### Fixed
+
+- Soda Music full-track routes: pure ticket-signed media/mget and search answered err_no=28001003 on device even right after a fresh Soda QR sign-in, while signed /me/info/ works — the public media endpoints reject the ticket as access-token. Those attempts now keep the public client_token and attach the ticket-guard proof alongside (hybrid signing), open_id joins the account-id candidates, search refusals log their err_no, and the log now carries is_vip/vip_stage plus media_state/commerce_info flags so a non-VIP preview-only answer can be told apart from a signing refusal.
+- QQ Music / Soda Music playlist and liked lists, cross-platform favorites, and local playlist detail rows floated apart on default List insets and looked bigger than NetEase's: row insets are zeroed to NetEase's 64pt compact row pitch (48pt cover + 6pt padding), and the heart-to-duration gap matches NetEase's 8pt.
+
+---
+
+### 修复
+
+- 汽水音乐整曲取链：纯票据签名 media/mget 和搜索在真机回 err_no=28001003，刚重新汽水扫码也一样，而签名 /me/info/ 是通的——公开媒体接口不认票据当 access-token。这两条路改为保留公开 client_token、旁边附上票据 guard 证明（混合签名），open_id 加入账号 id 候选，搜索被拒记录 err_no，日志新增 is_vip/vip_stage 和 media_state/commerce_info 标志，非会员只有试听和签名被拒能分清。
+- QQ音乐/汽水音乐歌单与我喜欢、跨平台收藏、本地歌单详情的行被默认 List 行距撑得太开、显得比网易云大：行距清零对齐网易云 64pt 紧凑行高（48 封面 + 6 内边距），爱心到时长的间距对齐网易云的 8pt。
+
+## iOS 0.1.7-Beta24 - 2026-12-25
+
+### Fixed
+
+- Soda Music played only a 1-minute preview: Beta23's search-direct accepted the preview variant's plaintext address as success. Full and preview are now kept apart everywhere — only the full variant's plaintext, or a GetPlayInfo stream whose Duration matches the track length, counts as the song; a preview is collected as a last resort while other routes keep trying. Routes per account id candidate: client_token media/mget, ticket-guard-signed media/mget (access-token=ticket plus guard signature headers, account identity carried in full), client_token search, ticket-signed search, then anonymous mget+search (the anonymous catalogue read issued the full track in the 2026-12-25 probe, while an account treated as non-VIP may be issued preview only), and finally the h5/pc web-login routes before any preview is accepted. The run log records which route issued the full track and each stream's duration.
+
+### Improved
+
+- QQ Music / Soda Music playlist and liked lists, cross-platform favorites, and local playlist detail now mirror NetEase's playlist page: no large title duplicating the header, 120pt header cover, 48pt row covers, callout titles, footnote artists, heart before a fixed-width duration, no platform badge and no row separators. Aggregate search and artist pages keep the platform badge where platforms mix.
+
+---
+
+### 修复
+
+- 汽水音乐只能播 1 分钟试听：Beta23 搜索直取把 preview 试听片段的明文地址当成功直接播了。现在整曲和试听全程分开——只有 full 变体的明文、或 GetPlayInfo 时长与曲目时长对得上的流才算整曲；试听只收集作最后兜底，继续试其他路。每个账号 id 候选依次试：client_token media/mget、票据签名 media/mget（access-token=ticket 加 guard 签名头，账号身份带全）、client_token 搜索、票据签名搜索，最后匿名 mget+搜索（2026-12-25 实测匿名曲库读给整曲，账号被当非会员时反而可能只给试听），试听被接受前 h5/pc 网页登录路也先走完。运行日志记录哪条路拿到的整曲和每条流的时长。
+
+### 改进
+
+- QQ音乐/汽水音乐歌单与我喜欢、跨平台收藏、本地歌单详情统一成网易云歌单页样式：去掉与头图重复的大标题，头图封面 120，行封面 48，标题 callout，歌手 footnote，爱心在固定宽度时长前面，无平台徽章、无行分隔线。聚合搜索和歌手页平台混排，徽章保留。
+
+## iOS 0.1.7-Beta23 - 2026-12-25
+
+### Fixed
+
+- Soda Music search-direct playback never actually hit: the car search response's video_model main_url is encrypted (cenc-aes-ctr), and the plaintext address lives behind the same track's url_player_info (GetPlayInfo), which Beta22 never followed. A matched search track now follows url_player_info and plays its plaintext MainPlayUrl (verified anonymously 2026-12-25). Matching also reads the artist from related_info.artist_links (artist_name is usually absent, so same-title tracks by other artists could win), prefers the playlist track's own id, and tries title then title+artist, account user_id then anonymous. Search outcomes are recorded in the run log.
+- Removed the「网易云音乐第三方客户端 · 数据来自网易云音乐」line from Settings → 关于.
+
+---
+
+### 修复
+
+- 汽水音乐搜索直取一直没真命中：车机搜索响应里 video_model 的 main_url 是加密的（cenc-aes-ctr），明文地址在同曲目的 url_player_info（GetPlayInfo）里，Beta22 从没跟这个链接。现在搜索命中后跟 url_player_info 播明文 MainPlayUrl（2026-12-25 匿名实测可播）。匹配改读 related_info.artist_links 里的歌手（artist_name 通常没有，此前同名不同歌手可能抢先），优先歌单曲目自己的 id，依次试歌名、歌名+歌手，账号 user_id 后匿名再试。搜索结果记入运行日志。
+- 删掉设置→关于里的「网易云音乐第三方客户端 · 数据来自网易云音乐」一行。
+
+## iOS 0.1.7-Beta22 - 2026-12-25
+
+### Fixed
+
+- Soda Music car user_id was 36 characters and non-numeric on device and media/mget still issued no player_info: all id-shaped fields in my_info are now collected as candidates (numeric uid/user_id first, the 36-character id kept) and each is tried against mget and car search in turn; whichever the server accepts is persisted. The car search response itself carries player_info, so a matched track's plaintext address is now used directly. Car requests also move to a cookie-free ephemeral session — URLSession.shared was silently attaching the web-login cookies the car channel was supposed to exclude. Run log records my_info key shapes (no values).
+- Music sometimes went silent after switching to the background: the audio session was only activated once at launch, interruptions without shouldResume never resumed, and buffer stalls were unhandled. The session is now re-activated before every audible start, interruption-end resumes whenever playback was on, stalls re-activate and resume immediately, and a new output route re-activates while playing.
+
+---
+
+### 修复
+
+- 汽水音乐车机 user_id 真机是 36 位非纯数字，media/mget 仍不下发 player_info：现在把 my_info 里所有 id 形状字段收成候选（纯数字 uid/user_id 优先，36 位 id 保留），逐个试 mget 和车机搜索，服务器认哪个就持久化哪个。车机搜索响应本身带 player_info，匹配曲目的明文地址现在直接使用。车机请求改走无 cookie 的 ephemeral 会话——此前 URLSession.shared 会悄悄附上网页登录 cookie，清 Cookie 头根本挡不住。运行日志记录 my_info 键名形状（不记值）。
+- 切后台后音乐有时候没声音：音频会话此前只在启动时激活一次，打断结束没给 shouldResume 就不恢复，缓冲 stall 也没人管。现在每次出声前重激活会话，打断前在播就恢复，stall 时重激活立即续播，换输出设备时播放中也重激活。
+
+## iOS 0.1.7-Beta21 - 2026-12-25
+
+### Fixed
+
+- Soda Music car playback aligned item-by-item with qishui-music-api: media/mget is a public client_token read with common_params.user_id (no ticket signing), user_id is re-read from data.my_info.id exactly and the credential is renewed (access/code/refresh + new ticket) when it has expired, the car device id is a valid 19-digit number, and if a playlist id issues no player_info the car catalogue is searched by title+artist for the car-native id.
+- Soda Music roaming: car feed first when a car ticket is stored (client_token + luna_user_id, car-native track ids that resolve directly; the feed previously sent luna_open_id as user_id), PC feed with the web login as fallback, anonymous car feed last. Web login is not separated from playback.
+- Soda sign-in tips spell out each mode: Soda QR is the car ticket playback relies on, web sign-in syncs playlists and its login state also takes part in playback stream resolution.
+- QQ Music listening report no longer adds local statistics on top of platform sync (Pinely plays already report back); only Soda Music still adds local.
+
+### Improved
+
+- Douyin QR sign-in mode deleted; Soda sign-in is now Soda QR (car ticket) and web sign-in only.
+- Landscape local playlist tracks use Cover Flow like Liked/platform playlists, and the Cover Flow labels move up a touch so the platform badge capsule is not swallowed by the bottom edge.
+
+---
+
+### 修复
+
+- 汽水音乐车机播放对照 qishui-music-api 逐项对齐：media/mget 是 client_token 公开读 + common_params.user_id（不带票据签名），user_id 精确取 data.my_info.id 并在播放前刷新，票据过期走 access/code/refresh 续期，车机 device_id 改合法 19 位，歌单 id 拿不到播放信息时按歌名+歌手搜车机曲库换车机 id 重试。
+- 汽水音乐漫游：有车机票据时车机 feed 优先（client_token + luna_user_id，车机原生曲目 id 可直接取链；此前拿 luna_open_id 当 user_id），PC feed 带网页登录态兜底，无票据时匿名车机 feed 垫底。网页登录不与播放分离。
+- 汽水音乐登录提示写明两种方式：汽水扫码是播放靠的车机票据，网页登录同步歌单且登录态也会参与播放取链。
+- QQ音乐听歌报告平台同步时不再加本机统计（Pinely 播放已上报回 QQ音乐）；只有汽水音乐还加本机。
+
+### 改进
+
+- 删掉抖音扫码登录模式；汽水音乐登录只剩汽水扫码（车机票据）和网页登录。
+- 横屏本地歌单内歌曲改 Cover Flow，和我喜欢/平台歌单一致；封面流底下小字整体上移一点，平台徽章椭圆不再被底边吞掉。
+
+## iOS 0.1.7-Beta20 - 2026-12-25
+
+### Fixed
+
+- Soda Music car playback still found no playable address even with the ticket and user_id present: media/mget is now tried with client_token and with ticket-guard signing, with the user_id as both string and number, and the parser decodes base64 main_url, backup_url entries and url_player_info nested inside stringified video_model. Failed attempts log a structural summary (keys and counts only) so the cause is visible in the run log.
+- Douyin QR sign-in no longer offers the Fanqie channel (it scanned as 番茄作家， not Douyin/Soda Music); only Douyin and Soda Music channels remain.
+
+### Improved
+
+- The roaming page's pause/continue button is blue, matching Start Roaming.
+
+---
+
+### 修复
+
+- 汽水音乐车机播放有票据有 user_id 还是拿不到播放地址：media/mget 现在依次用 client_token 和票据签名两种身份、user_id 字符串和数字两种写法重试，解析补上 base64 的 main_url、backup_url 备用地址，以及藏在字符串化 video_model 里的 url_player_info。失败时日志会写清回包结构（只有键名和计数），下次能直接看出卡在哪。
+- 抖音扫码删掉番茄通道（扫出来是番茄作家，不是抖音/汽水音乐），只剩抖音和汽水音乐通道。
+
+### 改进
+
+- 漫游页的暂停/继续按钮改蓝色，和「开始漫游」一致。
+
+## iOS 0.1.7-Beta19 - 2026-12-25
+
+### Fixed
+
+- Soda Music tracks could not play at all for web-login accounts: the car playback channel never completed the ticket-guard authorization (P-256 key + CSR exchanged for ticket/cert, then /me/info/ for the account user_id), so media/mget issued no player_info, and the parser could not see into the stringified video_model either. Car QR sign-in now stores the full credential per account, playback sends common_params.user_id with no cookie attached, video_model is parsed with truthy encryption checks, url_player_info is followed cookie-free, and h5 paths retry anonymously when a stale web cookie poisons the response. Web-login-only accounts are told to re-scan once for the ticket.
+- Tapping a QQ Music account in the switcher still showed the NetEase account on top: the stored selection is a full account id but resolution compared it against the bare platform id and fell back to the first account. It now matches the exact slot first (legacy bare platform values still resolve), and the choice persists across launches.
+
+### Improved
+
+- Landscape Cover Flow caption order is now title / artist / source badge (artist above the playback-source badge).
+- The account switcher rows no longer show a trailing checkmark.
+
+---
+
+### 修复
+
+- 网页登录的汽水音乐账号一首歌都放不了：车机播放通道从没走完票据授权（P-256 密钥+CSR 换 ticket/证书，再 /me/info/ 拿账号 user_id），media/mget 不下发播放信息，解析也看不进字符串化的 video_model。汽水扫码现在按账号保存完整票据，播放带 common_params.user_id 且不带 cookie，video_model 按真值加密判定解析，url_player_info 免 cookie 跟进，h5 路径在网页 cookie 污染响应时匿名重试。仅网页登录的账号会提示重新扫码一次拿票据。
+- 账号切换里点了 QQ音乐账号顶部还是显示网易云账号：存的是完整账号 id，解析却拿它和裸平台 id 比、永远对不上回退第一个。现在先精确匹配被点选的槽位（旧裸平台值仍可解析），选择重启保留。
+
+### 改进
+
+- 横屏 Cover Flow 标题顺序改为歌名 / 歌手 / 播放源徽章（歌手在播放源上面）。
+- 账号切换列表每行后面的勾删掉了。
+
+## iOS 0.1.7-Beta18 - 2026-12-25
+
+### Added
+
+- Multiple accounts per platform can stay signed in at once （网易云音乐/QQ音乐/汽水音乐）: signing in another account adds it instead of kicking the previous one out, the account switcher lists every account, tapping one makes it that platform's active login, and deleting one leaves the others untouched.
+- Soda Music avatar can be customised (long-press the Soda Music account row in the switcher → 更换汽水头像； name stays as the platform reports); the server avatar envelope (url_avatar) is now parsed too instead of the default note.
+- The player menu gains a 播放页模式 submenu (all four modes, current checked), sharing the same setting as Settings → Appearance; switching takes effect immediately.
+- QQ Music and Soda Music playlists (including Liked Songs) gain 在歌单内查找 like NetEase: the top-right button becomes the same three-dot menu, with search-in-playlist first and 导入到本地歌单 moved inside it.
+
+### Fixed
+
+- Feedback Bug and Alipay red-packet submissions never reached the author's mailbox: requests now carry a Referer, disable the captcha and use the ajax endpoint, and only a JSON success response counts as submitted — failures show the server message instead of pretending success. The first real submission still needs the author's one-time activation click.
+- Douyin QR sign-in scanned but never reacted: the Douyin channel's status polling is risk-blocked (4031), so the Fanqie channel (whose polling answers normally) is tried first and a blocked channel auto-switches with a new code; risk/failure states are now prominent red text and polling errors are logged and shown instead of silently retrying.
+- Some tracks in 抖音收藏的音乐 could not play: those are Douyin-side originals/clips not in the Soda Music catalogue. media_type is now preserved and used when fetching the stream, and on failure Soda Music searches a same-name version in its own catalogue first, with a clear no-corresponding-version message when there is none.
+- Tracks from a platform playlist kept jumping to another platform's source (Soda Music playlists playing via QQ Music): the original platform is now always tried first and exhausted (retry, same-name fallback inside that platform) before any other source is considered; only when the original platform truly has no playable version does it fall back, with a toast naming the source used.
+
+- QQ Music membership badge never showed: the profile path returned before any membership query and the parser guessed field names. It now queries VipLogin vip_login_base and maps svip/HugeVip/vip + level to SVIP/豪华绿钻/绿钻， logging the flag values.
+- QQ Music listening duration never counted: the old imusic_tj payload was an invented web shape and HTTP 200 was taken as success. It now sends the Android listening pipeline (stat6, cmd=1, timekey, session uid/sid, vkey) and only a code==0 body counts; count and duration stages no longer block each other.
+- Soda Music tracks could still jump to QQ Music on any failure: cross-platform fallback is now gated on the original platform confirming no corresponding version, platform tracks no longer enter the unblock chain (QQ first), a manual source pin is cleared on a new queue, and fallback keeps the original track identity.
+
+### Improved
+
+- Landscape Cover Flow no longer shows the mini player bar at the bottom (it covered the covers); portrait and other pages keep it. Liked Songs and Library in landscape now drop the whole bottom row too, and the 网易云音乐/QQ音乐/汽水音乐 switcher moves to the top navigation bar in landscape so it stays tappable above the covers.
+- The mini-player idle auto-collapse setting and behaviour are removed; the bar stays in its full form.
+- Removed the stray checkmark beside 网易云音乐 in Playback Source Order and the duplicated chevrons on the Feedback Bug / Support rows in Settings.
+- Existing-playlist rows in Add Songs now show each playlist's real cover instead of a generic icon (icon only when a playlist has no cover); the doubled bottom separator line in My Playlists and platform playlist lists is removed.
+- Listening Report no longer mixes Chinese into other languages: period names, platform names, durations and share-card labels now follow the in-app language instead of the system language.
+
+---
+
+### 新增
+
+- 三个平台都可同时登录多个账号（网易云音乐/QQ音乐/汽水音乐）：再登录一个账号是新增、不会把原来的挤下去；账号切换列表显示全部账号，点哪个哪个成为该平台当前登录，删一个不影响其他账号。
+- 汽水音乐头像可自定义（账号切换列表长按汽水音乐行→更换汽水头像；名字不自定义），服务器头像信封 url_avatar 也能解析，不再默认音符。
+- 播放页菜单新增「播放页模式」子菜单（四种模式全列、当前打勾），与设置→外观共用同一设置，切换即时生效。
+- QQ音乐和汽水音乐歌单（包括我喜欢的音乐）也加上「在歌单内查找」：右上角改为网易云同款三个点菜单，第一项在歌单内查找，原来的「导入到本地歌单」放进菜单里。
+
+### 修复
+
+- 反馈 Bug 与支付宝红包口令提交后邮箱收不到：请求补 Referer、关验证码、改走 ajax 端点，且只有响应 JSON 成功才算提交成功，失败显示服务端原因，不再假成功。首次真提交仍需作者在邮箱点一次激活。
+- 抖音扫码扫了没反应：抖音通道状态轮询被风控（4031），改先走轮询正常的番茄通道，被拦自动换通道重新出码；风控/失败提示改醒目红字，轮询出错记日志并显示，不再静默重试。
+- 抖音收藏的音乐有些无法播放：那是抖音侧原声/剪辑、汽水音乐曲库没有。现保留 media_type 并按真实类型取链，失败先在汽水音乐内搜同名版本兜底，实在没有明确提示无对应版本。
+- 平台歌单的歌老跳到别的平台音源（汽水音乐歌单跳 QQ音乐）：现一律原平台优先并坚持到底（重试、原平台内同名兜底），原平台实在没有能播的版本才兜底其他源，并弹窗说明用了哪个音源。
+
+- QQ音乐会员标识不显示：资料路径提前返回、从没查会员接口且字段是猜的。现补查 VipLogin vip_login_base，按 svip/HugeVip/vip+等级映射 SVIP/豪华绿钻/绿钻，并打日志标志值。
+- QQ音乐听歌时长不计：旧 imusic_tj 是自创网页形状且 HTTP 200 就当成功。现改 Android 听歌流水（stat6、cmd=1、timekey、session uid/sid、vkey），只有包体 code==0 才算成功；次数与时长两阶段互不阻挡。
+- 汽水音乐的歌失败仍可能跳 QQ音乐：跨平台兜底现只在原平台确认无对应版本时才允许，平台曲目不再进解灰链（QQ 第一），手动钉选新队列清除，兜底保持原曲身份。
+
+### 改进
+
+- 横屏封面流底部不再显示播放条（太挡封面）；竖屏和其他页面保留。「我喜欢」和资料库横屏同样删掉底下整排，网易云音乐/QQ音乐/汽水音乐切换条横屏挪到顶部导航栏，点击切换不被封面挡住。
+- 删除播放条闲置自动收起设置与功能，播放条恢复常显全形。
+- 删除播放源顺序里网易云音乐旁多余的勾，以及设置里反馈 Bug / 支持赞赏两行重复的箭头。
+- 添加歌曲页「已有歌单」每行改为显示歌单真实封面，不再是通用图标（没封面才回退图标）；「我的歌单」和平台歌单列表最下面多余的第二根横线删掉。
+- 听歌报告翻译补全：周期名、平台名、时长和分享卡标签改跟随应用内语言，不再英文界面里混中文。
+
 ## iOS 0.1.7-Beta17 - 2026-12-25
 
 ### Added

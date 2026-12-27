@@ -38,16 +38,98 @@ final class PluginManager: ObservableObject {
     @Published private(set) var plugins: [InstalledPlugin] = []
 
     private let directory: URL
+    /// Tests inject a temp directory; only the real
+    /// registry syncs 查看音源 order into Settings.
+    private let isDefaultDirectory: Bool
     private var indexURL: URL { directory.appendingPathComponent("index.json") }
 
     init(directory: URL? = nil) {
+        let isDefaultDirectory = directory == nil
         let directory = directory
             ?? KitePaths.applicationSupport.appendingPathComponent("Plugins", isDirectory: true)
         self.directory = directory
+        self.isDefaultDirectory = isDefaultDirectory
         self.plugins = Self.loadIndex(
             from: directory.appendingPathComponent("index.json"))
             .filter { FileManager.default.fileExists(
                 atPath: directory.appendingPathComponent($0.fileName).path) }
+        // Beta26: seed the bundled lx sources once (default
+        // directory only, so tests with a temp directory stay clean).
+        if isDefaultDirectory {
+            removeRetiredBundledAudioSources()
+            seedBundledAudioSourcesIfNeeded()
+            enableBundledAudioSourcesOnce()
+            // Beta32: plugins imported before the
+            // 查看音源 sync existed join the list now.
+            syncAudioSourceOrder()
+        }
+    }
+
+    /// Beta32 (user request): every installed plugin
+    /// source — bundled or user-imported — shows up in
+    /// 设置 → 查看音源 with its own switch and a place
+    /// in the sort order. Called after install/remove
+    /// and once at launch; passes this manager's own
+    /// list so Settings never reaches back into a
+    /// half-initialized `PluginManager.shared`.
+    private func syncAudioSourceOrder() {
+        guard isDefaultDirectory else { return }
+        SettingsManager.shared.syncAudioSourceOrder(
+            pluginIDs: plugins
+                .filter {
+                    $0.manifest.capabilities
+                        .contains(.audioSource)
+                }
+                .map(\.id))
+    }
+
+    /// Beta32 (user request): 洛雪独家音源 / 独家音源V5 threw
+    /// TypeError on load, so they are deleted, not just unseeded.
+    /// Existing installs already have them on disk and enabled;
+    /// purge those copies (script file + index entry) on launch.
+    /// Their audio-source-order tokens are unknown to
+    /// SettingsManager's normalization now and drop out there.
+    /// 2026-12-27 (user request): the original six bundled
+    /// sources are retired the same way, replaced by Dialen /
+    /// 1010 / 七零喵星海聚合.
+    private func removeRetiredBundledAudioSources() {
+        for id in ["bundled-luoxue-dujia", "bundled-dujia-v5",
+                   "bundled-quandouyao", "bundled-xinglan",
+                   "bundled-xinghai", "bundled-nianxin",
+                   "bundled-molan", "bundled-changqing"] {
+            remove(pluginID: id)
+        }
+    }
+
+    private func seedBundledAudioSourcesIfNeeded() {
+        // New key for the 2026-12-27 three-source set so
+        // existing installs (seeded with the old six) seed
+        // the replacements once; manual removal afterwards
+        // does not resurrect them.
+        let key = "settings.bundledAudioSourcesSeeded20261227"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        for entry in BundledAudioSources.all
+        where plugin(id: entry.id) == nil {
+            guard let script = entry.script else { continue }
+            _ = try? install(script: script, idOverride: entry.id,
+                             nameOverride: entry.name)
+        }
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    /// Beta28 (user request): bundled plugin sources default
+    /// ON, manual off afterwards. One-time migration so an
+    /// existing install (seeded disabled in Beta26/27) flips
+    /// on once and later manual toggles stick. New key for
+    /// the 2026-12-27 three-source set so the replacements
+    /// also default ON once on existing installs.
+    private func enableBundledAudioSourcesOnce() {
+        let key = "settings.bundledAudioSourcesDefaultOn20261227"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        for entry in BundledAudioSources.all {
+            setEnabled(true, pluginID: entry.id)
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     var enabledPlugins: [InstalledPlugin] {
@@ -69,13 +151,17 @@ final class PluginManager: ObservableObject {
     /// and only ever executed inside `PluginRuntime`'s sandbox.
     /// Reinstalling keeps the previous enabled state.
     @discardableResult
-    func install(script: String) throws -> InstalledPlugin {
+    func install(script: String, idOverride: String? = nil,
+                 nameOverride: String? = nil) throws -> InstalledPlugin {
         guard script.utf8.count <= Self.maximumScriptBytes else {
             throw PluginError.scriptTooLarge
         }
-        guard let (manifest, origin) = PluginManifest.parse(script: script) else {
+        guard let (parsed, origin) = PluginManifest.parse(script: script) else {
             throw PluginError.missingManifest
         }
+        var manifest = parsed
+        if let idOverride { manifest.id = idOverride }
+        if let nameOverride { manifest.name = nameOverride }
         let fileName = "\(manifest.id).js"
         do {
             try FileManager.default.createDirectory(
@@ -99,6 +185,7 @@ final class PluginManager: ObservableObject {
             plugins.append(installed)
         }
         persistIndex()
+        syncAudioSourceOrder()
         PluginRuntime.shared.invalidate(pluginID: manifest.id)
         RunLogStore.shared.log(
             "插件已安装：\(manifest.name) \(manifest.version)（\(origin.displayName)）",
@@ -144,6 +231,7 @@ final class PluginManager: ObservableObject {
         try? FileManager.default.removeItem(
             at: directory.appendingPathComponent(plugin.fileName))
         persistIndex()
+        syncAudioSourceOrder()
         PluginRuntime.shared.invalidate(pluginID: pluginID)
         RunLogStore.shared.log("插件已删除：\(plugin.manifest.name)", category: "plugin")
     }

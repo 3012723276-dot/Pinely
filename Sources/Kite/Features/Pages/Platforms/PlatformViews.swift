@@ -38,57 +38,228 @@ struct PlatformTrackRow: View {
     /// In a platform's own 我喜欢 list every row is already liked
     /// there, so the heart renders filled red like NetEase's page.
     var likedHeart = false
+    /// Beta26: search rows pass their group play action so
+    /// the long-press 播放 keeps the whole group queued;
+    /// other lists fall back to playing just this track.
+    var onPlay: (() -> Void)? = nil
 
     @ObservedObject private var favorites = CrossPlatformFavoritesStore.shared
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @State private var showAddToLocalPlaylist = false
 
+    /// Beta24: playlist/favorite rows mirror NetEase's
+    /// playlist page (图2) — 48pt cover, callout title,
+    /// footnote artist, red heart before a fixed-width
+    /// duration, no platform badge, no separators (the
+    /// lists hide them). Badge stays only where platforms
+    /// mix in one list (aggregate search / artist page).
     var body: some View {
-        HStack(spacing: 10) {
-            CachedAsyncImage(url: ref.coverURL?.resizedImageURL(96), animated: false)
-                .frame(width: 44, height: 44)
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: ref.coverURL?.resizedImageURL(160), animated: false)
+                .frame(width: 48, height: 48)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small,
                                             style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(ref.title)
-                    .font(.system(size: 14))
+                    .font(.callout.weight(.medium))
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     if showsBadge { PlatformBadge(platformID: ref.platformID) }
                     Text(ref.artist)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
-            if let durationMS = ref.durationMS, durationMS > 0 {
-                Text(Self.durationText(durationMS))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
             Button {
                 favorites.toggle(ref)
             } label: {
                 Image(systemName: (likedHeart || favorites.contains(ref))
                       ? "heart.fill" : "heart")
+                    .font(.system(size: 12))
                     .foregroundStyle((likedHeart || favorites.contains(ref))
                                      ? Theme.favoriteRed : .secondary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(favorites.contains(ref) ? "取消收藏" : "收藏")
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        #if os(iOS)
-        .contextMenu {
-            Button("添加到本地歌单…") {
-                showAddToLocalPlaylist = true
+            if let durationMS = ref.durationMS, durationMS > 0 {
+                Text(Self.durationText(durationMS))
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 36, alignment: .trailing)
+            }
             }
         }
+        // Beta25: NetEase compact row is 64pt (48 cover +
+        // 6+6 padding); the lists zero their row insets so
+        // platform rows pitch the same instead of floating
+        // apart on default List insets.
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        #if os(iOS)
+        .contextMenu { contextMenuItems }
         .sheet(isPresented: $showAddToLocalPlaylist) {
             AddToLocalPlaylistSheet(track: Track(platformRef: ref))
         }
         #endif
+    }
+
+    /// Beta26: same long-press menu as NetEase search
+    /// （播放/下载/下一首播放/添加到「我喜欢」/收藏到歌单…/
+    /// 添加到本地歌单…/查看专辑/查看歌手/复制链接） for
+    /// QQ音乐/汽水音乐/插件平台/聚合 rows. 我喜欢 is the
+    /// cross-platform favorites heart already on the row;
+    /// 收藏到歌单… and 添加到本地歌单… both open the local
+    /// playlist sheet (QQ/汽水 have no verified write API
+    /// for their own playlists yet — never fake a sync).
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        Button("播放") {
+            if let onPlay { onPlay() } else {
+                player.play(tracks: [Track(platformRef: ref)],
+                            source: .none,
+                            startAt: Track(platformRef: ref),
+                            preserveTrackSources: true)
+            }
+        }
+        Button("下载") { download() }
+        Button("下一首播放") {
+            player.addToPlayNext(Track(platformRef: ref))
+        }
+        Divider()
+        Button(favorites.contains(ref)
+               ? String(localized: "从「我喜欢」中移除")
+               : String(localized: "添加到「我喜欢」")) {
+            favorites.toggle(ref)
+        }
+        Button("收藏到歌单…") { showAddToLocalPlaylist = true }
+        Button("添加到本地歌单…") { showAddToLocalPlaylist = true }
+        Divider()
+        if let albumRef {
+            Button("查看专辑") {
+                openDestination(.platformPlaylist(albumRef))
+            }
+        }
+        ForEach(artistRefs) { artist in
+            Button("查看歌手：\(artist.name)") {
+                openDestination(.platformArtist(artist))
+            }
+        }
+        if let shareURL {
+            Divider()
+            Button("复制链接") {
+                Platform.copyToPasteboard(string: shareURL)
+                ToastCenter.shared.show(
+                    String(localized: "链接已复制"))
+            }
+        }
+    }
+
+    private var albumRef: PlatformPlaylistRef? {
+        if let albumID = ref.extra?["albumID"], !albumID.isEmpty {
+            return PlatformPlaylistRef(
+                platformID: ref.platformID,
+                playlistID: "album:\(albumID)",
+                title: ref.album ?? "",
+                coverURL: ref.coverURL)
+        }
+        // 汽水 album page resolves by album name search.
+        if ref.platformID == SodaMusicClient.platformID,
+           let album = ref.album, !album.isEmpty {
+            return PlatformPlaylistRef(
+                platformID: ref.platformID,
+                playlistID: "album:\(album)", title: album,
+                coverURL: ref.coverURL)
+        }
+        return nil
+    }
+
+    private var artistRefs: [PlatformArtistRef] {
+        let names = ref.artist
+            .split(separator: "/")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let ids = (ref.extra?["artistIDs"] ?? "")
+            .split(separator: ",").map(String.init)
+        return names.prefix(3).enumerated().map { index, name in
+            PlatformArtistRef(
+                platformID: ref.platformID,
+                artistID: index < ids.count ? ids[index] : name,
+                name: name, avatarURL: nil, trackCount: nil,
+                albumCount: nil)
+        }
+    }
+
+    private var shareURL: String? {
+        if let url = ref.extra?["shareURL"], !url.isEmpty {
+            return url
+        }
+        if ref.platformID == QQMusicClient.platformID {
+            return "https://y.qq.com/n/ryqq_v2/songDetail/"
+                + ref.trackID
+        }
+        return nil
+    }
+
+    /// Beta26 platform download: resolve the stream the
+    /// same way playback does, save it into local music.
+    private func download() {
+        let ref = ref
+        Task {
+            do {
+                let url: URL
+                if ref.platformID == QQMusicClient.platformID {
+                    url = try await QQMusicClient.playbackURL(
+                        ref: ref,
+                        quality: SettingsManager.shared
+                            .audioQuality.rawValue)
+                } else if ref.platformID
+                            == SodaMusicClient.platformID {
+                    url = try await SodaMusicClient
+                        .playbackURL(ref: ref)
+                } else if let plugin = PluginManager.shared
+                            .plugin(id: ref.platformID),
+                          plugin.isEnabled,
+                          let resolved = await PluginRuntime.shared
+                            .resolveAudioSource(
+                                plugin: plugin,
+                                track: Track(platformRef: ref),
+                                quality: SettingsManager.shared
+                                    .audioQuality) {
+                    url = resolved.url
+                } else {
+                    throw QQMusicClient.ClientError.badResponse
+                }
+                // Beta32: Soda full tracks resolve to a local
+                // decrypted file; copy it instead of downloading.
+                let ext = url.pathExtension.isEmpty
+                    ? "m4a" : url.pathExtension
+                let named = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(
+                        "\(ref.title) - \(ref.artist).\(ext)")
+                try? FileManager.default.removeItem(at: named)
+                if url.isFileURL {
+                    try FileManager.default.copyItem(
+                        at: url, to: named)
+                } else {
+                    let (temp, _) = try await URLSession.shared
+                        .download(from: url)
+                    try FileManager.default.moveItem(at: temp,
+                                                     to: named)
+                }
+                _ = try await LocalMusicStore.shared
+                    .importFiles([named])
+                ToastCenter.shared.show(
+                    String(localized: "已下载到本地音乐"))
+            } catch {
+                ToastCenter.shared.show(
+                    String(localized: "下载失败：")
+                    + error.localizedDescription)
+            }
+        }
     }
 
     static func durationText(_ durationMS: Int) -> String {
@@ -186,7 +357,7 @@ struct AggregateSearchView: View {
                         Label("去插件页安装", systemImage: "puzzlepiece.extension")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Theme.updateBlue)
+                    .tint(.blue)
                 }
             }
             Button("重试") {
@@ -246,7 +417,7 @@ struct AggregateSearchView: View {
             }
 
             if !group.nativeTracks.isEmpty {
-                TrackListView(tracks: group.nativeTracks)
+                TrackListView(tracks: group.nativeTracks, insertIntoCurrentQueueOnPlay: true)
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
             }
 
@@ -283,10 +454,12 @@ struct AggregateSearchView: View {
                     Button {
                         play(ref, in: group)
                     } label: {
-                        PlatformTrackRow(ref: ref)
+                        PlatformTrackRow(ref: ref) {
+                            play(ref, in: group)
+                        }
                     }
                     .buttonStyle(.plain)
-                    Divider().opacity(0.25).padding(.leading, 54)
+                    Divider().opacity(0.25).padding(.leading, 60)
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -342,10 +515,12 @@ struct AggregateSearchView: View {
         LazyVStack(spacing: 0) {
             ForEach(refs) { ref in
                 Button { play(ref, in: group) } label: {
-                    PlatformTrackRow(ref: ref)
+                    PlatformTrackRow(ref: ref) {
+                        play(ref, in: group)
+                    }
                 }
                 .buttonStyle(.plain)
-                Divider().opacity(0.25).padding(.leading, 54)
+                Divider().opacity(0.25).padding(.leading, 60)
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -387,10 +562,10 @@ struct AggregateSearchView: View {
     }
 
     private func play(_ ref: PlatformTrackRef, in group: PlatformResultGroup) {
-        let tracks = group.tracks.map { Track(platformRef: $0) }
-        player.play(tracks: tracks, source: .none,
-                    startAt: Track(platformRef: ref),
-                    preserveTrackSources: true)
+        // Search tap joins the current queue; it must not replace it
+        // with the search result list.
+        player.playInsertedIntoCurrentQueue(Track(platformRef: ref),
+                                            preserveTrackSources: true)
     }
 
     private func load(force: Bool = false) async {
@@ -452,6 +627,26 @@ struct PlatformPlaylistView: View {
     @State private var loadedCoverURL: String?
     @State private var isLoading = false
     @State private var errorMessage: String?
+    /// Beta18: in-playlist search, same entry point as NetEase's
+    /// liked list (ellipsis menu → 在歌单内查找）.
+    @State private var filter = ""
+    @State private var showSearch = false
+    @State private var searchFocused = false
+
+    private var filteredTracks: [PlatformTrackRef] {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard showSearch, !query.isEmpty else { return tracks }
+        return tracks.filter { ref in
+            ref.title.localizedCaseInsensitiveContains(query)
+                || ref.artist.localizedCaseInsensitiveContains(query)
+                || (ref.album?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    private var isFiltering: Bool {
+        showSearch
+            && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     init(playlist: PlatformPlaylistRef, isLikedList: Bool = false) {
         self.playlist = playlist
@@ -480,49 +675,97 @@ struct PlatformPlaylistView: View {
                 // Cover Flow, same wall as the playlist flow.
                 trackCoverFlow
             } else {
-                List {
-                    Section {
-                        playlistHeader
-                            .listRowInsets(EdgeInsets(
-                                top: 12, leading: 16,
-                                bottom: 8, trailing: 16))
-                            .listRowSeparator(.hidden)
+                VStack(spacing: 0) {
+                    if showSearch {
+                        playlistSearchBar
                     }
-                    Section {
-                        ForEach(tracks) { ref in
-                            Button {
-                                play(ref)
-                            } label: {
-                                PlatformTrackRow(ref: ref,
-                                                 likedHeart: isLikedList)
+                    List {
+                        Section {
+                            playlistHeader
+                                .listRowInsets(EdgeInsets(
+                                    top: 12, leading: 16,
+                                    bottom: 8, trailing: 16))
+                                .listRowSeparator(.hidden)
+                        }
+                        if isFiltering {
+                            Section {
+                                Text("找到 \(filteredTracks.count) 首匹配歌曲")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .listRowSeparator(.hidden)
+                                if filteredTracks.isEmpty {
+                                    EmptyStateView(
+                                        icon: "magnifyingglass",
+                                        title: "没有匹配的歌曲",
+                                        subtitle: "试试其他歌名、歌手或专辑")
+                                        .frame(minHeight: 180)
+                                        .listRowSeparator(.hidden)
+                                }
                             }
-                            .buttonStyle(.plain)
+                        }
+                        Section {
+                            ForEach(filteredTracks) { ref in
+                                Button {
+                                    play(ref)
+                                } label: {
+                                    PlatformTrackRow(
+                                        ref: ref, showsBadge: false,
+                                        likedHeart: isLikedList)
+                                }
+                                .buttonStyle(.plain)
+                                .listRowInsets(EdgeInsets(
+                                    top: 2, leading: 16,
+                                    bottom: 2, trailing: 16))
+                                .listRowSeparator(.hidden)
+                            }
+                        }
+                        Section {
+                            PlayerClearanceSpacer()
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                         }
                     }
-                    Section {
-                        PlayerClearanceSpacer()
-                            .listRowBackground(Color.clear)
-                    }
+                    .listStyle(.plain)
                 }
-                .listStyle(.plain)
             }
         }
-        .navigationTitle(isLikedList
-            ? AppLanguageBundle.localizedString("我喜欢的音乐")
-            : (title.isEmpty
-                ? AggregatePlatformService.displayName(for: playlist.platformID)
-                : title))
+        // Beta24: like NetEase's playlist page (图2) — no
+        // large title duplicating the header; the header
+        // already carries cover + name + count.
+        .navigationTitle("")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             // Synced platform playlists are read-only in Kite: view,
             // play, or copy into a local playlist — no delete entry.
+            // Beta18: NetEase-style ellipsis menu; the old import
+            // button moved inside it, search is the first item.
             if !tracks.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        importToLocalPlaylist()
+                    Menu {
+                        Button {
+                            withAnimation(AppAnimation.standard) {
+                                showSearch = true
+                            }
+                            searchFocused = true
+                        } label: {
+                            Label("在歌单内查找",
+                                  systemImage: "magnifyingglass")
+                                .foregroundStyle(.primary)
+                        }
+                        Button {
+                            importToLocalPlaylist()
+                        } label: {
+                            Label("导入到本地歌单",
+                                  systemImage: "square.and.arrow.down")
+                                .foregroundStyle(.primary)
+                        }
                     } label: {
-                        Label("导入到本地歌单",
-                              systemImage: "square.and.arrow.down")
+                        Label("更多", systemImage: "ellipsis")
+                            .foregroundStyle(.primary)
                     }
+                    .tint(.primary)
                 }
             }
         }
@@ -531,10 +774,47 @@ struct PlatformPlaylistView: View {
 
     private var showsTrackCoverFlow: Bool {
         #if os(iOS)
+        // Searching from the landscape Cover Flow drops back to
+        // the list so the search field and results are visible,
+        // same as NetEase's playlist page.
         settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !showSearch
         #else
         false
         #endif
+    }
+
+    /// Search field pinned above the list (not scrolled away with
+    /// the header), mirroring NetEase's field + 取消 row.
+    private var playlistSearchBar: some View {
+        HStack(spacing: 4) {
+            #if os(iOS)
+            PlaylistSearchField(text: $filter, isFocused: $searchFocused)
+            #else
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("搜索歌单内歌曲", text: $filter)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.primary.opacity(0.05), in: Capsule())
+            #endif
+            Button("取消") {
+                filter = ""
+                searchFocused = false
+                withAnimation(AppAnimation.standard) { showSearch = false }
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 8)
+        }
+        .frame(height: 52)
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .transition(.opacity)
     }
 
     // Kept out of the if/else chain above: Swift does not allow
@@ -688,11 +968,35 @@ struct PlatformPlaylistView: View {
 
 struct CrossPlatformFavoritesView: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var store = CrossPlatformFavoritesStore.shared
+
+    /// 跨平台收藏横屏封面流（2026-12-27）：横屏+开关开+有
+    /// 收藏整页封面墙，底栏+播放条整排删；空/竖屏保留列表。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !store.favorites.isEmpty
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         Group {
-            if store.favorites.isEmpty {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(
+                    tracks: store.favorites.map { Track(platformRef: $0) }
+                ) { index in
+                    player.play(
+                        tracks: store.favorites.map { Track(platformRef: $0) },
+                        source: .none,
+                        startAt: Track(platformRef: store.favorites[index]))
+                }
+                #endif
+            } else if store.favorites.isEmpty {
                 VStack(spacing: 12) {
                     EmptyStateView(
                         icon: "heart.circle",
@@ -721,9 +1025,15 @@ struct CrossPlatformFavoritesView: View {
                                     source: .none,
                                     startAt: Track(platformRef: ref))
                             } label: {
-                                PlatformTrackRow(ref: ref)
+                                PlatformTrackRow(
+                                    ref: ref, showsBadge: false,
+                                    likedHeart: true)
                             }
                             .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(
+                                top: 2, leading: 16,
+                                bottom: 2, trailing: 16))
+                            .listRowSeparator(.hidden)
                             .swipeActions {
                                 Button(role: .destructive) {
                                     store.remove(ref)
@@ -736,6 +1046,7 @@ struct CrossPlatformFavoritesView: View {
                     Section {
                         PlayerClearanceSpacer()
                             .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                 }
                 .listStyle(.plain)
@@ -755,9 +1066,22 @@ struct PlatformArtistView: View {
     let artist: PlatformArtistRef
 
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var tracks: [PlatformTrackRef] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+
+    /// 平台歌手主页横屏封面流（2026-12-27）：同网易云歌手页，
+    /// 横屏+开关开+有曲目整页封面墙，底栏+播放条整排删。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !tracks.isEmpty
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         Group {
@@ -773,6 +1097,14 @@ struct PlatformArtistView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.updateBlue)
                 }
+            } else if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(
+                    tracks: tracks.map { Track(platformRef: $0) }
+                ) { index in
+                    play(tracks[index])
+                }
+                #endif
             } else {
                 List {
                     Section {
@@ -793,6 +1125,7 @@ struct PlatformArtistView: View {
                     Section {
                         PlayerClearanceSpacer()
                             .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
                 }
                 .listStyle(.plain)

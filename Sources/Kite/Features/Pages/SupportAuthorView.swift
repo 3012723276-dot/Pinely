@@ -15,15 +15,39 @@ import UniformTypeIdentifiers
 enum SupportBackend {
     static let mailbox = "zzh3012723276@gmail.com"
     static let usdtAddress = "TXdSsrdn1dSqbfXipB8wwKUUtyJkyivbf3"
+    // FormSubmit rejects requests without a Referer header, so both
+    // submissions identify the project page as their origin.
+    private static let referer = "https://github.com/3012723276-dot/Pinely"
 
     enum BackendError: LocalizedError {
         case rejected(Int)
+        case rejectedMessage(String)
         var errorDescription: String? {
             switch self {
             case .rejected(let code):
                 return String(localized: "提交失败（\(code)），请稍后再试，或通过 Telegram / Email 联系作者")
+            case .rejectedMessage(let message):
+                return String(localized: "提交失败：\(message)，请稍后再试，或通过 Telegram / Email 联系作者")
             }
         }
+    }
+
+    /// FormSubmit answers HTTP 200 even when it refuses a submission
+    /// (missing Referer, captcha challenge, unactivated mailbox, …),
+    /// so the status code alone proves nothing. Only a JSON body with
+    /// `success == "true"` counts as accepted; anything else surfaces
+    /// the relay's own `message` instead of a false success.
+    private static func validate(data: Data, response: URLResponse) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if (200..<300).contains(status), object?["success"] as? String == "true" {
+            return
+        }
+        if let message = object?["message"] as? String,
+           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw BackendError.rejectedMessage(message)
+        }
+        throw BackendError.rejected(status)
     }
 
     /// Alipay red-packet code + optional note, as JSON via the ajax relay.
@@ -33,9 +57,11 @@ enum SupportBackend {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
         let payload: [String: String] = [
             "_subject": "Pinely 支付宝红包口令赞赏",
             "_template": "table",
+            "_captcha": "false",
             "支付宝红包口令": code,
             "备注": note.isEmpty ? "（无）" : note,
             "设备": DeviceInfo.modelIdentifier,
@@ -43,9 +69,8 @@ enum SupportBackend {
             "Pinely版本": DeviceInfo.appVersion,
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (_, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw BackendError.rejected(status) }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validate(data: data, response: response)
     }
 
     struct Attachment {
@@ -55,18 +80,23 @@ enum SupportBackend {
     }
 
     /// Bug report with optional screenshots / files, multipart so the
-    /// relay can attach them to the forwarded email.
+    /// relay can attach them to the forwarded email. Goes through the
+    /// ajax endpoint like the Alipay code: the plain endpoint answers
+    /// with an HTML captcha / thank-you page instead of JSON, which
+    /// both drops the submission and hides the failure.
     static func submitBugReport(fields: [(String, String)],
                                 attachments: [Attachment]) async throws {
-        let url = URL(string: "https://formsubmit.co/\(mailbox)")!
+        let url = URL(string: "https://formsubmit.co/ajax/\(mailbox)")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
         let boundary = "PinelyBoundary-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)",
                          forHTTPHeaderField: "Content-Type")
         var body = Data()
         func append(_ string: String) { body.append(Data(string.utf8)) }
-        for (name, value) in fields {
+        for (name, value) in [("_captcha", "false")] + fields {
             append("--\(boundary)\r\n")
             append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
             append("\(value)\r\n")
@@ -80,9 +110,8 @@ enum SupportBackend {
         }
         append("--\(boundary)--\r\n")
         request.httpBody = body
-        let (_, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<400).contains(status) else { throw BackendError.rejected(status) }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validate(data: data, response: response)
     }
 }
 
@@ -223,6 +252,12 @@ struct SupportAuthorView: View {
                 Spacer()
             }
             .listRowBackground(Color.clear)
+            Button {
+                saveToPhotos(imageName: imageName)
+            } label: {
+                Label("保存到相册", systemImage: "square.and.arrow.down")
+                    .frame(maxWidth: .infinity)
+            }
         } footer: {
             Text(caption)
         }
@@ -314,7 +349,7 @@ struct BugReportView: View {
             } header: {
                 Text("上传截图 / 录屏 / 文件（必传至少 1 张截图，最多 6 个）")
             } footer: {
-                Text("如果遇到闪退，请打开手机「设置」搜索「分析日志」，找到最新日期的 .ips 文件，通过上方「添加文件 / 调试包」提交。提交时将自动附带手机型号、系统版本与 Pinely 版本号（绝不包含密码、令牌或聊天隐私），用于快速定位修复。")
+                Text("如遇到无法登录或无法播放等情况，请在应用内点击「设置」找到「运行日志」，点击「分享」保存到文件后通过上方的「添加文件/调试包」提交。如果遇到闪退，请打开手机「设置」搜索「分析日志」，找到最新日期的 .ips 文件，通过上方「添加文件 / 调试包」提交。提交时将自动附带手机型号、系统版本与 Pinely 版本号（绝不包含密码、令牌或聊天隐私），用于快速定位修复。")
             }
             Section {
                 Button {

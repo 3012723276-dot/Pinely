@@ -53,11 +53,24 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 #if os(iOS)
-                NavigationLink {
-                    PlaybackSourceOrderView()
-                } label: {
-                    Label("播放源顺序", systemImage: "list.number")
+                // Beta33: 常用音乐软件 replaces 播放源顺序.
+                // Menu picker in the same shape as 语言 below
+                // (checkmark on the current choice). Display
+                // only: 我喜欢 opens on this platform and
+                // 我的歌单 shows its section first; playback
+                // order stays with 查看音源.
+                Picker("常用音乐软件",
+                       selection: $settings.commonMusicPlatform) {
+                    ForEach([PlaybackSourceID.netease, .qqmusic,
+                             .qishui]) { platform in
+                        Text(platform.commonMusicDisplayName)
+                            .tag(platform)
+                            .foregroundStyle(
+                                platform == settings.commonMusicPlatform
+                                    ? .primary : .secondary)
+                    }
                 }
+                .tint(.secondary)
                 #endif
             }
             #if os(macOS)
@@ -67,41 +80,11 @@ struct SettingsView: View {
 
             if settings.enableUnblock {
                 Section {
-                    // Order matches fallback priority: QQ音乐,
-                    // 汽水音乐, pyncmd, 酷狗/酷我音乐.
-                    // Fixed on: cannot be switched off, no lock icon.
-                    ForEach([AudioSourceID.qqmusic, .qishui, .pyncmd], id: \.self) { source in
-                        Toggle(source.displayName, isOn: .constant(true))
-                            .tint(.green)
-                            .disabled(true)
+                    NavigationLink {
+                        AudioSourcesView()
+                    } label: {
+                        Label("查看音源", systemImage: "waveform")
                     }
-                    // Kugou and Kuwo share one switch: both search
-                    // providers are enabled or disabled together.
-                    Toggle("酷狗/酷我音乐", isOn: Binding(
-                        get: {
-                            settings.enabledAudioSourceIDs.contains(.kugou)
-                                && settings.enabledAudioSourceIDs.contains(.kuwo)
-                        },
-                        set: { isEnabled in
-                            if isEnabled {
-                                settings.enabledAudioSourceIDs.insert(.kugou)
-                                settings.enabledAudioSourceIDs.insert(.kuwo)
-                            } else {
-                                settings.enabledAudioSourceIDs.remove(.kugou)
-                                settings.enabledAudioSourceIDs.remove(.kuwo)
-                            }
-                        }
-                    ))
-                    .tint(.green)
-                    Text("QQ音乐、汽水音乐与 pyncmd 音源固定开启：取链失败时依次用QQ音乐、汽水音乐、pyncmd、酷狗/酷我音乐找替代链接")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("pyncmd 是补网易云会员歌曲的：没开通网易云会员时靠它才能听会员歌，所以锁定开启、不能关")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("因版权问题，部分歌曲目前暂不支持播放，建议从云端导入")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 } header: {
                     Text("音源")
                 }
@@ -162,17 +145,6 @@ struct SettingsView: View {
                 #if os(iOS)
                 Toggle("显示会员标识", isOn: $settings.showMembershipBadge)
                     .tint(.green)
-                // Beta17: idle time before the bottom mini player
-                // collapses to the small bar by itself; 关闭 keeps
-                // it expanded until scroll-down minimises it.
-                Picker("播放条自动收起", selection: $settings.miniPlayerAutoCollapseDelay) {
-                    Text("2秒").tag(2)
-                    Text("3秒").tag(3)
-                    Text("4秒").tag(4)
-                    Text("5秒").tag(5)
-                    Text("关闭").tag(0)
-                }
-                .tint(.secondary)
                 #endif
                 Toggle("点击封面打开专辑", isOn: $settings.openAlbumOnArtworkClick)
                     .tint(.green)
@@ -300,6 +272,11 @@ struct SettingsView: View {
                 } label: {
                     Label("运行日志", systemImage: "list.bullet.rectangle")
                 }
+                NavigationLink {
+                    ChangelogView()
+                } label: {
+                    Label("更新日志", systemImage: "doc.text")
+                }
                 #endif
                 #if os(iOS)
                 Button {
@@ -311,9 +288,6 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 #endif
-                Text("网易云音乐第三方客户端 · 数据来自网易云音乐")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("联系作者") {
@@ -393,9 +367,6 @@ struct SettingsView: View {
                     HStack {
                         Text("反馈 Bug")
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
                     }
                 }
                 .buttonStyle(.plain)
@@ -405,9 +376,6 @@ struct SettingsView: View {
                     HStack {
                         Text("支持 / 赞赏")
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
                     }
                 }
                 .buttonStyle(.plain)

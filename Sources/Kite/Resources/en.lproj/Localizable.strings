@@ -951,11 +951,6 @@
 "汽水扫码" = "Soda QR";
 
 "网页登录" = "Web sign-in";
-"播放条自动收起" = "Auto-Collapse Player Bar";
-"2秒" = "2s";
-"3秒" = "3s";
-"4秒" = "4s";
-"5秒" = "5s";
 "平台同步 + 本机统计" = "Synced + on-device stats";
 "平台同步的时长按播放次数 × 歌曲长度估算；网易云音乐只显示平台同步（Pinely 播放已计入），QQ音乐和汽水音乐再加上 Pinely 本机统计，合计为两者相加，本机播放若已同步到平台可能重复计算；同步不到的平台只显示本机统计。" = "Synced listening time is estimated as plays × track length; NetEase shows synced data only (Pinely playback already counts there), while QQ Music and Soda Music also add Pinely's on-device stats — the total is the sum of both, and on-device plays that already synced may be counted twice; platforms that cannot sync show on-device stats only.";
 "平台同步 %@ · %lld 次" = "Synced %@ · %lld plays";
@@ -1019,3 +1014,73 @@
 "上传截图 / 录屏 / 文件（必传至少 1 张截图，最多 6 个）" = "Screenshots / recordings / files (at least 1 screenshot, up to 6)";
 "提交反馈" = "Submit report";
 "反馈已提交，感谢！" = "Report submitted — thank you!";
+"最新播放" = "Latest";
+
+"汽水扫码或网页登录" = "Soda QR or web sign-in";
+
+"网页端登录：在网页里完成登录后，点右上角「保存登录态」。" = "Web sign-in: finish signing in on the web page, then tap Save Login State at top right.";
+
+"平台同步的时长按播放次数 × 歌曲长度估算；网易云音乐和 QQ音乐只显示平台同步（Pinely 播放已计入），汽水音乐再加上 Pinely 本机统计，合计为两者相加，本机播放若已同步到平台可能重复计算；同步不到的平台只显示本机统计。" = "Synced duration is estimated as plays × track length; NetEase and QQ Music show platform sync only (Pinely playback already counts), Soda Music adds Pinely local statistics on top so synced local plays may double-count; platforms that cannot sync show local statistics only.";
+
+"汽水扫码：请自备两台设备，用另一台设备的抖音 App 扫码（车机授权票据，汽水音乐播放靠它）；歌单同步请再用「网页登录」补一次。" = "Soda scan: use two devices and scan with the Douyin app on the other device (car authorization ticket; Soda Music playback relies on it). Use Web Sign-In afterwards to sync playlists.";
+
+"已检测到汽水登录态，点右上角「保存登录态」。保存后同步歌单，网页登录态也会参与播放取链。" = "Soda login detected — tap Save Login State at top right. After saving, playlists sync and the web login also takes part in playback stream resolution.";
+
+"网页端登录：在网页里完成登录后，点右上角「保存登录态」。保存后同步歌单，网页登录态也会参与播放取链。" = "Web sign-in: finish signing in on the web page, then tap Save Login State at top right. After saving, playlists sync and the web login also takes part in playback stream resolution.";
+
+"查看音源" = "View Audio Sources";
+
+"退出网易云音乐账号" = "Sign out of NetEase Music";
+
+"退出网易云音乐账号？" = "Sign out of NetEase Music?";
+
+"已登录（旧车机登录，请用汽水扫码重新登录）" = "Signed in (old car login — scan again with Soda QR)";
+
+
+"扫码已确认但没拿到登录态，请刷新二维码重试" = "Scan confirmed but no session was issued; refresh the QR code and retry";
+
+"汽水要求额外安全验证，请先在汽水音乐 App 里完成验证后重试" = "Soda requires extra security verification; finish it in the Soda Music app, then retry";
+
+"编辑资料" = "Edit Profile";
+
+"更换头像" = "Change Avatar";
+
+"昵称" = "Nickname";
+
+"当前" = "Current";
+
+"抖音号 %@" = "Douyin %@";
+
+"只在本机保存和显示，不会上传到汽水音乐；「我的」里的汽水账号同步更新。" = "Saved and shown on this device only; never uploaded to Soda Music. The Soda account under Me updates too.";
+"汽水扫码：请自备两台设备，用另一台设备的汽水音乐 App 扫码（安卓机登录，播放和歌单同步都靠它）。" = "Soda scan: use two devices and scan with the Soda Music app on the other device (Android-device sign-in; playback and playlist sync rely on it).";
+
+"分享日志" = "Share Log";
+
+"长按拖动可以排序：遇到灰度歌曲时，会按这里排的顺序依次试每个音源能不能播放，排越前越先试" = "Long-press and drag to reorder: for grayed-out songs, sources are tried in this order until one can play — higher means tried sooner";
+"导入的插件音源会自动同步到这里，可以开关和排序" = "Imported plugin sources sync here automatically, where they can be switched on or off and reordered";
+
+"QQ音乐、汽水音乐与 pyncmd 音源固定开启、不能关，但可以排序；取链失败时按上面排的顺序依次找替代链接" = "QQ Music, Soda Music and pyncmd are always on and cannot be switched off, but they can be reordered; when a stream fails, alternatives are tried in the order above";
+
+"日志保存在本机，不包含密码或 Cookie；反馈问题时可分享保存到文件后附上" = "Logs stay on this device and contain no passwords or cookies; share them to Files and attach when reporting a problem";
+
+"汽水扫码：请自备两台设备，用另一台设备的汽水音乐 App 扫码（PC客户端登录，播放和歌单同步都靠它）。" = "Soda scan: use the Soda Music app on a second device to scan (PC client sign-in; playback and playlist sync rely on it).";
+
+"汽水扫码登录失败，请刷新二维码重试" = "Soda scan sign-in failed; refresh the QR code and retry";
+
+"汽水扫码登录" = "Soda QR sign-in";
+
+"头像已更换" = "Avatar updated";
+
+"扫码成功但保存登录态失败，请刷新二维码重试" = "Scanned, but saving sign-in failed. Refresh the QR code and retry";
+
+"二维码获取失败，点刷新重试" = "Failed to get the QR code; tap Refresh to retry";
+
+"长按任意账号可以编辑资料（头像和昵称），只在本机生效，不会上传到平台；「我的」里的账号同步显示。" = "Long-press any account to edit its profile (avatar and nickname). It only takes effect on this device, is never uploaded to the platform, and shows in sync under Me.";
+
+"只在本机保存和显示，不会上传到平台；「我的」里的账号同步更新。" = "Saved and shown only on this device, never uploaded to the platform; the account under Me updates in sync.";
+
+"汽水音乐只有试听片段，按灰度歌曲处理" = "Soda Music only offers a preview; treating it as a gray track";
+
+"常用音乐软件" = "Frequently Used Music App";
+"更新日志" = "Changelog";
+"查看更新日志" = "View Changelog";

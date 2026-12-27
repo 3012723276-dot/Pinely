@@ -187,12 +187,12 @@ final class SettingsManager: ObservableObject {
         static let fluidNowPlayingBackground = "settings.fluidNowPlayingBackground"
         static let coverFlowEnabled = "settings.coverFlowEnabled"
         static let showMembershipBadge = "settings.showMembershipBadge"
-        static let miniPlayerAutoCollapseDelay = "settings.miniPlayerAutoCollapseDelay"
         static let playbackSourceOrder = "settings.playbackSourceOrder"
+        static let commonMusicPlatform = "settings.commonMusicPlatform"
         static let preferredPlaybackSource = "settings.preferredPlaybackSource"
         static let enableAudioCache = "settings.enableAudioCache"
         static let enablePluginAudioSources = "settings.enablePluginAudioSources"
-        static let pluginSourcePriority = "settings.pluginSourcePriority"
+        static let audioSourceOrder = "settings.audioSourceOrder"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
@@ -344,13 +344,101 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// Where plugin sources sit after the official URL: after the
-    /// built-in unblock sources (default) or before them.
-    @Published var pluginSourcePriority: PluginSourcePriority {
+    /// Beta31: unified audio-source order for 查看音源 —
+    /// locked built-ins, plugin sources (bundled and
+    /// user-imported alike) and the combined 酷狗/酷我
+    /// row in one reorderable list. Gray tracks try
+    /// enabled sources in exactly this order. Tokens:
+    /// "builtin:<id>", "plugin:<id>", "builtin:kugouKuwo".
+    /// Beta32: importing a plugin source syncs it into
+    /// this list (see `syncAudioSourceOrder(pluginIDs:)`)
+    /// so it can be switched and sorted here too.
+    @Published var audioSourceOrder: [String] {
         didSet {
             UserDefaults.standard.set(
-                pluginSourcePriority.rawValue, forKey: Keys.pluginSourcePriority)
+                audioSourceOrder, forKey: Keys.audioSourceOrder)
         }
+    }
+
+    static var defaultAudioSourceOrder: [String] {
+        defaultAudioSourceOrder(
+            pluginIDs: BundledAudioSources.all.map(\.id))
+    }
+
+    /// Default order for a given set of installed plugin
+    /// sources (bundled first, then user-imported, in
+    /// install order): locked built-ins, plugins, and
+    /// 酷狗/酷我 last.
+    static func defaultAudioSourceOrder(
+        pluginIDs: [String]
+    ) -> [String] {
+        var seen = Set<String>()
+        let pluginTokens = pluginIDs
+            .filter { seen.insert($0).inserted }
+            .map { "plugin:\($0)" }
+        return ["builtin:qqmusic", "builtin:qishui",
+                "builtin:pyncmd"]
+            + pluginTokens
+            + ["builtin:kugouKuwo"]
+    }
+
+    /// Beta32: reconcile the saved order with the plugin
+    /// sources actually installed. A newly imported
+    /// plugin source appears in 查看音源 (before
+    /// 酷狗/酷我） ready to switch and sort; a deleted
+    /// plugin's token drops out; the user's existing
+    /// order for everything else is untouched.
+    /// `PluginManager` calls this on install/remove and
+    /// once at launch (for plugins imported before this
+    /// sync existed), passing its own plugin list so
+    /// nothing here reaches back into `PluginManager`
+    /// while it is still initializing.
+    func syncAudioSourceOrder(pluginIDs: [String]) {
+        let synced = Self.normalizedAudioSourceOrder(
+            audioSourceOrder, pluginIDs: pluginIDs)
+        if synced != audioSourceOrder {
+            audioSourceOrder = synced
+        }
+    }
+
+    /// Keeps the saved order, drops unknown tokens, and
+    /// slots any missing source back at its default place
+    /// (new plugin sources land before 酷狗/酷我）.
+    /// `pluginIDs` is every installed audio-source
+    /// plugin; it defaults to just the bundled ones for
+    /// callers that run before `PluginManager` exists.
+    /// Those early callers pass
+    /// `preserveUnknownPluginTokens` so a user-imported
+    /// plugin keeps its sorted place until
+    /// `PluginManager` launches and syncs for real
+    /// (that sync is what drops deleted plugins).
+    static func normalizedAudioSourceOrder(
+        _ raw: [String],
+        pluginIDs: [String] = BundledAudioSources.all.map(\.id),
+        preserveUnknownPluginTokens: Bool = false
+    ) -> [String] {
+        let defaults = defaultAudioSourceOrder(
+            pluginIDs: pluginIDs)
+        let known = Set(defaults)
+        var order: [String] = []
+        for token in raw
+        where (known.contains(token)
+               || (preserveUnknownPluginTokens
+                   && token.hasPrefix("plugin:")))
+            && !order.contains(token) {
+            order.append(token)
+        }
+        for token in defaults where !order.contains(token) {
+            if token == "builtin:kugouKuwo" {
+                order.append(token)
+            } else if let index = order.firstIndex(
+                of: "builtin:kugouKuwo") {
+                order.insert(token, at: index)
+            } else {
+                order.append(token)
+            }
+        }
+        return order
     }
 
     /// Floating desktop lyrics window (LyricsX-style).
@@ -485,43 +573,30 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// Beta17: seconds of no interaction with the bottom mini
-    /// player before it collapses to the small inline bar on its
-    /// own (not only on scroll down). 0 = 关闭 (never collapse);
-    /// allowed values are 0/2/3/4/5, default 5. Set in
-    /// Settings → 外观， between 显示会员标识 and 点击封面打开专辑.
-    @Published var miniPlayerAutoCollapseDelay: Int {
+    /// Beta33: 常用音乐软件 — display only. It decides which
+    /// platform 我喜欢的音乐 opens on and which platform's
+    /// section 我的歌单 shows first. It must never influence
+    /// playback/source order: gray tracks and cross-platform
+    /// fallback follow 设置 → 查看音源 (`audioSourceOrder`).
+    /// One of 网易云 / QQ音乐 / 汽水音乐 (never 插件）.
+    @Published var commonMusicPlatform: PlaybackSourceID {
         didSet {
-            let normalized = Self.normalizedMiniPlayerAutoCollapseDelay(
-                miniPlayerAutoCollapseDelay)
-            guard normalized == miniPlayerAutoCollapseDelay else {
-                miniPlayerAutoCollapseDelay = normalized
-                return
-            }
             UserDefaults.standard.set(
-                miniPlayerAutoCollapseDelay,
-                forKey: Keys.miniPlayerAutoCollapseDelay)
+                commonMusicPlatform.rawValue,
+                forKey: Keys.commonMusicPlatform)
         }
     }
 
-    static func normalizedMiniPlayerAutoCollapseDelay(_ value: Int) -> Int {
-        [0, 2, 3, 4, 5].contains(value) ? value : 5
-    }
-
-    /// Beta8: 播放源顺序 — playback prefers the first source that has
-    /// the song, walking down this order on a miss. Reorderable in
-    /// Settings → 播放 → 播放源顺序 (iOS).
-    @Published var playbackSourceOrder: [PlaybackSourceID] {
-        didSet {
-            UserDefaults.standard.set(
-                playbackSourceOrder.map(\.rawValue),
-                forKey: Keys.playbackSourceOrder)
-        }
+    /// Cross-platform playback order, derived from the
+    /// 查看音源 list the user sorts (Beta33 replaced the
+    /// deleted 播放源顺序 page with this derivation).
+    var playbackSourceOrder: [PlaybackSourceID] {
+        PlaybackSourceID.fromAudioSourceOrder(audioSourceOrder)
     }
 
     /// Beta8: source pinned by a manual switch in the player menu.
-    /// Sits ahead of `playbackSourceOrder` and persists until the
-    /// next manual switch.
+    /// Sits ahead of the 查看音源-derived order and persists until
+    /// the next manual switch.
     @Published var preferredPlaybackSource: PlaybackSourceID? {
         didSet {
             if let preferredPlaybackSource {
@@ -549,10 +624,17 @@ final class SettingsManager: ObservableObject {
         coverFlowEnabled = defaults.object(forKey: Keys.coverFlowEnabled) as? Bool ?? true
         showMembershipBadge = defaults.object(
             forKey: Keys.showMembershipBadge) as? Bool ?? false
-        miniPlayerAutoCollapseDelay = Self.normalizedMiniPlayerAutoCollapseDelay(
-            defaults.object(forKey: Keys.miniPlayerAutoCollapseDelay) as? Int ?? 5)
-        playbackSourceOrder = PlaybackSourceID.normalizedOrder(
-            defaults.stringArray(forKey: Keys.playbackSourceOrder) ?? [])
+        // Beta33 migration: 常用音乐软件 starts from the head
+        // music platform of the deleted 播放源顺序， so the
+        // 我喜欢 default tab does not jump on upgrade.
+        commonMusicPlatform = defaults.string(
+            forKey: Keys.commonMusicPlatform)
+            .flatMap(PlaybackSourceID.init(rawValue:))
+            .flatMap { $0 == .plugin ? nil : $0 }
+            ?? PlaybackSourceID.firstMusicPlatform(
+                in: PlaybackSourceID.normalizedOrder(
+                    defaults.stringArray(
+                        forKey: Keys.playbackSourceOrder) ?? []))
         preferredPlaybackSource = defaults.string(
             forKey: Keys.preferredPlaybackSource)
             .flatMap(PlaybackSourceID.init(rawValue:))
@@ -578,16 +660,37 @@ final class SettingsManager: ObservableObject {
             ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)
         verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
-        enablePluginAudioSources = defaults.object(
+        // Preserve imported-plugin tokens (and their
+        // sorted places) until PluginManager syncs.
+        audioSourceOrder = Self.normalizedAudioSourceOrder(
+            defaults.stringArray(forKey: Keys.audioSourceOrder) ?? [],
+            preserveUnknownPluginTokens: true)
+        // Beta29 fix: compute into locals and assign once. Beta28
+        // assigned, then mutated enablePluginAudioSources /
+        // enabledAudioSourceIDs before the remaining stored
+        // properties were initialized — self access during partial
+        // initialization, which Swift rejects (build error ~571).
+        var pluginSourcesOn = defaults.object(
             forKey: Keys.enablePluginAudioSources) as? Bool ?? false
-        pluginSourcePriority = defaults.string(forKey: Keys.pluginSourcePriority)
-            .flatMap(PluginSourcePriority.init) ?? .afterBuiltin
+        var sourceIDs: Set<AudioSourceID>
         if let rawSourceIDs = defaults.stringArray(forKey: Keys.unblockSources) {
-            enabledAudioSourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
+            sourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
                 .union(AudioSourceID.locked)
         } else {
-            enabledAudioSourceIDs = Set(AudioSourceID.allCases)
+            sourceIDs = Set(AudioSourceID.allCases)
         }
+        // Beta28 (user request): plugin sources and 酷狗/酷我音乐
+        // default ON, manual off afterwards. One-time flip so
+        // existing installs turn on once; later toggles stick.
+        if !defaults.bool(
+            forKey: "settings.audioSourcesDefaultOnBeta28") {
+            pluginSourcesOn = true
+            sourceIDs.formUnion([.kugou, .kuwo])
+            defaults.set(true,
+                         forKey: "settings.audioSourcesDefaultOnBeta28")
+        }
+        enablePluginAudioSources = pluginSourcesOn
+        enabledAudioSourceIDs = sourceIDs
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         #if os(macOS)

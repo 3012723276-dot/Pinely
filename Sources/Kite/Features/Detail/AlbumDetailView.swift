@@ -17,6 +17,7 @@ struct AlbumDetailView: View {
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -53,7 +54,38 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// 专辑里横屏封面流（2026-12-27）：横屏+开关开+专辑已
+    /// 加载有曲目整页封面墙，底栏+播放条整排删；离线收藏
+    /// 走 DownloadedMusicView 同样封面流。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && album != nil && !tracks.isEmpty
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder
     private var onlineContent: some View {
+        if showsCoverFlow {
+            #if os(iOS)
+            TrackCoverFlowView(tracks: tracks) { index in
+                player.play(tracks: tracks, source: .album(albumID),
+                            startAt: tracks[index],
+                            context: album.map {
+                                .album(id: albumID, name: $0.name)
+                            })
+            }
+            .detailArtworkBackground(coverURLString: album?.picUrl)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        } else {
+            listContent
+        }
+    }
+
+    private var listContent: some View {
         TrackListScrollView(trackIDs: tracks.map(\.id), spacing: isCompact ? 16 : 20) {
             if let album {
                 if isCompact {

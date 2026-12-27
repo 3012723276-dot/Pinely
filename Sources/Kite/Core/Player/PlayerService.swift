@@ -461,6 +461,38 @@ final class PlayerService: ObservableObject {
         startPlaying(activeQueue[currentIndex])
     }
 
+
+    /// Search tap: join the current queue and play now, instead of
+    /// replacing the queue with the search result list.
+    func playInsertedIntoCurrentQueue(_ track: Track,
+                                      preserveTrackSources: Bool = false) {
+        _ = preserveTrackSources
+        guard !activeQueue.isEmpty, currentIndex >= 0 else {
+            play(tracks: [track], source: .none)
+            return
+        }
+        isFMMode = false
+        if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
+            currentIndex = idx
+            startPlaying(activeQueue[idx])
+            return
+        }
+        playNextList.removeAll { $0.id == track.id }
+        let insertAt = min(currentIndex + 1, activeQueue.count)
+        switch queueOrder {
+        case .listed:
+            queue.insert(track, at: insertAt)
+        case .shuffled:
+            shuffledQueue.insert(track, at: insertAt)
+            queue.append(track)
+        case .autoMix:
+            autoMixQueue.insert(track, at: insertAt)
+            queue.append(track)
+        }
+        currentIndex = insertAt
+        startPlaying(track)
+    }
+
     func playTrack(_ track: Track) {
         if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
@@ -1033,10 +1065,23 @@ final class PlayerService: ObservableObject {
         // #104 made the source list configurable; resolve through the enabled
         // sources (single-shot here, so nothing is excluded).
         if url == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
+            let ordered = SettingsManager.shared.audioSourceOrder
+                .flatMap { token -> [AudioSourceID] in
+                    if token == "builtin:kugouKuwo" {
+                        return [.kugou, .kuwo]
+                    }
+                    if token.hasPrefix("builtin:"),
+                       let id = AudioSourceID(rawValue: String(
+                        token.dropFirst("builtin:".count))) {
+                        return [id]
+                    }
+                    return []
+                }
             let resolution = await UnblockService.resolve(
                 track,
                 enabledSources: SettingsManager.shared.enabledAudioSourceIDs,
-                excluding: []
+                excluding: [],
+                orderedSources: ordered
             )
             if let unblocked = resolution.source {
                 url = unblocked.url

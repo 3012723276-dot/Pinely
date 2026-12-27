@@ -227,44 +227,6 @@ struct InstalledPlugin: Codable, Identifiable, Hashable {
     var id: String { manifest.id }
 }
 
-/// Where plugin audio sources sit in the gray-track resolution chain.
-/// The official NetEase URL always comes first; this only orders the
-/// fallbacks after it.
-enum PluginSourcePriority: String, Codable, CaseIterable, Identifiable {
-    /// 官方 → 内置解灰 → 插件音源 (default).
-    case afterBuiltin
-    /// 官方 → 插件音源 → 内置解灰.
-    case beforeBuiltin
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .afterBuiltin: return String(localized: "内置音源优先")
-        case .beforeBuiltin: return String(localized: "插件音源优先")
-        }
-    }
-
-    /// Pure ordering used by the resolver and covered by tests: given the
-    /// steps that are actually available, return them in attempt order.
-    static func attemptOrder(priority: PluginSourcePriority,
-                             builtinAvailable: Bool,
-                             pluginAvailable: Bool) -> [AudioSourceStep] {
-        switch (builtinAvailable, pluginAvailable) {
-        case (false, false): return []
-        case (true, false): return [.builtin]
-        case (false, true): return [.plugin]
-        case (true, true):
-            return priority == .beforeBuiltin ? [.plugin, .builtin] : [.builtin, .plugin]
-        }
-    }
-}
-
-enum AudioSourceStep: Equatable {
-    case builtin
-    case plugin
-}
-
 /// A stream URL a plugin resolved for a track.
 struct PluginResolvedSource: Equatable {
     let pluginID: String
@@ -518,21 +480,31 @@ struct PlatformLyricsRequest: Codable, Hashable {
 }
 
 struct PlatformLyricsResult: Codable, Hashable {
-    /// LRC (or plain) lyric text; word-by-word formats stay opaque for now.
+    /// LRC lyric text.
     var lyric: String
     var translation: String?
+    /// Word-by-word timing in NetEase `yrc` shape
+    /// (`[startMs,durMs](wStartMs,wDurMs,0)word…`), when the
+    /// owning platform ships it (Beta36: 汽水音乐). Plugins
+    /// that do not send it simply omit the field.
+    var verbatim: String?
 
-    private enum CodingKeys: String, CodingKey { case lyric, translation }
+    private enum CodingKeys: String, CodingKey {
+        case lyric, translation, verbatim
+    }
 
-    init(lyric: String, translation: String? = nil) {
+    init(lyric: String, translation: String? = nil,
+         verbatim: String? = nil) {
         self.lyric = lyric
         self.translation = translation
+        self.verbatim = verbatim
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         lyric = (try? container.decode(String.self, forKey: .lyric)) ?? ""
         translation = try? container.decode(String.self, forKey: .translation)
+        verbatim = try? container.decode(String.self, forKey: .verbatim)
     }
 }
 

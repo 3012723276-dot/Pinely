@@ -46,6 +46,27 @@ struct AccountSwitcherTests {
             == "netease")
         #expect(AccountSwitcherLogic.resolvedCurrent(
             selectedPlatformID: nil, accounts: []) == nil)
+
+        // Beta18: tapping a QQ音乐 account persists its full id;
+        // the header must show that account, not fall back to the
+        // first (NetEase) account in the list.
+        let slots = [
+            PlatformAccountInfo(
+                platformID: "netease", accountID: "111",
+                nickname: "网易云用户", avatarURL: nil,
+                membership: nil, signature: nil),
+            PlatformAccountInfo(
+                platformID: "qqmusic", accountID: "222",
+                nickname: "QQ用户", avatarURL: nil,
+                membership: nil, signature: nil),
+        ]
+        #expect(AccountSwitcherLogic.resolvedCurrent(
+            selectedPlatformID: "qqmusic:222",
+            accounts: slots)?.nickname == "QQ用户")
+        // A bare platform ID persisted before Beta18 still works.
+        #expect(AccountSwitcherLogic.resolvedCurrent(
+            selectedPlatformID: "qqmusic",
+            accounts: slots)?.nickname == "QQ用户")
     }
 
     @Test("Deleting the displayed account falls back; others keep choice")
@@ -63,6 +84,16 @@ struct AccountSwitcherTests {
             deletedPlatformID: "netease",
             selectedPlatformID: "netease",
             remaining: []) == nil)
+        // Beta18 full account ids: deleting the displayed slot
+        // falls back; deleting another slot keeps the choice.
+        #expect(AccountSwitcherLogic.selectionAfterDeleting(
+            deletedPlatformID: "qqmusic:222",
+            selectedPlatformID: "qqmusic:222",
+            remaining: remaining) == "qqmusic")
+        #expect(AccountSwitcherLogic.selectionAfterDeleting(
+            deletedPlatformID: "qqmusic:333",
+            selectedPlatformID: "qqmusic:222",
+            remaining: remaining) == "qqmusic:222")
     }
 
     @Test("NetEase membership payload: SVIP level, vinyl, expired")
@@ -91,7 +122,7 @@ struct AccountSwitcherTests {
         #expect(NeteaseAPI.parseVipMembership(Data("{}".utf8)) == nil)
     }
 
-    @Test("QQ profile payload: nickname, avatar, green diamond level")
+    @Test("QQ profile payload: nickname and avatar; membership comes from vip_login_base")
     func qqProfileParsing() {
         let payload = """
         {"code":0,"data":{"creator":{"nick":"小明",
@@ -102,8 +133,10 @@ struct AccountSwitcherTests {
             Data(payload.utf8), uin: "12345")
         #expect(info?.nickname == "小明")
         #expect(info?.avatarURL == "https://example.com/a.jpg")
-        #expect(info?.membership?.kind == .qqGreenDiamond)
-        #expect(info?.membership?.level == 6)
+        // Guessed vip spellings in the profile payload are not
+        // read anymore; accountProfile merges the badge from
+        // vip_login_base (see Beta15Tests).
+        #expect(info?.membership == nil)
 
         // A generic user level is not a green-diamond level.
         let plain = """
@@ -129,5 +162,43 @@ struct AccountSwitcherTests {
 
         #expect(SodaMusicClient.parseAccountProfile(
             Data(#"{"data":{}}"#.utf8)) == nil)
+    }
+
+    @Test("Beta18 multi-account: same platform, distinct slots")
+    func multiAccountSlots() {
+        let a = PlatformAccountInfo(
+            platformID: "qishui", accountID: "111",
+            nickname: "A", avatarURL: nil, membership: nil,
+            signature: nil)
+        let b = PlatformAccountInfo(
+            platformID: "qishui", accountID: "222",
+            nickname: "B", avatarURL: nil, membership: nil,
+            signature: nil)
+        #expect(a.id != b.id)
+        #expect(AccountSwitcherLogic.resolvedCurrent(
+            selectedPlatformID: b.id,
+            accounts: [a, b])?.nickname == "B")
+        // 汽水 identity comes from uid_tt, stable across sessions.
+        #expect(PlatformAccountStore.qishuiAccountID(
+            "sessionid=x; uid_tt=111") == "111")
+        #expect(PlatformAccountStore.qishuiAccountID(
+            "sessionid=y; uid_tt=222") == "222")
+    }
+
+    @Test("Beta29 handles: QQ号 from uin, 抖音号 from profile, no fabrication")
+    func accountHandles() {
+        #expect(PlatformAccountProfileStore.qqHandle("3012723276")
+            .map { $0.contains("3012723276") } == true)
+        #expect(PlatformAccountProfileStore.qqHandle("a1b2c3") == nil)
+        let payload = """
+        {"data":{"user":{"nickname":"汽水用户","unique_id":"kite_01"}}}
+        """
+        let info = SodaMusicClient.parseAccountProfile(Data(payload.utf8))
+        #expect(info?.accountHandle?.contains("kite_01") == true)
+        // Old cached profiles without accountHandle still decode.
+        let legacy = #"{"platformID":"qqmusic","nickname":"A"}"#
+        let decoded = try? JSONDecoder().decode(
+            PlatformAccountInfo.self, from: Data(legacy.utf8))
+        #expect(decoded?.accountHandle == nil)
     }
 }

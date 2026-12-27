@@ -8,10 +8,46 @@ struct DailySongsView: View {
 
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// 每日推荐横屏封面流（2026-12-27 用户定）：横屏 + 设置
+    /// 「横屏封面流」开 + 有曲目时整页换封面墙，点侧封面居中、
+    /// 点居中封面播放该曲；底栏+播放条由
+    /// IOSMainWindow.hidesTabBarForLandscapeCoverFlow 整排删掉。
+    /// 竖屏/开关关/加载中/出错/空列表保留原列表。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !isLoading && errorMessage == nil && !tracks.isEmpty
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
+        Group {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(tracks: tracks) { index in
+                    player.play(tracks: tracks, source: .daily,
+                                startAt: tracks[index], context: .daily)
+                }
+                #endif
+            } else {
+                listContent
+            }
+        }
+        .navigationTitle(AppLanguageBundle.localizedString("每日推荐"))
+        .task {
+            if tracks.isEmpty {
+                await load()
+            }
+        }
+    }
+
+    private var listContent: some View {
         let displayed = isLoading || errorMessage != nil ? [] : tracks
-        TrackListScrollView(trackIDs: displayed.map(\.id)) {
+        return TrackListScrollView(trackIDs: displayed.map(\.id)) {
             VStack(alignment: .leading, spacing: 20) {
                 header
                     .padding(.horizontal, Theme.Layout.contentInset)
@@ -41,12 +77,6 @@ struct DailySongsView: View {
             .padding(.horizontal, Theme.Layout.contentInset - 10)
         } footer: {
             PlayerClearanceSpacer()
-        }
-        .navigationTitle(AppLanguageBundle.localizedString("每日推荐"))
-        .task {
-            if tracks.isEmpty {
-                await load()
-            }
         }
     }
 

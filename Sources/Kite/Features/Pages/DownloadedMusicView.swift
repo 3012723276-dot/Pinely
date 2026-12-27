@@ -8,6 +8,7 @@ struct DownloadedMusicView: View {
     @ObservedObject private var downloads = DownloadManager.shared
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var isSelecting = false
     @State private var selectedIDs: Set<Int> = []
     @State private var confirmRemoval = false
@@ -19,10 +20,68 @@ struct DownloadedMusicView: View {
     private var tracks: [Track] { downloads.downloadedSongs(in: collectionID) }
     private var pendingCount: Int { downloads.pendingJobs.count }
 
+    /// 已下载横屏封面流（2026-12-27）：横屏+开关开+已就绪
+    /// +有歌曲+非多选时整页封面墙，底栏+播放条整排删；
+    /// 多选/空/竖屏保留列表。专辑离线收藏页同走这里。
+    private var showsCoverFlow: Bool {
+        #if os(iOS)
+        settings.coverFlowEnabled && verticalSizeClass == .compact
+            && downloads.isReady && !isSelecting && !tracks.isEmpty
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
+        Group {
+            if showsCoverFlow {
+                #if os(iOS)
+                TrackCoverFlowView(tracks: tracks) { index in
+                    player.play(tracks: tracks, source: .none,
+                                startAt: tracks[index],
+                                preserveTrackSources: true)
+                }
+                #endif
+            } else {
+                listContent
+            }
+        }
+        .background(Platform.windowBackgroundColor)
+        .navigationTitle(collection?.name ?? AppLanguageBundle.localizedString("已下载"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(collectionID == nil ? .large : .inline)
+        #endif
+        .task { await downloads.start(); await downloads.refreshLibrary() }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(isSelecting ? AppLanguageBundle.localizedString("完成") : AppLanguageBundle.localizedString("选择")) {
+                    selectedIDs = []
+                    isSelecting.toggle()
+                }
+                .disabled(isRemoving || (!isSelecting && tracks.isEmpty))
+                .accessibilityIdentifier("select-downloads")
+            }
+        }
+        .onChange(of: tracks.map(\.id)) { ids in
+            selectedIDs.formIntersection(ids)
+            if ids.isEmpty { isSelecting = false }
+        }
+        .onChange(of: downloads.accountScope) { _ in
+            selectedIDs = []
+            isSelecting = false
+            confirmRemoval = false
+            pendingRemoval = []
+        }
+        .alert("移除所选的 \(pendingRemoval.count) 首下载？", isPresented: $confirmRemoval) {
+            Button("移除下载", role: .destructive) { removeSelection() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("歌曲仍会保留在歌单中。") }
+    }
+
+    private var listContent: some View {
         let displayed = tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
-        TrackListScrollView(trackIDs: visible.map(\.id), spacing: 16) {
+        return TrackListScrollView(trackIDs: visible.map(\.id), spacing: 16) {
             VStack(alignment: .leading, spacing: 16) {
                 if isSelecting { selectionHeader(tracks: displayed) } else { header(tracks: displayed) }
 
@@ -45,39 +104,6 @@ struct DownloadedMusicView: View {
         } footer: {
             PlayerClearanceSpacer()
         }
-        // NavigationStack keeps its previous page behind this destination.
-        // Give the music page a surface so transparent scroll content cannot
-        // show the previous list through a saved-collection page.
-        .background(Platform.windowBackgroundColor)
-        .navigationTitle(collection?.name ?? AppLanguageBundle.localizedString("已下载"))
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(collectionID == nil ? .large : .inline)
-        #endif
-        .task { await downloads.start(); await downloads.refreshLibrary() }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(isSelecting ? AppLanguageBundle.localizedString("完成") : AppLanguageBundle.localizedString("选择")) {
-                    selectedIDs = []
-                    isSelecting.toggle()
-                }
-                .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
-                .accessibilityIdentifier("select-downloads")
-            }
-        }
-        .onChange(of: displayed.map(\.id)) { ids in
-            selectedIDs.formIntersection(ids)
-            if ids.isEmpty { isSelecting = false }
-        }
-        .onChange(of: downloads.accountScope) { _ in
-            selectedIDs = []
-            isSelecting = false
-            confirmRemoval = false
-            pendingRemoval = []
-        }
-        .alert("移除所选的 \(pendingRemoval.count) 首下载？", isPresented: $confirmRemoval) {
-            Button("移除下载", role: .destructive) { removeSelection() }
-            Button("取消", role: .cancel) {}
-        } message: { Text("歌曲仍会保留在歌单中。") }
     }
 
     private func selectionHeader(tracks: [Track]) -> some View {

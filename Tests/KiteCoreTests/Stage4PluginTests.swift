@@ -114,25 +114,7 @@ struct Stage4PluginTests {
         }
     }
 
-    // MARK: - Priority and quality mapping
-
-    @Test func attemptOrderRespectsPriority() {
-        #expect(PluginSourcePriority.attemptOrder(
-            priority: .afterBuiltin, builtinAvailable: true, pluginAvailable: true)
-            == [.builtin, .plugin])
-        #expect(PluginSourcePriority.attemptOrder(
-            priority: .beforeBuiltin, builtinAvailable: true, pluginAvailable: true)
-            == [.plugin, .builtin])
-        #expect(PluginSourcePriority.attemptOrder(
-            priority: .afterBuiltin, builtinAvailable: false, pluginAvailable: true)
-            == [.plugin])
-        #expect(PluginSourcePriority.attemptOrder(
-            priority: .beforeBuiltin, builtinAvailable: true, pluginAvailable: false)
-            == [.builtin])
-        #expect(PluginSourcePriority.attemptOrder(
-            priority: .afterBuiltin, builtinAvailable: false, pluginAvailable: false)
-            .isEmpty)
-    }
+    // MARK: - Quality mapping
 
     @Test func lxQualityMapping() {
         #expect(LXQuality.lxQuality(for: .standard) == "128k")
@@ -216,5 +198,22 @@ struct Stage4PluginTests {
             plugin: plugin, track: demoTrack(), quality: .standard, script: script)
         #expect(resolved == nil)
         PluginRuntime.shared.invalidate(pluginID: plugin.id)
+    }
+
+    @Test func bundledAudioSourcesDecodeAndParse() {
+        // Beta32: 洛雪独家音源 / 独家音源V5 deleted (TypeError
+        // on load). 2026-12-27: original six replaced by
+        // Dialen / 1010 / 七零喵星海聚合； three remain.
+        #expect(BundledAudioSources.all.count == 3)
+        #expect(Set(BundledAudioSources.all.map(\.id)).count == 3)
+        #expect(!BundledAudioSources.all.contains {
+            $0.id == "bundled-luoxue-dujia" || $0.id == "bundled-dujia-v5"
+        })
+        for entry in BundledAudioSources.all {
+            let script = entry.script
+            #expect(script != nil)
+            #expect(PluginManifest.parse(script: script ?? "")?.origin
+                    == .lxCustomSource)
+        }
     }
 }

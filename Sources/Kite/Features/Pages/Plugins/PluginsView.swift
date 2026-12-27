@@ -23,13 +23,7 @@ struct PluginsView: View {
             Section {
                 Toggle("启用插件音源", isOn: $settings.enablePluginAudioSources)
                     .tint(.green)
-                Picker("音源优先级", selection: $settings.pluginSourcePriority) {
-                    ForEach(PluginSourcePriority.allCases) { priority in
-                        Text(priority.displayName).tag(priority)
-                    }
-                }
-                .tint(.secondary)
-                Text("官方音源始终优先；灰色歌曲再按此顺序尝试内置音源与已启用的插件音源。插件脚本在沙箱中运行，只能通过受限的 HTTPS 请求联网，无法访问账号凭据与本地文件。")
+                Text("官方音源始终优先；灰色歌曲再按设置「查看音源」里的排序依次尝试各音源。插件脚本在沙箱中运行，只能通过受限的 HTTPS 请求联网，无法访问账号凭据与本地文件。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } header: {
