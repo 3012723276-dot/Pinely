@@ -1,4 +1,140 @@
 import SwiftUI
+#if os(iOS)
+import PhotosUI
+#endif
+
+/// 「我喜欢的音乐」自定义封面（网易云/QQ/汽水各一份）：
+/// 长按封面编辑，只存本机 Application Support/LikedCovers，
+/// 不上传任何平台；删掉文件即恢复平台默认封面。
+@MainActor
+final class LikedCoverStore: ObservableObject {
+    static let shared = LikedCoverStore()
+    @Published private(set) var covers: [String: Data] = [:]
+
+    private static let platformIDs = ["netease", "qqmusic", "qishui", "douyin"]
+    private static var directory: URL {
+        KitePaths.applicationSupport
+            .appendingPathComponent("LikedCovers", isDirectory: true)
+    }
+    private static func fileURL(for platformID: String) -> URL {
+        directory.appendingPathComponent("\(platformID)-liked.jpg")
+    }
+
+    private init() {
+        for platformID in Self.platformIDs {
+            if let data = try? Data(contentsOf: Self.fileURL(for: platformID)) {
+                covers[platformID] = data
+            }
+        }
+    }
+
+    func setCover(_ data: Data?, for platformID: String) {
+        let url = Self.fileURL(for: platformID)
+        if let data {
+            try? FileManager.default.createDirectory(
+                at: Self.directory, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+            covers[platformID] = data
+        } else {
+            try? FileManager.default.removeItem(at: url)
+            covers[platformID] = nil
+        }
+    }
+}
+
+/// 长按封面 → 编辑封面 / 恢复默认封面（仅「我喜欢的音乐」）。
+private struct LikedCoverEditorModifier: ViewModifier {
+    let platformID: String
+    let enabled: Bool
+    @ObservedObject private var store = LikedCoverStore.shared
+    #if os(iOS)
+    @State private var showPicker = false
+    @State private var photoItem: PhotosPickerItem?
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled {
+            content
+                .contextMenu {
+                    Button {
+                        showPicker = true
+                    } label: {
+                        Label("编辑封面", systemImage: "photo")
+                    }
+                    if store.covers[platformID] != nil {
+                        Button(role: .destructive) {
+                            store.setCover(nil, for: platformID)
+                        } label: {
+                            Label("恢复默认封面",
+                                  systemImage: "arrow.uturn.backward")
+                        }
+                    }
+                }
+                .photosPicker(isPresented: $showPicker,
+                              selection: $photoItem, matching: .images)
+                .onChange(of: photoItem) { item in
+                    guard let item else { return }
+                    Task {
+                        if let data = try? await item.loadTransferable(
+                            type: Data.self) {
+                            store.setCover(
+                                LocalPlaylistEditorSheet.downscaledJPEG(data)
+                                    ?? data,
+                                for: platformID)
+                        }
+                        photoItem = nil
+                    }
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+extension View {
+    func likedCoverEditor(platformID: String,
+                          enabled: Bool) -> some View {
+        modifier(LikedCoverEditorModifier(platformID: platformID,
+                                         enabled: enabled))
+    }
+}
+
+/// 歌单头封面：「我喜欢的音乐」优先显示本机自定义封面，
+/// 没有才用平台封面；长按可编辑（只存本机）。
+struct LikedCoverArtwork: View {
+    let platformID: String
+    let enabled: Bool
+    let fallbackURL: URL?
+    var likedPlaceholder = false
+    @ObservedObject private var store = LikedCoverStore.shared
+
+    var body: some View {
+        Group {
+            #if os(iOS)
+            if enabled, let data = store.covers[platformID],
+               let image = UIImage(data: data) {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else if fallbackURL == nil && likedPlaceholder {
+                ZStack {
+                    Rectangle().fill(Theme.favoriteRed.opacity(0.15))
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(Theme.favoriteRed)
+                }
+            } else {
+                CachedAsyncImage(url: fallbackURL)
+            }
+            #else
+            CachedAsyncImage(url: fallbackURL)
+            #endif
+        }
+        .likedCoverEditor(platformID: platformID, enabled: enabled)
+    }
+}
 
 
 struct PlaylistDetailView: View {
@@ -353,7 +489,10 @@ struct PlaylistDetailView: View {
     private func compactHeader(_ detail: PlaylistDetail) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
-                CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(384))
+                LikedCoverArtwork(platformID: "netease",
+                                  enabled: isLikedList,
+                                  fallbackURL: detail.coverImgUrl?
+                                      .resizedImageURL(384))
                     .frame(width: 120, height: 120)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                     .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
@@ -469,7 +608,10 @@ struct PlaylistDetailView: View {
 
     private func regularHeader(_ detail: PlaylistDetail) -> some View {
         HStack(alignment: .bottom, spacing: 24) {
-            CachedAsyncImage(url: detail.coverImgUrl?.resizedImageURL(512))
+            LikedCoverArtwork(platformID: "netease",
+                              enabled: isLikedList,
+                              fallbackURL: detail.coverImgUrl?
+                                  .resizedImageURL(512))
                 .frame(width: 200, height: 200)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                 .shadow(color: .black.opacity(0.25), radius: 16, y: 8)

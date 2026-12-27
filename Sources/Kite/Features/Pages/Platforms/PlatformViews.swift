@@ -654,6 +654,14 @@ struct PlatformPlaylistView: View {
         _title = State(initialValue: playlist.title)
     }
 
+    /// 汽水「抖音收藏」歌单同样可长按换封面（只存本机，
+    /// 与汽水「我喜欢的音乐」封面分开存）。
+    private var isDouyinFavorite: Bool {
+        playlist.platformID == SodaMusicClient.platformID
+            && (playlist.title.contains("抖音收藏")
+                || title.contains("抖音收藏"))
+    }
+
     var body: some View {
         Group {
             if isLoading && tracks.isEmpty {
@@ -840,29 +848,20 @@ struct PlatformPlaylistView: View {
     private var playlistHeader: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
-                if let cover = loadedCoverURL ?? playlist.coverURL ?? tracks.first?.coverURL {
-                    CachedAsyncImage(url: cover.resizedImageURL(384))
-                        .frame(width: 120, height: 120)
-                        .clipShape(RoundedRectangle(
-                            cornerRadius: Theme.Radius.standard,
-                            style: .continuous))
-                        .shadow(color: .black.opacity(0.2),
-                                radius: 10, y: 4)
-                } else {
-                    ZStack {
-                        RoundedRectangle(
-                            cornerRadius: Theme.Radius.standard,
-                            style: .continuous)
-                            .fill(Theme.favoriteRed.opacity(0.15))
-                        Image(systemName: isLikedList
-                              ? "heart.fill" : "music.note.list")
-                            .font(.system(size: 44))
-                            .foregroundStyle(isLikedList
-                                             ? Theme.favoriteRed
-                                             : Theme.accent)
-                    }
+                LikedCoverArtwork(
+                    platformID: isDouyinFavorite
+                        ? "douyin" : playlist.platformID,
+                    enabled: isLikedList || isDouyinFavorite,
+                    fallbackURL: (loadedCoverURL ?? playlist.coverURL
+                                  ?? tracks.first?.coverURL)?
+                        .resizedImageURL(384),
+                    likedPlaceholder: isLikedList)
                     .frame(width: 120, height: 120)
-                }
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: Theme.Radius.standard,
+                        style: .continuous))
+                    .shadow(color: .black.opacity(0.2),
+                            radius: 10, y: 4)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(isLikedList

@@ -15,6 +15,7 @@
 ·Added “View changelog” in the update prompt.
 ·Added 3 built-in audio source plugins, replacing the previous 6.
 ·Winter special edition: continuous full-screen snowfall, with its own Settings section (on by default, separate toggle for landscape Cover Flow, size/count/speed sliders).
+·Long-press the cover of Liked Songs (NetEase/QQ/Soda) and Douyin Favorites to edit its cover, stored on this device only.
 
 ### **Fixed**
 
@@ -41,6 +42,7 @@ The above is only an introduction to the general content of this update. Please 
 ·新增检测到更新时查看更新日志功能。
 ·新增 3 种内置音源插件，替换原来的 6 种。
 ·冬季特别版：界面持续满屏下雪，设置内单独一栏可开关（默认开启，横屏封面流下雪可单独开关，雪花大小/数量/速度可调节）。
+·网易云、QQ、汽水「我喜欢的音乐」和抖音收藏长按封面可编辑封面，只存本机。
 
 ### **修复**
 
