@@ -48,9 +48,9 @@ final class PlaylistContent: ObservableObject {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return orderedTracks }
         return orderedTracks.filter {
-            $0.name.localizedStandardContains(query)
-                || $0.artistNames.localizedStandardContains(query)
-                || $0.album.name.localizedStandardContains(query)
+            TrackSearchMatcher.matches(
+                query: query,
+                fields: [$0.name, $0.artistNames, $0.album.name])
         }
     }
 

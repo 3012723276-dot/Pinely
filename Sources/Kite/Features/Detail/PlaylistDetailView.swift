@@ -186,9 +186,11 @@ struct PlaylistDetailView: View {
         #endif
     }
 
+    /// 歌单内搜索（2026-12-27）：所有歌单都行，不再只限
+    /// 自己「我喜欢的音乐」；拼音首字母也能搜。
     private var supportsPlaylistSearch: Bool {
         #if os(iOS)
-        return model.detail?.specialType == 5 && isOwnPlaylist
+        return model.detail != nil
         #else
         return false
         #endif

@@ -5,11 +5,12 @@ import UIKit
 struct PlaylistSearchField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
+    var placeholder = "搜索歌单内歌曲"
 
     func makeUIView(context: Context) -> UISearchBar {
         let bar = UISearchBar()
         bar.searchBarStyle = .minimal
-        bar.placeholder = String(localized: "搜索歌单内歌曲")
+        bar.placeholder = AppLanguageBundle.localizedString(placeholder)
         bar.searchTextField.accessibilityHint = String(localized: "按歌名、歌手或专辑搜索")
         bar.searchTextField.accessibilityIdentifier = "likedSongsSearch"
         bar.autocapitalizationType = .none

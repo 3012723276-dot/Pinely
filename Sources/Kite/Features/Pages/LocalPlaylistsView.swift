@@ -801,6 +801,29 @@ struct LocalPlaylistDetailView: View {
     @State private var showEditor = false
     @State private var showAddSongs = false
     @State private var exportURL: URL?
+    /// 歌单内搜索（2026-12-27）：拼音首字母也能搜。
+    @State private var filter = ""
+    @State private var showSearch = false
+    @State private var searchFocused = false
+
+    private var isFiltering: Bool {
+        showSearch
+            && !filter.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func filteredEntries(
+        _ playlist: LocalAggregatePlaylist
+    ) -> [LocalPlaylistEntry] {
+        guard isFiltering else { return playlist.entries }
+        return playlist.entries.filter { entry in
+            TrackSearchMatcher.matches(
+                query: filter,
+                fields: [entry.track.name,
+                         entry.track.artistNames,
+                         entry.track.album.name])
+        }
+    }
 
     private var playlist: LocalAggregatePlaylist? { store.playlist(id: playlistID) }
 
@@ -808,6 +831,7 @@ struct LocalPlaylistDetailView: View {
     /// Cover Flow as 我喜欢/平台歌单 (was still a list).
     private var showsTrackCoverFlow: Bool {
         settings.coverFlowEnabled && verticalSizeClass == .compact
+            && !showSearch
     }
 
     var body: some View {
@@ -835,6 +859,15 @@ struct LocalPlaylistDetailView: View {
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
+                            Button {
+                                withAnimation(AppAnimation.standard) {
+                                    showSearch = true
+                                }
+                                searchFocused = true
+                            } label: {
+                                Label("在歌单内查找",
+                                      systemImage: "magnifyingglass")
+                            }
                             Button {
                                 showEditor = true
                             } label: {
@@ -867,6 +900,37 @@ struct LocalPlaylistDetailView: View {
     }
 
     private func trackList(_ playlist: LocalAggregatePlaylist) -> some View {
+        VStack(spacing: 0) {
+            if showSearch {
+                HStack(spacing: 4) {
+                    #if os(iOS)
+                    PlaylistSearchField(text: $filter,
+                                        isFocused: $searchFocused)
+                    #else
+                    TextField("搜索歌单内歌曲", text: $filter)
+                        .textFieldStyle(.roundedBorder)
+                    #endif
+                    Button("取消") {
+                        filter = ""
+                        searchFocused = false
+                        withAnimation(AppAnimation.standard) {
+                            showSearch = false
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 8)
+                }
+                .frame(height: 52)
+                .padding(.horizontal, 8)
+                .padding(.top, 8)
+                .transition(.opacity)
+            }
+            entryList(playlist)
+        }
+    }
+
+    private func entryList(_ playlist: LocalAggregatePlaylist) -> some View {
+        let entries = filteredEntries(playlist)
                 List {
                     Section {
                         header(playlist)
@@ -874,17 +938,35 @@ struct LocalPlaylistDetailView: View {
                             .listRowSeparator(.hidden)
                         .settledSnow(seed: "localplaylistsview-7")
                     }
+                    if isFiltering {
+                        Section {
+                            Text("找到 \(entries.count) 首匹配歌曲")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .listRowSeparator(.hidden)
+                            if entries.isEmpty {
+                                EmptyStateView(
+                                    icon: "magnifyingglass",
+                                    title: "没有匹配的歌曲",
+                                    subtitle: "试试其他歌名、歌手或专辑")
+                                    .frame(minHeight: 180)
+                                    .listRowSeparator(.hidden)
+                            }
+                        }
+                    }
                     Section {
                         if playlist.entries.isEmpty {
                             Text("歌单里还没有歌曲，去搜索或歌单里长按歌曲添加到这里")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                        ForEach(playlist.entries) { entry in
+                        ForEach(entries) { entry in
                             Button {
-                                player.play(tracks: playlist.tracks, source: .none,
-                                            startAt: entry.track,
-                                            preserveTrackSources: true)
+                                player.play(
+                                    tracks: entries.map(\.track),
+                                    source: .none,
+                                    startAt: entry.track,
+                                    preserveTrackSources: true)
                             } label: {
                                 entryRow(entry)
                             }
@@ -893,13 +975,17 @@ struct LocalPlaylistDetailView: View {
                                 top: 2, leading: 16,
                                 bottom: 2, trailing: 16))
                             .listRowSeparator(.hidden)
+                            .moveDisabled(isFiltering)
+                            .deleteDisabled(isFiltering)
                         }
                         .onMove { offsets, destination in
+                            guard !isFiltering else { return }
                             store.moveEntries(in: playlistID,
                                               fromOffsets: offsets,
                                               toOffset: destination)
                         }
                         .onDelete { offsets in
+                            guard !isFiltering else { return }
                             for offset in offsets {
                                 store.removeEntry(playlist.entries[offset].id,
                                                   from: playlistID)
@@ -1110,9 +1196,9 @@ struct AddSongsToLocalPlaylistSheet: View {
             .trimmingCharacters(in: .whitespaces)
         guard isPlaylistSource, !keyword.isEmpty else { return tracks }
         return tracks.filter {
-            $0.name.localizedCaseInsensitiveContains(keyword)
-                || $0.artistNames
-                    .localizedCaseInsensitiveContains(keyword)
+            TrackSearchMatcher.matches(
+                query: keyword,
+                fields: [$0.name, $0.artistNames, $0.album.name])
         }
     }
 

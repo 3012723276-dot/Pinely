@@ -12,6 +12,25 @@ struct AlbumDetailView: View {
     @State private var errorMessage: String?
     @State private var showFullDescription = false
     @State private var loadGeneration = 0
+    /// 专辑内搜索（2026-12-27）：拼音首字母也能搜。
+    @State private var filter = ""
+    @State private var showSearch = false
+    @State private var searchFocused = false
+
+    private var isFiltering: Bool {
+        showSearch
+            && !filter.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var filteredTracks: [Track] {
+        guard isFiltering else { return tracks }
+        return tracks.filter {
+            TrackSearchMatcher.matches(
+                query: filter,
+                fields: [$0.name, $0.artistNames, $0.album.name])
+        }
+    }
     @ObservedObject private var downloads = DownloadManager.shared
 
     private let player = PlayerService.shared
@@ -44,6 +63,28 @@ struct AlbumDetailView: View {
             if downloads.network.connected || savedCollectionID == nil { await load() }
         }
         .toolbar {
+            #if os(iOS)
+            if album != nil, !tracks.isEmpty, !showSearch {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(AppAnimation.standard) {
+                                showSearch = true
+                            }
+                            searchFocused = true
+                        } label: {
+                            Label("在专辑内查找",
+                                  systemImage: "magnifyingglass")
+                                .foregroundStyle(.primary)
+                        }
+                    } label: {
+                        Label("更多", systemImage: "ellipsis")
+                            .foregroundStyle(.primary)
+                    }
+                    .tint(.primary)
+                }
+            }
+            #endif
             if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
@@ -60,7 +101,7 @@ struct AlbumDetailView: View {
     private var showsCoverFlow: Bool {
         #if os(iOS)
         settings.coverFlowEnabled && verticalSizeClass == .compact
-            && album != nil && !tracks.isEmpty
+            && album != nil && !tracks.isEmpty && !showSearch
         #else
         false
         #endif
@@ -86,8 +127,45 @@ struct AlbumDetailView: View {
     }
 
     private var listContent: some View {
-        TrackListScrollView(trackIDs: tracks.map(\.id), spacing: isCompact ? 16 : 20) {
-            if let album {
+        TrackListScrollView(trackIDs: filteredTracks.map(\.id), spacing: isCompact ? 16 : 20) {
+            #if os(iOS)
+            if showSearch {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 4) {
+                        PlaylistSearchField(
+                            text: $filter, isFocused: $searchFocused,
+                            placeholder: "搜索专辑内歌曲")
+                        Button("取消") {
+                            filter = ""
+                            searchFocused = false
+                            withAnimation(AppAnimation.standard) {
+                                showSearch = false
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 8)
+                    }
+                    .frame(height: 52)
+                    if isFiltering {
+                        Text("找到 \(filteredTracks.count) 首匹配歌曲")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                        if filteredTracks.isEmpty {
+                            EmptyStateView(
+                                icon: "magnifyingglass",
+                                title: "没有匹配的歌曲",
+                                subtitle: "试试其他歌名、歌手或专辑")
+                                .frame(minHeight: 180)
+                        }
+                    }
+                }
+                .padding(.horizontal, isCompact ? 8 : Theme.Layout.contentInset - 8)
+                .padding(.top, 8)
+                .transition(.opacity)
+            }
+            #endif
+            if let album, !showSearch {
                 if isCompact {
                     compactHeader(album).padding(.horizontal, 16).padding(.top, 12)
                 } else {
@@ -100,12 +178,12 @@ struct AlbumDetailView: View {
                     .frame(minHeight: 400)
             }
         } rows: { layout in
-            TrackListView(tracks: tracks, source: .album(albumID),
+            TrackListView(tracks: filteredTracks, source: .album(albumID),
                           context: album.map { .album(id: albumID, name: $0.name) }, layout: layout)
                 .padding(.horizontal, isCompact ? 6 : Theme.Layout.contentInset - 10)
         } footer: {
             VStack(alignment: .leading, spacing: isCompact ? 16 : 20) {
-                if !otherAlbums.isEmpty {
+                if !otherAlbums.isEmpty, !showSearch {
                     SectionHeader(title: "该歌手的其他专辑")
                         .padding(.horizontal, isCompact ? 16 : Theme.Layout.contentInset)
                         .padding(.top, 12)
@@ -134,7 +212,10 @@ struct AlbumDetailView: View {
         #if os(macOS)
         .navigationTitle(album?.name ?? AppLanguageBundle.localizedString("专辑"))
         #else
+        .navigationTitle(showSearch
+            ? AppLanguageBundle.localizedString("搜索专辑内歌曲") : "")
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         #endif
     }
 

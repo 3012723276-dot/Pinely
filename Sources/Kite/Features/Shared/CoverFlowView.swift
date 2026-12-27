@@ -271,17 +271,21 @@ struct CoverFlowView: View {
 }
 
 /// 封面顶积雪（冬季特别版）：稀疏小雪点停在封面顶边，不是
-/// 飘的雪全落上去——只有一小部分停留。每粒雪有自己的
-/// 「停留 → 慢慢化掉 → 空一会儿 → 新雪落下」周期，周期和
-/// 相位按封面 id 种子错开，所以任一时刻都只有一部分在化、
-/// 一部分还在，不会整排一起消失。位置/大小由种子决定，
-/// 拖动封面流时积雪跟着封面走、不乱跳。纯展示不拦触摸。
+/// 飘的雪全落上去——只有一小部分停留。积雪不预积：封面刚
+/// 出现时顶边是干净的，每粒雪等飘雪落到（各自错开的落地
+/// 延迟）才慢慢显出来，之后走「停留 → 慢慢化掉 → 空一会
+/// 儿 → 新雪落下」周期，任一时刻都只有一部分在化、一部分
+/// 还在，不会整排一起消失。位置/大小由种子决定，拖动封面
+/// 流时积雪跟着封面走、不乱跳。纯展示不拦触摸。
 private struct SettledCoverSnowView: View {
     let seed: String
     let width: CGFloat
     let sizeScale: Double
     let countScale: Double
     let animated: Bool
+
+    /// 封面出现时刻：积雪从这一刻起算落地，不预积。
+    @State private var appearedAt: Date?
 
     private struct Flake {
         let xFraction: Double   // 0–1，沿封面顶边
@@ -290,6 +294,7 @@ private struct SettledCoverSnowView: View {
         let baseAlpha: Double
         let period: Double      // 秒，一轮停留+化掉
         let phase: Double       // 秒，相位错开
+        let landingDelay: Double // 秒，飘雪落到才出现
     }
 
     private var flakes: [Flake] {
@@ -312,32 +317,41 @@ private struct SettledCoverSnowView: View {
                 diameter: 2 + next() * 2.6,
                 baseAlpha: 0.45 + next() * 0.5,
                 period: period,
-                phase: next() * period
+                phase: next() * period,
+                landingDelay: 0.5 + next() * 8.5
             )
         }
     }
 
-    /// 一粒雪在时刻 t 的透明度倍率：前段停留，中段慢慢化
-    /// 到没，空一小段，再慢慢有新雪落下补回。
-    private func meltFactor(_ flake: Flake, at t: Double) -> Double {
-        guard animated else { return 1 }
-        let u = (t + flake.phase).truncatingRemainder(dividingBy: flake.period)
+    /// 一粒雪的透明度倍率：落地延迟没到之前是 0（雪还没落
+    /// 上去，顶边干净）；到了慢慢显出来停留，中段慢慢化到
+    /// 没，空一小段，再有新雪落下补回。
+    private func meltFactor(_ flake: Flake, elapsed: Double) -> Double {
+        let sinceLanding = elapsed - flake.landingDelay
+        guard sinceLanding > 0 else { return 0 }
+        let u = sinceLanding.truncatingRemainder(dividingBy: flake.period)
             / flake.period
         switch u {
-        case ..<0.52: return 1
-        case ..<0.78: return 1 - (u - 0.52) / 0.26   // 慢慢化掉
-        case ..<0.9: return 0                        // 化没了，空着
-        default: return (u - 0.9) / 0.1              // 新雪落下
+        case ..<0.08: return u / 0.08                 // 落下显现
+        case ..<0.55: return 1                        // 停留
+        case ..<0.8: return 1 - (u - 0.55) / 0.25     // 慢慢化掉
+        default: return 0                             // 化没了，空着
         }
     }
 
     var body: some View {
+        // 减少动态效果（animated=false）时没有飘雪落下，
+        // 也就不积雪，不预积一排在那。
+        if animated {
         // 1 秒刷新一次足够：化雪是慢动作，不用逐帧。
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
+            let elapsed = appearedAt.map {
+                context.date.timeIntervalSince($0)
+            } ?? 0
             ZStack {
                 ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
-                    let alpha = flake.baseAlpha * meltFactor(flake, at: t)
+                    let alpha = flake.baseAlpha
+                        * meltFactor(flake, elapsed: elapsed)
                     if alpha > 0.01 {
                         Circle()
                             .fill(Color.white.opacity(alpha))
@@ -358,6 +372,14 @@ private struct SettledCoverSnowView: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onAppear {
+            if appearedAt == nil { appearedAt = Date() }
+        }
+        .onDisappear {
+            // 离开再回来重新等雪落，不预积。
+            appearedAt = nil
+        }
+        }
     }
 }
 

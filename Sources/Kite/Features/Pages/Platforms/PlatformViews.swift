@@ -637,9 +637,9 @@ struct PlatformPlaylistView: View {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard showSearch, !query.isEmpty else { return tracks }
         return tracks.filter { ref in
-            ref.title.localizedCaseInsensitiveContains(query)
-                || ref.artist.localizedCaseInsensitiveContains(query)
-                || (ref.album?.localizedCaseInsensitiveContains(query) ?? false)
+            TrackSearchMatcher.matches(
+                query: query,
+                fields: [ref.title, ref.artist, ref.album ?? ""])
         }
     }
 
