@@ -333,7 +333,6 @@ struct LocalPlaylistsView: View {
                     Label("创建歌单", systemImage: "plus.circle.fill")
                         .foregroundStyle(Theme.accent)
                 }
-                .settledSnow(seed: "local-playlists")
                 Button {
                     showImporter = true
                 } label: {
@@ -452,7 +451,6 @@ struct LocalPlaylistsView: View {
                               axis: .vertical)
                         .lineLimit(3...6)
                         .autocorrectionDisabled()
-                    .settledSnow(seed: "localplaylistsview-6")
                 } footer: {
                     Text("在汽水音乐里分享歌单、复制链接粘贴到这里，不用登录就能导入到本地歌单。")
                 }
@@ -504,7 +502,6 @@ struct LocalPlaylistsView: View {
         Text(text)
             .font(.subheadline)
             .foregroundStyle(.secondary)
-            .settledSnow(seed: "local-playlists-sync")
     }
 
     private func syncErrorRow(_ message: String,
@@ -937,7 +934,6 @@ struct LocalPlaylistDetailView: View {
                         header(playlist)
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
-                        .settledSnow(seed: "localplaylistsview-7")
                     }
                     if isFiltering {
                         Section {
@@ -1211,7 +1207,6 @@ struct AddSongsToLocalPlaylistSheet: View {
                         sourceRow("网易云音乐", icon: "heart.fill") {
                             await loadNeteaseLiked()
                         }
-                        .settledSnow(seed: "localplaylistsview-10")
                         sourceRow("QQ音乐", icon: "heart.fill") {
                             await loadPlatformLiked(qq: true)
                         }
@@ -1604,17 +1599,14 @@ struct LocalPlaylistEditorSheet: View {
                         }
                     }
                     .padding(.vertical, 4)
-                    .settledSnow(seed: "localplaylistsview-13")
                 }
                 Section("歌单名称") {
                     TextField("给歌单起个名字", text: $name)
-                    .settledSnow(seed: "localplaylistsview-14")
                 }
                 Section("简介") {
                     TextField("写点什么介绍这个歌单（可选）",
                               text: $intro, axis: .vertical)
                         .lineLimit(3...6)
-                    .settledSnow(seed: "localplaylistsview-15")
                 }
             }
             .navigationTitle(existing == nil ? "新建本地歌单" : "编辑歌单")
@@ -1702,7 +1694,6 @@ struct AddToLocalPlaylistSheet: View {
                         Text("还没有本地歌单，在下面新建一个")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        .settledSnow(seed: "localplaylistsview-16")
                     }
                 } else {
                     Section("添加到本地歌单") {
@@ -1740,7 +1731,6 @@ struct AddToLocalPlaylistSheet: View {
                             .disabled(newName.trimmingCharacters(
                                 in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .settledSnow(seed: "localplaylistsview-18")
                 }
             }
             .navigationTitle("添加到本地歌单")

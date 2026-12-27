@@ -34,7 +34,6 @@ struct StorageSpaceView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                .settledSnow(seed: "storagespaceview-1")
             }
 
             Section {
@@ -42,12 +41,10 @@ struct StorageSpaceView: View {
                     Text(model.snapshot.map { format($0.appBytes) } ?? "—")
                         .font(.body.weight(.semibold)).monospacedDigit()
                 }
-                .settledSnow(seed: "storagespaceview-2")
             }
 
             Section {
                 usageRow("图片缓存", icon: "photo.on.rectangle", category: .imageCache)
-                .settledSnow(seed: "storagespaceview-3")
                 Button(role: .destructive) { Task { await model.clear(.imageCache) } } label: {
                     HStack {
                         Text("清除图片缓存")
@@ -64,7 +61,6 @@ struct StorageSpaceView: View {
 
             Section {
                 usageRow("歌曲缓存", icon: "music.note", category: .musicCache)
-                .settledSnow(seed: "storagespaceview-4")
                 #if os(macOS)
                 Picker("上限", selection: $settings.audioCacheLimit) {
                     Text("512 MB").tag(Int64(512) << 20)
@@ -116,7 +112,6 @@ struct StorageSpaceView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .settledSnow(seed: "storagespaceview-5")
             } footer: {
                 if let other = model.snapshot?.otherAccountDownloads, other > 0 {
                     Text("其他账号的下载占用 \(format(other))。")
@@ -128,7 +123,6 @@ struct StorageSpaceView: View {
 
             Section {
                 usageRow("应用数据", icon: "internaldrive", category: .appData)
-                .settledSnow(seed: "storagespaceview-6")
             } footer: {
                 Text("应用、歌词、离线封面与账号资料。")
                     .font(.caption)

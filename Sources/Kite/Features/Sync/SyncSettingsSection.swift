@@ -30,7 +30,6 @@ struct SyncSettingsSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .settledSnow(seed: "syncsettingssection-1")
             if sync.enabled {
                 Toggle("登录同步", isOn: Binding(
                     get: { sync.loginEnabled },

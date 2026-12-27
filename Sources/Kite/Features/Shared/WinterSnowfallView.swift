@@ -1,16 +1,31 @@
 import SwiftUI
 #if os(iOS)
 import UIKit
+import Combine
 #endif
 
-/// 冬季特别版：持续下雪。纯展示层，不拦截触摸。
-/// iOS 走 CAEmitterLayer GPU 粒子：小细雪（小圆点、下得密一点，从顶落到底满屏），
-/// 不占主线程逐帧绘制，滑动/播放时不卡。减少动态效果时静止。
+/// 冬季特别版：持续下雪 + 卡片顶边积雪。纯展示层，不拦截触摸。
+///
+/// 积雪重做（2026-12-27，用户原话）：「从上到下雪花落下的时候
+/// 落到卡片上部分雪花就积在上面，过一段时间慢慢淡化消失，
+/// 而不是凭空出现雪花」。
+///
+/// 所以飘雪和积雪是同一批粒子、同一个模拟：雪花从屏幕顶落下，
+/// 落到某张卡片顶边时，一部分就停在那条顶边上（同一颗点、
+/// 同一大小/透明度，不换一颗凭空冒出来的），停一段时间后
+/// 慢慢淡化消失；没积住的继续往下落。卡片没出现之前顶边
+/// 干干净净，离开页面积雪清掉，回来重新等雪落下来积。
+/// 积住的雪粒画在卡片自己身上，跟着卡片滚动/移动/隐藏，
+/// 不会悬在别的页面上。
 struct WinterSnowfallView: View {
     /// 雪花大小/数量/速度倍率（设置里调，1.0 默认）。
     var size: Double = 1.0
     var count: Double = 1.0
     var speed: Double = 1.0
+    /// 设置弹窗里那一层雪：弹窗打开时主界面那层暂停（雪在
+    /// 弹窗底下看不见，别在看不见的地方偷偷积），弹窗里
+    /// 这层照常下、照常积在设置卡片顶边。
+    var isSheetLayer: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -18,7 +33,10 @@ struct WinterSnowfallView: View {
         ZStack {
             #if os(iOS)
             if !reduceMotion {
-                SnowEmitterView(size: size, count: count, speed: speed)
+                SnowSimulationView(
+                    size: size, count: count, speed: speed,
+                    isSheetLayer: isSheetLayer
+                )
             }
             #endif
         }
@@ -29,291 +47,493 @@ struct WinterSnowfallView: View {
 }
 
 #if os(iOS)
-private struct SnowEmitterView: UIViewRepresentable {
+
+// MARK: - 卡片顶边登记
+
+/// 一颗积住的雪粒：位置是相对卡片左上角的横向偏移，
+/// 纵向就压在顶边上。大小/透明度沿用它落下来时的样子。
+struct SettledSnowGrain: Identifiable {
+    let id = UUID()
+    let dx: CGFloat
+    let radius: CGFloat
+    let alpha: CGFloat
+    let landedAt: Date
+    let holdDuration: TimeInterval
+    let fadeDuration: TimeInterval
+
+    /// 先停住不动，过一段时间再慢慢淡化到消失。
+    func opacity(at date: Date) -> CGFloat {
+        let age = date.timeIntervalSince(landedAt)
+        if age <= holdDuration { return alpha }
+        let fade = (age - holdDuration) / fadeDuration
+        if fade >= 1 { return 0 }
+        return alpha * CGFloat(1 - fade)
+    }
+
+    func isGone(at date: Date) -> Bool {
+        date.timeIntervalSince(landedAt) >= holdDuration + fadeDuration
+    }
+}
+
+/// 一张卡片的顶边登记处：卡片把自己的全局位置报进来，
+/// 飘雪模拟落到这条顶边时把雪粒交到这里，卡片自己画。
+final class SnowLandingSurfaceBox: ObservableObject {
+    let id = UUID()
+    /// 卡片全局 frame（飘雪模拟每帧读，不触发界面刷新）。
+    var globalFrame: CGRect = .zero
+    /// 卡片真正在屏幕上时才接雪；被推走/切走/藏起来时
+    /// 不接，雪花不会在半空莫名消失，积雪也清掉。
+    var isVisible = false
+    var isEnabled = true
+    /// 顶边相对登记 frame 顶的偏移：列表行登记的是行内容，
+    /// 真正的卡片顶边在行内容上方一点。
+    var topOffset: CGFloat = 0
+    /// 列表分栏卡：登记的只是第一行内容（窄），但卡片
+    /// 本身是整宽的，整条顶边都接雪。
+    var isFullWidthCard = false
+
+    @Published private(set) var grains: [SettledSnowGrain] = []
+
+    /// 顶边最多积多少：按卡片宽度给，部分积住、不糊满，
+    /// 也不会越积越多卡死。
+    var grainCapacity: Int {
+        let width = isFullWidthCard
+            ? max(globalFrame.width, 320)
+            : globalFrame.width
+        return min(16, max(3, Int(width / 22)))
+    }
+
+    func canAccept(dx: CGFloat, at date: Date) -> Bool {
+        let alive = grains.filter { !$0.isGone(at: date) }
+        guard alive.count < grainCapacity else { return false }
+        // 别和已积住的雪粒叠在同一个点上。
+        return alive.allSatisfy { abs($0.dx - dx) >= 7 }
+    }
+
+    func add(_ grain: SettledSnowGrain) {
+        grains.removeAll { $0.isGone(at: grain.landedAt) }
+        grains.append(grain)
+    }
+
+    func prune(at date: Date) {
+        if grains.contains(where: { $0.isGone(at: date) }) {
+            grains.removeAll { $0.isGone(at: date) }
+        }
+    }
+
+    func clear() {
+        if !grains.isEmpty { grains = [] }
+    }
+}
+
+/// 所有卡片顶边的登记表，飘雪模拟和卡片共用一份。
+final class SnowLandingRegistry {
+    static let shared = SnowLandingRegistry()
+    private init() {}
+
+    private(set) var boxes: [UUID: SnowLandingSurfaceBox] = [:]
+
+    /// 有弹窗/播放页盖住主界面时，主界面那层雪暂停：
+    /// 看不见的地方不下雪、不积雪，免得回来时顶边已经
+    /// 积了一排（那就又是凭空出现的了）。
+    private var coveredReasons: Set<String> = []
+    var isMainLayerCovered: Bool { !coveredReasons.isEmpty }
+
+    func setMainLayerCovered(_ reason: String, _ covered: Bool) {
+        if covered {
+            coveredReasons.insert(reason)
+        } else {
+            coveredReasons.remove(reason)
+        }
+    }
+
+    func register(_ box: SnowLandingSurfaceBox) {
+        boxes[box.id] = box
+    }
+
+    func unregister(_ box: SnowLandingSurfaceBox) {
+        boxes[box.id] = nil
+    }
+}
+
+/// 把一张卡片的顶边登记成接雪面，并把积住的雪粒画在
+/// 顶边上。挂在卡片本体（封面图/大卡/播放条）或列表
+/// 分栏的第一行上即可。
+private struct SnowLandingSurfaceModifier: ViewModifier {
+    var enabled: Bool
+    /// 雪粒相对登记 frame 顶的纵向偏移。
+    var grainYOffset: CGFloat
+    var topOffset: CGFloat
+    var fullWidthCard: Bool
+
+    @StateObject private var box = SnowLandingSurfaceBox()
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { report(geo.frame(in: .global)) }
+                        .onChange(of: geo.frame(in: .global)) { frame in
+                            report(frame)
+                        }
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if enabled, !box.grains.isEmpty {
+                    // 只在真有积雪时才起时间线，淡化走完就停；
+                    // 没积雪的卡片零开销。
+                    TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
+                        GeometryReader { geo in
+                            // 整宽分栏卡：登记的行内容比卡片窄，
+                            // 画布向左右撑到卡片两边，积雪能
+                            // 铺满整条顶边，不只积在左边一截。
+                            let global = geo.frame(in: .global)
+                            let expands = fullWidthCard && global.minX < 60
+                            let left = expands
+                                ? max(0, global.minX - 16) : 0
+                            let right = expands
+                                ? max(0, UIScreen.main.bounds.width - 16 - global.maxX)
+                                : 0
+                            Canvas { ctx, _ in
+                                for grain in box.grains {
+                                    let opacity = grain.opacity(at: context.date)
+                                    guard opacity > 0.01 else { continue }
+                                    let r = grain.radius
+                                    // 积在顶边外侧：雪粒底边贴着
+                                    // 卡片顶边，整颗在卡片上方，
+                                    // 不压进卡片里面。
+                                    let rect = CGRect(
+                                        x: grain.dx + left - r,
+                                        y: 16 + grainYOffset - r * 2,
+                                        width: r * 2,
+                                        height: r * 2
+                                    )
+                                    ctx.fill(
+                                        Path(ellipseIn: rect),
+                                        with: .color(.white.opacity(opacity))
+                                    )
+                                }
+                            }
+                            .frame(
+                                width: geo.size.width + left + right,
+                                height: 24
+                            )
+                            .offset(x: -left, y: -16)
+                        }
+                        .onChange(of: context.date) { date in
+                            box.prune(at: date)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .onAppear {
+                box.isEnabled = enabled
+                box.topOffset = topOffset
+                box.isFullWidthCard = fullWidthCard
+                box.isVisible = true
+                SnowLandingRegistry.shared.register(box)
+            }
+            .onDisappear {
+                box.isVisible = false
+                box.clear()
+                SnowLandingRegistry.shared.unregister(box)
+            }
+            .onChange(of: enabled) { newValue in
+                box.isEnabled = newValue
+                if !newValue { box.clear() }
+            }
+    }
+
+    private func report(_ frame: CGRect) {
+        box.globalFrame = frame
+    }
+}
+
+extension View {
+    /// 卡片顶边接雪：雪花落到这条顶边上，部分积住，
+    /// 过一段时间慢慢淡化消失。只在 iOS 生效。
+    func snowLandingSurface(
+        enabled: Bool = true,
+        grainYOffset: CGFloat = 0,
+        topOffset: CGFloat = 0,
+        fullWidthCard: Bool = false
+    ) -> some View {
+        modifier(SnowLandingSurfaceModifier(
+            enabled: enabled,
+            grainYOffset: grainYOffset,
+            topOffset: topOffset,
+            fullWidthCard: fullWidthCard
+        ))
+    }
+}
+
+// MARK: - 飘雪模拟（落到卡片顶边就停住积下）
+
+private struct SnowSimulationView: UIViewRepresentable {
     var size: Double
     var count: Double
     var speed: Double
+    var isSheetLayer: Bool
 
-    func makeUIView(context: Context) -> SnowEmitterUIView {
-        let view = SnowEmitterUIView()
+    func makeUIView(context: Context) -> SnowSimulationUIView {
+        let view = SnowSimulationUIView()
+        view.isSheetLayer = isSheetLayer
         view.apply(size: size, count: count, speed: speed)
         return view
     }
 
-    func updateUIView(_ uiView: SnowEmitterUIView, context: Context) {
+    func updateUIView(_ uiView: SnowSimulationUIView, context: Context) {
+        uiView.isSheetLayer = isSheetLayer
         uiView.apply(size: size, count: count, speed: speed)
+    }
+
+    static func dismantleUIView(_ uiView: SnowSimulationUIView, coordinator: ()) {
+        uiView.stop()
     }
 }
 
-private final class SnowEmitterUIView: UIView {
-    private let farLayer = CAEmitterLayer()
-    private let nearLayer = CAEmitterLayer()
+private final class SnowSimulationUIView: UIView {
+    var isSheetLayer = false
+
+    private struct Flake {
+        var x: CGFloat
+        var y: CGFloat
+        var radius: CGFloat
+        var alpha: CGFloat
+        var fallSpeed: CGFloat
+        var swayPhase: CGFloat
+        var swayFrequency: CGFloat
+    }
+
+    private var flakes: [Flake] = []
+    private var displayLink: CADisplayLink?
+    private var lastTick: CFTimeInterval?
+    private var seeded = false
+
+    private var sizeMultiplier: Double = 1.0
+    private var countMultiplier: Double = 1.0
+    private var speedMultiplier: Double = 1.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         backgroundColor = .clear
-        layer.addSublayer(farLayer)
-        layer.addSublayer(nearLayer)
-        apply(size: 1.0, count: 1.0, speed: 1.0)
+        isOpaque = false
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    private var applied: (size: Double, count: Double, speed: Double)?
-
-    /// 大小缩放雪花、数量缩放出生率、速度缩放下落速度；
-    /// 速度变快时寿命缩短、出生率同步补上，同屏数量只由数量档决定。
     func apply(size: Double, count: Double, speed: Double) {
-        if let applied, applied == (size, count, speed) { return }
-        let first = applied == nil
-        applied = (size, count, speed)
-        // 小细雪：远层约 1.3–2.6pt、近层约 2.3–4.9pt 小圆点，
-        // 默认大小和积雪粒差不多；下密一点（同屏约 280 粒），
-        // 满屏从上往下落，不糊屏。
-        // 寿命按速度给够：远层 30pt/s × 34s、近层 48pt/s × 22s，
-        // 都能从屏幕顶落到底。
-        configure(farLayer, birthRate: 5.5, velocity: 30, lifetime: 34,
-                  scale: 0.32, alpha: 0.5,
-                  size: size, count: count, speed: speed, prewarm: first)
-        configure(nearLayer, birthRate: 4.5, velocity: 48, lifetime: 22,
-                  scale: 0.6, alpha: 0.85,
-                  size: size, count: count, speed: speed, prewarm: first)
+        sizeMultiplier = size
+        countMultiplier = count
+        speedMultiplier = speed
+        startIfNeeded()
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        for emitter in [farLayer, nearLayer] {
-            emitter.frame = bounds
-            emitter.emitterPosition = CGPoint(x: bounds.midX, y: -30)
-            emitter.emitterSize = CGSize(width: bounds.width * 1.3, height: 1)
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTick = nil
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            stop()
+        } else {
+            startIfNeeded()
         }
     }
 
-    private func configure(
-        _ emitter: CAEmitterLayer,
-        birthRate: Float,
-        velocity: CGFloat,
-        lifetime: Double,
-        scale: CGFloat,
-        alpha: Float,
-        size: Double,
-        count: Double,
-        speed: Double,
-        prewarm: Bool
-    ) {
-        emitter.emitterShape = .line
-        emitter.emitterMode = .surface
-        emitter.renderMode = .unordered
-        if prewarm {
-            // 预热：进页面即满屏有雪。偏移取一个完整寿命，
-            // 粒子年龄均匀分布在 0–寿命、从顶到底整屏都有；
-            // 偏移不能超过寿命+范围，否则预热粒子全死了，
-            // 刚进页面几乎看不见雪、要等十几秒才慢慢铺满。
-            emitter.beginTime = CACurrentMediaTime() - lifetime / speed
-        }
-
-        let cell = CAEmitterCell()
-        cell.contents = Self.flakeImage.cgImage
-        cell.birthRate = birthRate * Float(count * speed)
-        cell.lifetime = Float(lifetime / speed)
-        cell.lifetimeRange = Float(lifetime * 0.25 / speed)
-        cell.velocity = velocity * CGFloat(speed)
-        cell.velocityRange = velocity * CGFloat(speed) * 0.35
-        // 线形发射器的自然方向是朝上（0），朝下是 .pi；
-        // 写 .pi/2 是朝右，雪全在顶部往右飘（真机已踩）。
-        cell.emissionLongitude = .pi // 向下
-        cell.emissionRange = 0.18
-        cell.yAcceleration = 0
-        cell.xAcceleration = 0
-        cell.scale = scale * CGFloat(size)
-        cell.scaleRange = scale * CGFloat(size) * 0.35
-        cell.alphaRange = 0.25
-        cell.color = UIColor.white.withAlphaComponent(CGFloat(alpha)).cgColor
-        cell.spinRange = 1.2
-        emitter.emitterCells = [cell]
+    private func startIfNeeded() {
+        guard window != nil, displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        // 雪落得慢，30 帧足够顺，不抢滑动/播放的帧。
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 24, maximum: 30, preferred: 30
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
-    private static let flakeImage: UIImage = {
-        let size = CGSize(width: 6, height: 6)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
-            UIColor.white.setFill()
-            ctx.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+    /// 默认同屏约 140 粒（基础值按原 50% 效果定，
+    /// 100% = 原来 50%），数量档缩放。
+    private var targetFlakeCount: Int {
+        Int((140 * countMultiplier).rounded())
+    }
+
+    private func makeFlake(spawnAtTop: Bool) -> Flake {
+        // 远近两层：远的更小更淡落得慢，近的稍大稍亮。
+        let isNear = CGFloat.random(in: 0..<1) < 0.45
+        let diameter: CGFloat = isNear
+            ? .random(in: 1.2...2.5)
+            : .random(in: 0.7...1.3)
+        return Flake(
+            x: .random(in: 0...max(bounds.width, 1)),
+            y: spawnAtTop
+                ? .random(in: -24 ... -4)
+                : .random(in: 0...max(bounds.height, 1)),
+            radius: diameter / 2,
+            alpha: isNear ? .random(in: 0.6...0.9) : .random(in: 0.3...0.55),
+            fallSpeed: isNear ? .random(in: 38...58) : .random(in: 22...38),
+            swayPhase: .random(in: 0...(2 * .pi)),
+            swayFrequency: .random(in: 0.4...0.9)
+        )
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        defer { lastTick = now }
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        // 主界面被弹窗/播放页盖住时暂停：看不见的地方
+        // 不下雪、不积雪。设置弹窗里那层不受影响。
+        if !isSheetLayer, SnowLandingRegistry.shared.isMainLayerCovered {
+            return
         }
-    }()
+
+        let dt = min(max(now - (lastTick ?? now), 0), 0.1)
+        guard dt > 0 else { return }
+
+        if !seeded {
+            // 进页面时雪已经在空中了（满屏都有），但卡片
+            // 顶边一颗积雪都没有，要等雪真落下来才积。
+            seeded = true
+            flakes = (0..<targetFlakeCount).map { _ in
+                makeFlake(spawnAtTop: false)
+            }
+        }
+
+        // 数量档变了就慢慢补/减，不整屏闪一下。
+        if flakes.count < targetFlakeCount {
+            let add = min(targetFlakeCount - flakes.count, 4)
+            for _ in 0..<add { flakes.append(makeFlake(spawnAtTop: true)) }
+        } else if flakes.count > targetFlakeCount {
+            flakes.removeLast(min(flakes.count - targetFlakeCount, 4))
+        }
+
+        let surfaces = landingSurfaces()
+        let date = Date()
+        var landedIndices: [Int] = []
+
+        for index in flakes.indices {
+            var flake = flakes[index]
+            let previousY = flake.y
+            flake.y += flake.fallSpeed * CGFloat(speedMultiplier) * CGFloat(dt)
+            let sway = cos(CGFloat(now) * flake.swayFrequency + flake.swayPhase)
+            flake.x += sway * 7 * CGFloat(dt)
+            if flake.x < -6 { flake.x = bounds.width + 6 }
+            if flake.x > bounds.width + 6 { flake.x = -6 }
+            flakes[index] = flake
+
+            // 这一步跨过的第一条卡片顶边（最高的那个）：
+            // 部分雪花积住停在顶边上，其余继续往下落。
+            if let surface = surfaces.first(where: { surface in
+                let topY = surface.frame.minY + surface.box.topOffset
+                return previousY < topY
+                    && flake.y >= topY
+                    && flake.x >= surface.acceptMinX
+                    && flake.x <= surface.acceptMaxX
+            }) {
+                let dx = flake.x - surface.frame.minX
+                if CGFloat.random(in: 0..<1) < 0.35,
+                   surface.box.canAccept(dx: dx, at: date) {
+                    surface.box.add(SettledSnowGrain(
+                        dx: dx,
+                        radius: flake.radius * CGFloat(sizeMultiplier),
+                        alpha: flake.alpha,
+                        landedAt: date,
+                        holdDuration: .random(in: 6...14),
+                        fadeDuration: .random(in: 4...8)
+                    ))
+                    landedIndices.append(index)
+                    continue
+                }
+            }
+
+            if flake.y > bounds.height + 8 {
+                flakes[index] = makeFlake(spawnAtTop: true)
+            }
+        }
+
+        // 积住的雪花从空中消失（它已经停在卡片顶边上了），
+        // 补一颗新的从顶上落下来，雪一直下。
+        for index in landedIndices.reversed() {
+            flakes[index] = makeFlake(spawnAtTop: true)
+        }
+
+        setNeedsDisplay()
+    }
+
+    /// 当前真正在屏幕上的卡片顶边，换算到本层坐标，
+    /// 按顶边高度从高到低排（先碰到的先算）。
+    private func landingSurfaces()
+        -> [(box: SnowLandingSurfaceBox, frame: CGRect,
+             acceptMinX: CGFloat, acceptMaxX: CGFloat)]
+    {
+        guard window != nil else { return [] }
+        let originInWindow = convert(bounds.origin, to: nil)
+        return SnowLandingRegistry.shared.boxes.values
+            .filter { $0.isVisible && $0.isEnabled }
+            .map { box in
+                let frame = box.globalFrame.offsetBy(
+                    dx: -originInWindow.x,
+                    dy: -originInWindow.y
+                )
+                // 整宽分栏卡（列表第一行登记的）整条顶边
+                // 都接雪；普通卡片只接自己宽度内、避开
+                // 两边圆角。
+                let expands = box.isFullWidthCard && frame.minX < 60
+                return (
+                    box: box,
+                    frame: frame,
+                    acceptMinX: expands ? 26 : frame.minX + 10,
+                    acceptMaxX: expands
+                        ? bounds.width - 26
+                        : frame.maxX - 10
+                )
+            }
+            .filter { surface in
+                surface.frame.width >= 40
+                    && surface.frame.minY + surface.box.topOffset > 0
+                    && surface.frame.minY + surface.box.topOffset < bounds.height
+                    && surface.acceptMaxX > surface.acceptMinX
+            }
+            .sorted {
+                $0.frame.minY + $0.box.topOffset
+                    < $1.frame.minY + $1.box.topOffset
+            }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        for flake in flakes {
+            let r = flake.radius * CGFloat(sizeMultiplier)
+            ctx.setFillColor(
+                UIColor.white.withAlphaComponent(flake.alpha).cgColor
+            )
+            ctx.fillEllipse(in: CGRect(
+                x: flake.x - r,
+                y: flake.y - r,
+                width: r * 2,
+                height: r * 2
+            ))
+        }
+    }
+}
+#else
+extension View {
+    /// 非 iOS 不下雪，顶边登记是空操作。
+    func snowLandingSurface(
+        enabled: Bool = true,
+        grainYOffset: CGFloat = 0,
+        topOffset: CGFloat = 0,
+        fullWidthCard: Bool = false
+    ) -> some View {
+        self
+    }
 }
 #endif
-
-/// 卡片顶边积雪（冬季特别版）：竖屏分栏大卡片（账号/资料库/
-/// 我喜欢的音乐等）和播放条顶边，飘雪里只有一部分落在上面
-/// 停留，不是全落。积雪不预积：卡片刚出现时顶边是干净的，
-/// 每粒雪等飘雪落到（各自错开的落地延迟）才慢慢显出来，
-/// 之后走「停留 → 慢慢化掉 → 空一会儿 → 新雪落下」周期，
-/// 任一时刻只有一部分在化，不会整排一起消失、也不会越积
-/// 越多卡死。纯展示不拦触摸；冬季总开关关着就不积。
-struct SettledSnowView: View {
-    let seed: String
-    var baseCount: Int = 18
-    /// ForEach 首行专用：只有第一行积雪，其余行不积。
-    var enabled: Bool = true
-    /// false = static snow, no 1-second TimelineView.
-    /// For movable List rows （查看音源）: the periodic
-    /// re-render interrupted drag reorder and the row
-    /// rebounded to its old place.
-    var animated: Bool = true
-
-    @ObservedObject private var settings = SettingsManager.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 卡片出现时刻：积雪从这一刻起算落地，不预积。
-    @State private var appearedAt: Date?
-    /// 静态模式（不走 TimelineView）落地显现开关。
-    @State private var landed = false
-
-    private struct Flake {
-        let xFraction: Double
-        let yJitter: Double
-        let diameter: Double
-        let baseAlpha: Double
-        let period: Double
-        let phase: Double
-        /// 飘雪落到这粒积雪位置要等几秒（错开，不一起出现）。
-        let landingDelay: Double
-    }
-
-    private var flakes: [Flake] {
-        var state: UInt64 = 1469598103934665603
-        for byte in seed.utf8 {
-            state = (state ^ UInt64(byte)) &* 1099511628211
-        }
-        func next() -> Double {
-            state = state &* 6364136223846793005 &+ 1442695040888963407
-            return Double(state >> 33) / Double(1 << 31)
-        }
-        let count = min(40, max(6, Int((Double(baseCount)
-            * settings.winterSnowfallCount).rounded())))
-        return (0..<count).map { _ in
-            let period = 18 + next() * 14
-            return Flake(
-                xFraction: 0.03 + next() * 0.94,
-                yJitter: -1.5 + next() * 3,
-                diameter: 2 + next() * 2.6,
-                baseAlpha: 0.45 + next() * 0.5,
-                period: period,
-                phase: next() * period,
-                landingDelay: 0.5 + next() * 8.5
-            )
-        }
-    }
-
-    /// elapsed = 卡片出现后过了几秒。落地延迟没到之前是 0
-    /// （雪还没落上去，顶边干净）；到了才慢慢显出来停留，
-    /// 再慢慢化掉、空一会儿、下一轮新雪落下。
-    private func meltFactor(_ flake: Flake, elapsed: Double) -> Double {
-        let sinceLanding = elapsed - flake.landingDelay
-        guard sinceLanding > 0 else { return 0 }
-        let u = sinceLanding.truncatingRemainder(dividingBy: flake.period)
-            / flake.period
-        switch u {
-        case ..<0.08: return u / 0.08                 // 落下显现
-        case ..<0.55: return 1                        // 停留
-        case ..<0.8: return 1 - (u - 0.55) / 0.25     // 慢慢化掉
-        default: return 0                             // 化没了，空着
-        }
-    }
-
-    @ViewBuilder
-    private func flakesView(width: CGFloat, elapsed: Double) -> some View {
-        ZStack {
-            ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
-                let alpha = flake.baseAlpha *
-                    meltFactor(flake, elapsed: elapsed)
-                if alpha > 0.01 {
-                    Circle()
-                        .fill(Color.white.opacity(alpha))
-                        .frame(
-                            width: flake.diameter
-                                * settings.winterSnowfallSize,
-                            height: flake.diameter
-                                * settings.winterSnowfallSize
-                        )
-                        .position(
-                            x: flake.xFraction * width,
-                            y: 2 + flake.yJitter
-                        )
-                }
-            }
-        }
-    }
-
-    /// 静态模式：不用 TimelineView 逐秒刷（会打断拖动排序），
-    /// 每粒雪按自己的落地延迟用系统动画慢慢显出来，之后停留。
-    @ViewBuilder
-    private func staticFlakesView(width: CGFloat) -> some View {
-        ZStack {
-            ForEach(Array(flakes.enumerated()), id: \.offset) { _, flake in
-                Circle()
-                    .fill(Color.white.opacity(
-                        landed ? flake.baseAlpha : 0))
-                    .frame(
-                        width: flake.diameter
-                            * settings.winterSnowfallSize,
-                        height: flake.diameter
-                            * settings.winterSnowfallSize
-                    )
-                    .position(
-                        x: flake.xFraction * width,
-                        y: 2 + flake.yJitter
-                    )
-                    .animation(
-                        .easeIn(duration: 1.5)
-                            .delay(flake.landingDelay),
-                        value: landed)
-            }
-        }
-    }
-
-    var body: some View {
-        // 减少动态效果时没有飘雪落下，也就不积雪。
-        if enabled && settings.winterSnowfall && !reduceMotion {
-            GeometryReader { geo in
-                if animated {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        flakesView(
-                            width: geo.size.width,
-                            elapsed: appearedAt.map {
-                                context.date.timeIntervalSince($0)
-                            } ?? 0)
-                    }
-                } else {
-                    staticFlakesView(width: geo.size.width)
-                }
-            }
-            .frame(height: 8)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .onAppear {
-                if appearedAt == nil { appearedAt = Date() }
-                landed = true
-            }
-            .onDisappear {
-                // 离开再回来重新等雪落，不预积。
-                appearedAt = nil
-                landed = false
-            }
-        }
-    }
-}
-
-extension View {
-    /// 在视图顶边叠一层积雪（冬季特别版）。
-    func settledSnow(seed: String, baseCount: Int = 18,
-                     enabled: Bool = true,
-                     animated: Bool = true) -> some View {
-        overlay(alignment: .top) {
-            SettledSnowView(seed: seed, baseCount: baseCount,
-                            enabled: enabled, animated: animated)
-                .offset(y: -3)
-        }
-    }
-}

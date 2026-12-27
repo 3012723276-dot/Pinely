@@ -160,6 +160,24 @@ public struct IOSMainWindow: View {
                     if DownloadManager.shared.network.connected { await account.refreshLibrary() }
                 }
             }
+            // 播放页/登录/引导/更新弹窗盖住主界面时，主界面
+            // 那层雪暂停，看不见的地方不积雪。
+            .onChange(of: player.showNowPlaying) { covered in
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered("nowPlaying", covered)
+            }
+            .onChange(of: showLogin) { covered in
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered("login", covered)
+            }
+            .onChange(of: showOnboarding) { covered in
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered("onboarding", covered)
+            }
+            .onChange(of: updater.showSheet) { covered in
+                SnowLandingRegistry.shared
+                    .setMainLayerCovered("updater", covered)
+            }
             .task(id: settings.showMainWindowAmbientBackground) {
                 artworkStore.setArtworkNeeded(settings.showMainWindowAmbientBackground)
             }
@@ -667,13 +685,19 @@ struct IOSMiniPlayerBar: View {
 
     var body: some View {
         playerBarSurface
-            // 冬季特别版：播放条顶边部分积雪、慢慢化。
-            .settledSnow(seed: "mini-player", baseCount: 14)
             .simultaneousGesture(expandGesture)
     }
 
     @ViewBuilder
     private var playerBarSurface: some View {
+        // 播放条顶边接雪：雪落到播放条上部分积住、慢慢淡化。
+        // 系统 accessory 形态底面归系统，顶边照样能积。
+        barSurface
+            .snowLandingSurface()
+    }
+
+    @ViewBuilder
+    private var barSurface: some View {
         if presentation.drawsBackground {
             content
                 .background(.regularMaterial, in: Capsule())
@@ -849,9 +873,26 @@ struct IOSLibraryView: View {
                 .accessibilityLabel("设置")
             }
         }
+        .onChange(of: showSettings) { covered in
+            SnowLandingRegistry.shared
+                .setMainLayerCovered("settings", covered)
+        }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 SettingsView()
+                    // 设置弹窗里也下雪、卡片顶边也积雪；
+                    // 主界面那层同时暂停，不在看不见的
+                    // 地方积。
+                    .overlay {
+                        if settings.winterSnowfall {
+                            WinterSnowfallView(
+                                size: settings.winterSnowfallSize,
+                                count: settings.winterSnowfallCount,
+                                speed: settings.winterSnowfallSpeed,
+                                isSheetLayer: true
+                            )
+                        }
+                    }
                     .navigationTitle(AppLanguageBundle.localizedString("设置"))
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -879,8 +920,7 @@ struct IOSLibraryView: View {
             Section {
                 SyncedLoginButtons()
                 AccountSwitcherHeader(showLogin: $showLogin)
-                    // 冬季特别版：账号卡片顶边部分积雪、慢慢化。
-                    .settledSnow(seed: "my-account")
+                    .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
             }
 
             Section {
@@ -892,8 +932,7 @@ struct IOSLibraryView: View {
                             .foregroundStyle(Theme.specifiedBlue)
                     }
                 }
-                // 冬季特别版：资料库卡片顶边部分积雪、慢慢化。
-                .settledSnow(seed: "my-library")
+                .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
                 NavigationLink(value: Destination.downloaded) {
                     Label {
                         Text("已下载")
@@ -914,8 +953,7 @@ struct IOSLibraryView: View {
                                     .foregroundStyle(Theme.favoriteRed)
                             }
                     }
-                    // 冬季特别版：我的音乐卡片顶边部分积雪、慢慢化。
-                    .settledSnow(seed: "my-music")
+                    .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
                 if account.hasAuthCookie {
                     NavigationLink(value: Destination.localPlaylists) {
                         Label {

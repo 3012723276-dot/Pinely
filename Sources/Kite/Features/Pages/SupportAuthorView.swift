@@ -170,7 +170,6 @@ struct SupportAuthorView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .settledSnow(seed: "supportauthorview-1")
             } header: {
                 Text("支持 / 赞赏")
             } footer: {
@@ -188,7 +187,6 @@ struct SupportAuthorView: View {
                     Text(verbatim: SupportBackend.usdtAddress)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
-                    .settledSnow(seed: "supportauthorview-2")
                     Button("复制地址") {
                         Platform.copyToPasteboard(string: SupportBackend.usdtAddress)
                         resultMessage = String(localized: "地址已复制")
@@ -201,7 +199,6 @@ struct SupportAuthorView: View {
                 Section {
                     TextField("输入支付宝红包口令", text: $alipayCode)
                         .autocorrectionDisabled()
-                    .settledSnow(seed: "supportauthorview-3")
                     TextField("备注（可选）", text: $alipayNote)
                     Button {
                         submitAlipay()
@@ -255,7 +252,6 @@ struct SupportAuthorView: View {
                 Spacer()
             }
             .listRowBackground(Color.clear)
-            .settledSnow(seed: "supportauthorview-4")
             Button {
                 saveToPhotos(imageName: imageName)
             } label: {
@@ -314,30 +310,25 @@ struct BugReportView: View {
                 // Auto-detected from the user's own device; read-only.
                 Text(verbatim: DeviceInfo.modelIdentifier)
                     .foregroundStyle(.secondary)
-                .settledSnow(seed: "supportauthorview-5")
             }
             Section("手机系统版本") {
                 Text(verbatim: DeviceInfo.systemVersion)
                     .foregroundStyle(.secondary)
-                .settledSnow(seed: "supportauthorview-6")
             }
             Section("联系方式（选填）") {
                 TextField("QQ / 微信 / TG，方便联系复现", text: $contact)
                     .autocorrectionDisabled()
-                .settledSnow(seed: "supportauthorview-7")
             }
             Section("Bug 详细描述（必填）") {
                 TextField("请描述具体异常现象与操作步骤（例如：在哪个页面、开启了什么功能后出现）",
                           text: $detail, axis: .vertical)
                     .lineLimit(5...10)
-                .settledSnow(seed: "supportauthorview-8")
             }
             Section {
                 PhotosPicker(selection: $photoItems, maxSelectionCount: 6,
                              matching: .images) {
                     Label("添加图片 / 视频", systemImage: "photo.on.rectangle.angled")
                 }
-                .settledSnow(seed: "supportauthorview-9")
                 Button {
                     showFileImporter = true
                 } label: {
@@ -372,7 +363,6 @@ struct BugReportView: View {
                     }
                 }
                 .disabled(!canSubmit)
-                .settledSnow(seed: "supportauthorview-10")
             }
         }
         .navigationTitle("反馈 Bug")

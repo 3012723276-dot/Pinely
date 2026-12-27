@@ -23,7 +23,6 @@ struct PluginsView: View {
             Section {
                 Toggle("启用插件音源", isOn: $settings.enablePluginAudioSources)
                     .tint(.green)
-                .settledSnow(seed: "pluginsview-1")
                 Text("官方音源始终优先；灰色歌曲再按设置「查看音源」里的排序依次尝试各音源。插件脚本在沙箱中运行，只能通过受限的 HTTPS 请求联网，无法访问账号凭据与本地文件。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -42,14 +41,11 @@ struct PluginsView: View {
                         importButton
                     }
                     .listRowBackground(Color.clear)
-                    .settledSnow(seed: "pluginsview-2")
                 }
             } else {
                 Section("已安装插件") {
                     ForEach(manager.plugins) { plugin in
                         pluginRow(plugin)
-                            .settledSnow(seed: "plugins-installed",
-                                         enabled: plugin.id == manager.plugins.first?.id)
                     }
                     .onDelete { offsets in
                         manager.remove(atOffsets: offsets)
@@ -58,7 +54,6 @@ struct PluginsView: View {
 
                 Section {
                     importButton
-                    .settledSnow(seed: "pluginsview-4")
                 }
             }
 
@@ -237,7 +232,6 @@ struct CustomSourcesSection: View {
                 Text("兼容 lx-music 风格的自定义音源脚本（.js）：导入后在此查看其声明的音源与音质，启用后参与灰色歌曲解析。脚本声明的音质会按当前播放音质向下匹配。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .settledSnow(seed: "plugins-custom")
             } else {
                 ForEach(customSources) { plugin in
                     VStack(alignment: .leading, spacing: 4) {
@@ -247,8 +241,6 @@ struct CustomSourcesSection: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .settledSnow(seed: "plugins-custom",
-                                 enabled: plugin.id == customSources.first?.id)
                 }
             }
         } header: {

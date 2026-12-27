@@ -70,7 +70,6 @@ struct ListeningReportView: View {
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
-                .settledSnow(seed: "listeningreportview-1")
             }
 
             #if os(iOS)
@@ -215,7 +214,6 @@ struct ListeningReportView: View {
                                subtitle: "播放一些音乐，报告会从这里开始统计")
                     .frame(minHeight: 220)
                     .listRowBackground(Color.clear)
-                .settledSnow(seed: "listeningreportview-4")
             }
         } else {
             Section {
@@ -223,14 +221,11 @@ struct ListeningReportView: View {
                                          platforms: platforms)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
-                .settledSnow(seed: "listeningreportview-5")
             }
 
             Section {
                 ForEach(platforms) { platform in
                     platformRow(platform)
-                        .settledSnow(seed: "report-platforms",
-                                     enabled: platform.id == platforms.first?.id)
                 }
             } header: {
                 Text("各平台听歌时长")
@@ -244,7 +239,6 @@ struct ListeningReportView: View {
                             id: \.element.id) { index, track in
                         RankedTrackRow(index: index, track: track,
                                        queue: report.topTracks)
-                            .settledSnow(seed: "report-tracks", enabled: index == 0)
                     }
                 }
             }
@@ -254,7 +248,6 @@ struct ListeningReportView: View {
                     ForEach(Array(report.topArtists.enumerated()),
                             id: \.element.id) { index, artist in
                         RankedArtistRow(index: index, artist: artist)
-                            .settledSnow(seed: "report-artists", enabled: index == 0)
                     }
                 }
             }
@@ -349,14 +342,12 @@ struct ListeningReportView: View {
                                subtitle: "播放一些音乐，报告会从这里开始统计")
                     .frame(minHeight: 220)
                     .listRowBackground(Color.clear)
-                .settledSnow(seed: "listeningreportview-9")
             }
         } else {
             Section {
                 ListeningReportShareCard(period: period, report: report)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
-                .settledSnow(seed: "listeningreportview-10")
             }
 
             if !report.topTracks.isEmpty {
@@ -365,7 +356,6 @@ struct ListeningReportView: View {
                             id: \.element.id) { index, track in
                         RankedTrackRow(index: index, track: track,
                                        queue: report.topTracks)
-                            .settledSnow(seed: "report-tracks", enabled: index == 0)
                     }
                 }
             }
@@ -375,7 +365,6 @@ struct ListeningReportView: View {
                     ForEach(Array(report.topArtists.enumerated()),
                             id: \.element.id) { index, artist in
                         RankedArtistRow(index: index, artist: artist)
-                            .settledSnow(seed: "report-artists", enabled: index == 0)
                     }
                 }
             }
@@ -585,7 +574,6 @@ struct PlatformListeningDetailView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                .settledSnow(seed: "listeningreportview-13")
             }
 
             if platform.report.topTracks.isEmpty {
@@ -598,7 +586,6 @@ struct PlatformListeningDetailView: View {
                             : "登录后可同步这个平台的听歌数据")
                         .frame(minHeight: 180)
                         .listRowBackground(Color.clear)
-                    .settledSnow(seed: "listeningreportview-14")
                 }
             } else {
                 Section("常听歌曲") {
@@ -606,7 +593,6 @@ struct PlatformListeningDetailView: View {
                             id: \.element.id) { index, track in
                         RankedTrackRow(index: index, track: track,
                                        queue: platform.report.topTracks)
-                            .settledSnow(seed: "report-tracks", enabled: index == 0)
                     }
                 }
             }
@@ -616,7 +602,6 @@ struct PlatformListeningDetailView: View {
                     ForEach(Array(platform.report.topArtists.enumerated()),
                             id: \.element.id) { index, artist in
                         RankedArtistRow(index: index, artist: artist)
-                            .settledSnow(seed: "report-artists", enabled: index == 0)
                     }
                 }
             }

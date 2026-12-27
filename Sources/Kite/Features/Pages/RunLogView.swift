@@ -28,8 +28,6 @@ struct RunLogView: View {
                     Section {
                         ForEach(store.entries.reversed()) { entry in
                             entryRow(entry)
-                                .settledSnow(seed: "run-log",
-                                             enabled: entry.id == store.entries.last?.id)
                         }
                     } footer: {
                         Text("日志保存在本机，不包含密码或 Cookie；反馈问题时可分享保存到文件后附上")

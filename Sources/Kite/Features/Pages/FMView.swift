@@ -99,16 +99,12 @@ struct FMView: View {
                     ForEach(SodaRoamingMode.preferenceModes,
                             id: \.self) { mode in
                         sodaModeButton(mode)
-                            .settledSnow(seed: "fm-preference",
-                                         enabled: mode == SodaRoamingMode.preferenceModes.first)
                     }
                 }
                 Section(AppLanguageBundle.localizedString("场景模式")) {
                     ForEach(SodaRoamingMode.sceneModes,
                             id: \.self) { mode in
                         sodaModeButton(mode)
-                            .settledSnow(seed: "fm-scene",
-                                         enabled: mode == SodaRoamingMode.sceneModes.first)
                     }
                 }
             }

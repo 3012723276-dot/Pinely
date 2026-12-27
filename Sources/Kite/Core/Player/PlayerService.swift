@@ -577,7 +577,8 @@ final class PlayerService: ObservableObject {
 
     func previous() {
         if isFMMode { return }
-        if progress > 4 || activeQueue.isEmpty {
+        // 随机播放点一次上一首直接回上一首，不先重播当前歌
+        if activeQueue.isEmpty || (!shuffleEnabled && progress > 4) {
             seek(to: 0)
             return
         }

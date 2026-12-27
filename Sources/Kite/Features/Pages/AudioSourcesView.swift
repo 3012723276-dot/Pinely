@@ -33,9 +33,6 @@ struct AudioSourcesView: View {
                         // TimelineView ticking every second
                         // on a movable row interrupts the
                         // drag reorder (row rebounds).
-                        .settledSnow(seed: "audio-sources",
-                                     enabled: token == order.first,
-                                     animated: false)
                 }
                 .onMove { offsets, destination in
                     var newOrder = order

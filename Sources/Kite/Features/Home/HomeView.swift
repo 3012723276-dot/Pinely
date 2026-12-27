@@ -176,7 +176,6 @@ struct HomeView: View {
                         in: RoundedRectangle(cornerRadius: Theme.Radius.large,
                                              style: .continuous))
             .contentShape(Rectangle())
-            .settledSnow(seed: "home-platform-\(destination)", baseCount: 8)
         }
         .buttonStyle(.plain)
     }
@@ -500,6 +499,7 @@ struct FeatureCard: View {
             RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
         )
+        .snowLandingSurface()
         .contentShape(Rectangle())
     }
 }
@@ -520,6 +520,7 @@ struct CoverCardBody: View {
         VStack(alignment: .leading, spacing: 8) {
             artwork
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                .snowLandingSurface()
                 .overlay(
                     RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
@@ -530,7 +531,6 @@ struct CoverCardBody: View {
                             .padding(6)
                     }
                 }
-                .settledSnow(seed: "cover-card-\(title)", baseCount: 8)
                 .overlay(alignment: .bottomLeading) {
                     if let onPlay {
                         PlayOverlayButton(visible: isHovering, action: onPlay)

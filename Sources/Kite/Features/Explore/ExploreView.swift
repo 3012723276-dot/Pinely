@@ -187,7 +187,6 @@ struct ExploreView: View {
                         in: RoundedRectangle(cornerRadius: Theme.Radius.large,
                                              style: .continuous))
             .contentShape(Rectangle())
-            .settledSnow(seed: "explore-platform-\(destination)", baseCount: 8)
         }
         .buttonStyle(.plain)
     }
@@ -264,7 +263,6 @@ struct ToplistGrid: View {
                     .background(.primary.opacity(0.04),
                                 in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                     .contentShape(Rectangle())
-                    .settledSnow(seed: "toplist-\(toplist.id)", baseCount: 14)
                 }
                 .buttonStyle(.plain)
             }

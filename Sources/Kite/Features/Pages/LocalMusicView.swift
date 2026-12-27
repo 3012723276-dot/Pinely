@@ -86,7 +86,6 @@ struct LocalMusicView: View {
                         importButton
                     }
                     .listRowBackground(Color.clear)
-                    .settledSnow(seed: "localmusicview-1")
                 }
             } else {
                 Section {
@@ -96,7 +95,6 @@ struct LocalMusicView: View {
                         Label("播放全部", systemImage: "play.circle.fill")
                             .foregroundStyle(Theme.accent)
                     }
-                    .settledSnow(seed: "localmusicview-2")
                     importButton
                 }
 
@@ -109,8 +107,6 @@ struct LocalMusicView: View {
                             row(item)
                         }
                         .buttonStyle(.plain)
-                        .settledSnow(seed: "local-music-tracks",
-                                     enabled: item.id == store.items.first?.id)
                     }
                     .onDelete { offsets in
                         store.delete(atOffsets: offsets)

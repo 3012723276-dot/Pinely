@@ -190,6 +190,7 @@ final class SettingsManager: ObservableObject {
         static let winterSnowfallSize = "settings.winterSnowfallSize"
         static let winterSnowfallCount = "settings.winterSnowfallCount"
         static let winterSnowfallSpeed = "settings.winterSnowfallSpeed"
+        static let winterSnowfallRebased = "settings.winterSnowfallRebased20261227"
         static let coverFlowEnabled = "settings.coverFlowEnabled"
         static let showMembershipBadge = "settings.showMembershipBadge"
         static let playbackSourceOrder = "settings.playbackSourceOrder"
@@ -586,7 +587,9 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(winterSnowfallCoverFlow, forKey: Keys.winterSnowfallCoverFlow) }
     }
 
-    /// 雪花大小/数量/速度倍率，1.0 为默认满屏效果。
+    /// 雪花大小/数量/速度默认都是 1.0（100%）。大小和数量
+    /// 的基础值已按原 50% 的效果定：现在 100% 就是原来
+    /// 50% 的大小和数量，200% 等于原来的 100%。
     static let winterSnowfallSizeRange = 0.5...2.0
     static let winterSnowfallCountRange = 0.5...2.0
     static let winterSnowfallSpeedRange = 0.5...2.0
@@ -678,8 +681,23 @@ final class SettingsManager: ObservableObject {
         if !storedWinterSnowfall {
             defaults.set(false, forKey: Keys.winterSnowfallCoverFlow)
         }
-        winterSnowfallSize = min(max(defaults.object(forKey: Keys.winterSnowfallSize) as? Double ?? 1.0, Self.winterSnowfallSizeRange.lowerBound), Self.winterSnowfallSizeRange.upperBound)
-        winterSnowfallCount = min(max(defaults.object(forKey: Keys.winterSnowfallCount) as? Double ?? 1.0, Self.winterSnowfallCountRange.lowerBound), Self.winterSnowfallCountRange.upperBound)
+        // 大小/数量基础值重定（原 50% 效果 = 现在 100%）：
+        // 旧存值一次性乘 2 换算，视觉效果不变（原来调到
+        // 50% 的升级后显示 100%、雪还是那么大那么多）；
+        // 没存过的新用户直接默认 100%。
+        let snowfallRebased = defaults.object(forKey: Keys.winterSnowfallRebased) as? Bool ?? false
+        func rebasedSnowfallValue(_ key: String, range: ClosedRange<Double>) -> Double {
+            guard let stored = defaults.object(forKey: key) as? Double else { return 1.0 }
+            let value = snowfallRebased ? stored : stored * 2
+            return min(max(value, range.lowerBound), range.upperBound)
+        }
+        winterSnowfallSize = rebasedSnowfallValue(Keys.winterSnowfallSize, range: Self.winterSnowfallSizeRange)
+        winterSnowfallCount = rebasedSnowfallValue(Keys.winterSnowfallCount, range: Self.winterSnowfallCountRange)
+        if !snowfallRebased {
+            defaults.set(winterSnowfallSize, forKey: Keys.winterSnowfallSize)
+            defaults.set(winterSnowfallCount, forKey: Keys.winterSnowfallCount)
+            defaults.set(true, forKey: Keys.winterSnowfallRebased)
+        }
         winterSnowfallSpeed = min(max(defaults.object(forKey: Keys.winterSnowfallSpeed) as? Double ?? 1.0, Self.winterSnowfallSpeedRange.lowerBound), Self.winterSnowfallSpeedRange.upperBound)
         showMembershipBadge = defaults.object(
             forKey: Keys.showMembershipBadge) as? Bool ?? false
