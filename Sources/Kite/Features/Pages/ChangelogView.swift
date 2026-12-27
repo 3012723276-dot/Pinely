@@ -13,14 +13,17 @@ struct ChangelogView: View {
         let sections: [(heading: String, items: [String])]
     }
 
-    /// GitHub 正式版 iOS 版本 → 展示标题（新到旧，与 CHANGELOG 顺序一致）。
-    private static let formalTitles: [String: String] = [
-        // 带 iOS 前缀，和文件尾部上游旧的「## 0.1.7」段落区分
-        "iOS 0.1.8": "v0.1.7 → v0.1.8",
-        "iOS 0.1.7": "v0.1.61 → v0.1.7",
-        "0.1.61": "v0.1.6 → v0.1.61",
-        "0.1.6": "v0.1.6",
-    ]
+    /// 正式版段落判定：联网拉到新版（如 iOS 0.1.9）不用改代码就能显示。
+    /// 「## iOS 0.1.9 - 日期」这类纯数字版本号算正式版，Beta 段落不算；
+    /// 旧正式版 0.1.61 / 0.1.6 没带 iOS 前缀，单独认这两个，再往下是上游旧段落不显示。
+    private static func formalVersion(fromHeading version: String) -> String? {
+        if version.hasPrefix("iOS ") {
+            let number = String(version.dropFirst(4))
+            let isPlainVersion = !number.isEmpty && number.allSatisfy { $0.isNumber || $0 == "." }
+            return isPlainVersion ? number : nil
+        }
+        return ["0.1.61", "0.1.6"].contains(version) ? version : nil
+    }
 
     var body: some View {
         ScrollView {
@@ -73,17 +76,19 @@ struct ChangelogView: View {
     }
 
     private func refresh() async {
-        let url = URL(string: "https://raw.githubusercontent.com/3012723276-dot/Pinely/refs/heads/test/0.1.7-beta17/CHANGELOG.md")!
+        // 拉 main 分支：正式版发新版时 CHANGELOG 在 main 更新，
+        // 旧版点「查看更新日志」就能看到新版那段（如 v0.1.8 → v0.1.9）。
+        let url = URL(string: "https://raw.githubusercontent.com/3012723276-dot/Pinely/refs/heads/main/CHANGELOG.md")!
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8),
-              text.contains("## iOS 0.1.8 -") else { return }
+              text.contains("## iOS ") else { return }
         markdown = text
     }
 
     private var releases: [Release] {
-        var result: [Release] = []
-        var title: String?
+        var parsed: [(version: String, sections: [(String, [String])])] = []
+        var version: String?
         var sections: [(String, [String])] = []
         var heading = ""
         var items: [String] = []
@@ -95,10 +100,10 @@ struct ChangelogView: View {
         }
         func flushRelease() {
             flushSection()
-            if let title, !sections.isEmpty {
-                result.append(Release(id: title, title: title, sections: sections))
+            if let version, !sections.isEmpty {
+                parsed.append((version, sections))
             }
-            title = nil
+            version = nil
             sections = []
         }
 
@@ -107,12 +112,12 @@ struct ChangelogView: View {
             if line.hasPrefix("## ") {
                 flushRelease()
                 // 「## iOS 0.1.7 - 日期」/「## 0.1.61 - 日期」→ 版本号
-                let version = String(line.dropFirst(3))
+                let headingVersion = String(line.dropFirst(3))
                     .components(separatedBy: " - ").first ?? ""
-                title = Self.formalTitles[version]
+                version = Self.formalVersion(fromHeading: headingVersion)
                 heading = ""
                 keepSection = false
-            } else if title != nil, line.hasPrefix("### ") {
+            } else if version != nil, line.hasPrefix("### ") {
                 flushSection()
                 // 「### **新增**」/「### Added / 新增」→ 新增
                 let raw = String(line.dropFirst(4))
@@ -126,7 +131,7 @@ struct ChangelogView: View {
                     heading = ""
                     keepSection = false
                 }
-            } else if title != nil, keepSection {
+            } else if version != nil, keepSection {
                 var item: String?
                 if line.hasPrefix("- ") {
                     item = String(line.dropFirst(2))
@@ -144,6 +149,13 @@ struct ChangelogView: View {
             }
         }
         flushRelease()
-        return result
+        // CHANGELOG 新到旧排列，标题「v旧版 → v新版」用下一段的版本号拼，
+        // 最旧一段只写自己（如 v0.1.6）。
+        return parsed.enumerated().map { index, entry in
+            let title = index + 1 < parsed.count
+                ? "v\(parsed[index + 1].version) → v\(entry.version)"
+                : "v\(entry.version)"
+            return Release(id: title, title: title, sections: entry.sections)
+        }
     }
 }
