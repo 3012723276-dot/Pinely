@@ -46,6 +46,24 @@ struct SettingsView: View {
 
     private var settingsForm: some View {
         Form {
+            #if os(iOS)
+            Section("冬季下雪") {
+                Toggle("冬季下雪", isOn: $settings.winterSnowfall)
+                    .tint(.green)
+                Text("冬季特别版：界面持续满屏下雪，营造冬季氛围")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("横屏封面流下雪", isOn: $settings.winterSnowfallCoverFlow)
+                    .tint(.green)
+                Text("横屏封面流状态下是否下雪")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                snowfallSlider("雪花大小", value: $settings.winterSnowfallSize, range: SettingsManager.winterSnowfallSizeRange)
+                snowfallSlider("雪花数量", value: $settings.winterSnowfallCount, range: SettingsManager.winterSnowfallCountRange)
+                snowfallSlider("雪花速度", value: $settings.winterSnowfallSpeed, range: SettingsManager.winterSnowfallSpeedRange)
+            }
+            #endif
+
             Section("播放") {
                 Toggle("灰色歌曲解锁", isOn: $settings.enableUnblock)
                     .tint(.green)
@@ -156,16 +174,6 @@ struct SettingsView: View {
                 Text("播放页背景随封面颜色缓慢流动；低电量或减少动态效果时自动静止")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Toggle("冬季下雪", isOn: $settings.winterSnowfall)
-                    .tint(.green)
-                Text("冬季特别版：界面持续满屏下雪，营造冬季氛围")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("横屏封面流下雪", isOn: $settings.winterSnowfallCoverFlow)
-                    .tint(.green)
-                Text("横屏封面流状态下是否下雪")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 Toggle("横屏封面流", isOn: $settings.coverFlowEnabled)
                     .tint(.green)
                 Text("iPhone 横屏时在资料库以封面流浏览歌单")
@@ -223,6 +231,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 #endif
             }
+
 
             Section("存储") {
                 NavigationLink(value: SettingsPage.storage) {
@@ -429,6 +438,33 @@ struct SettingsView: View {
         }
         #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    private func snowfallSlider(
+        _ title: LocalizedStringKey,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(Int(value.wrappedValue * 100))%")
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: 0.1)
+                .tint(.primary)
+            HStack {
+                Text("\(Int(range.lowerBound * 100))%")
+                Spacer()
+                Text("\(Int(range.upperBound * 100))%")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+    #endif
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"

@@ -187,6 +187,9 @@ final class SettingsManager: ObservableObject {
         static let fluidNowPlayingBackground = "settings.fluidNowPlayingBackground"
         static let winterSnowfall = "settings.winterSnowfall"
         static let winterSnowfallCoverFlow = "settings.winterSnowfallCoverFlow"
+        static let winterSnowfallSize = "settings.winterSnowfallSize"
+        static let winterSnowfallCount = "settings.winterSnowfallCount"
+        static let winterSnowfallSpeed = "settings.winterSnowfallSpeed"
         static let coverFlowEnabled = "settings.coverFlowEnabled"
         static let showMembershipBadge = "settings.showMembershipBadge"
         static let playbackSourceOrder = "settings.playbackSourceOrder"
@@ -569,6 +572,23 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(winterSnowfallCoverFlow, forKey: Keys.winterSnowfallCoverFlow) }
     }
 
+    /// 雪花大小/数量/速度倍率，1.0 为默认满屏效果。
+    static let winterSnowfallSizeRange = 0.5...2.0
+    static let winterSnowfallCountRange = 0.5...2.0
+    static let winterSnowfallSpeedRange = 0.5...2.0
+
+    @Published var winterSnowfallSize: Double {
+        didSet { UserDefaults.standard.set(winterSnowfallSize, forKey: Keys.winterSnowfallSize) }
+    }
+
+    @Published var winterSnowfallCount: Double {
+        didSet { UserDefaults.standard.set(winterSnowfallCount, forKey: Keys.winterSnowfallCount) }
+    }
+
+    @Published var winterSnowfallSpeed: Double {
+        didSet { UserDefaults.standard.set(winterSnowfallSpeed, forKey: Keys.winterSnowfallSpeed) }
+    }
+
     /// Stage 3 (iOS): iPhone landscape shows the library playlists as a
     /// Cover Flow instead of the list. Portrait always keeps the list.
     @Published var coverFlowEnabled: Bool {
@@ -637,6 +657,9 @@ final class SettingsManager: ObservableObject {
         coverFlowEnabled = defaults.object(forKey: Keys.coverFlowEnabled) as? Bool ?? true
         winterSnowfall = defaults.object(forKey: Keys.winterSnowfall) as? Bool ?? true
         winterSnowfallCoverFlow = defaults.object(forKey: Keys.winterSnowfallCoverFlow) as? Bool ?? true
+        winterSnowfallSize = min(max(defaults.object(forKey: Keys.winterSnowfallSize) as? Double ?? 1.0, Self.winterSnowfallSizeRange.lowerBound), Self.winterSnowfallSizeRange.upperBound)
+        winterSnowfallCount = min(max(defaults.object(forKey: Keys.winterSnowfallCount) as? Double ?? 1.0, Self.winterSnowfallCountRange.lowerBound), Self.winterSnowfallCountRange.upperBound)
+        winterSnowfallSpeed = min(max(defaults.object(forKey: Keys.winterSnowfallSpeed) as? Double ?? 1.0, Self.winterSnowfallSpeedRange.lowerBound), Self.winterSnowfallSpeedRange.upperBound)
         showMembershipBadge = defaults.object(
             forKey: Keys.showMembershipBadge) as? Bool ?? false
         // Beta33 migration: 常用音乐软件 starts from the head

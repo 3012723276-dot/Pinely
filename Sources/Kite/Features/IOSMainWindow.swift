@@ -100,7 +100,11 @@ public struct IOSMainWindow: View {
         presentationRoot
             .overlay {
                 if hidesTabBarForLandscapeCoverFlow ? settings.winterSnowfallCoverFlow : settings.winterSnowfall {
-                    WinterSnowfallView()
+                    WinterSnowfallView(
+                        size: settings.winterSnowfallSize,
+                        count: settings.winterSnowfallCount,
+                        speed: settings.winterSnowfallSpeed
+                    )
                 }
             }
             .onAppear {
