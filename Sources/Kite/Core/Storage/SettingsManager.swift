@@ -717,15 +717,17 @@ final class SettingsManager: ObservableObject {
         // 50% 的升级后显示 100%、雪还是那么大那么多）；
         // 没存过的新用户直接默认 100%。
         let snowfallRebased = defaults.object(forKey: Keys.winterSnowfallRebased) as? Bool ?? false
-        winterSnowfallSize = Self.rebasedSnowfallValue(
+        let winterSnowfallSizeValue = Self.rebasedSnowfallValue(
             defaults, key: Keys.winterSnowfallSize,
             range: Self.winterSnowfallSizeRange, rebased: snowfallRebased)
-        winterSnowfallCount = Self.rebasedSnowfallValue(
+        let winterSnowfallCountValue = Self.rebasedSnowfallValue(
             defaults, key: Keys.winterSnowfallCount,
             range: Self.winterSnowfallCountRange, rebased: snowfallRebased)
+        winterSnowfallSize = winterSnowfallSizeValue
+        winterSnowfallCount = winterSnowfallCountValue
         if !snowfallRebased {
-            defaults.set(winterSnowfallSize, forKey: Keys.winterSnowfallSize)
-            defaults.set(winterSnowfallCount, forKey: Keys.winterSnowfallCount)
+            defaults.set(winterSnowfallSizeValue, forKey: Keys.winterSnowfallSize)
+            defaults.set(winterSnowfallCountValue, forKey: Keys.winterSnowfallCount)
             defaults.set(true, forKey: Keys.winterSnowfallRebased)
         }
         winterSnowfallSpeed = min(max(defaults.object(forKey: Keys.winterSnowfallSpeed) as? Double ?? 1.0, Self.winterSnowfallSpeedRange.lowerBound), Self.winterSnowfallSpeedRange.upperBound)
