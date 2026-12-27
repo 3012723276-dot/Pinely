@@ -562,12 +562,26 @@ final class SettingsManager: ObservableObject {
     }
 
     /// 冬季特别版：持续满屏下雪的冬季氛围层，默认开启。
+    /// 总开关：关掉时连带关掉横屏封面流下雪，设置里雪栏
+    /// 收起只留这一个开关；重新打开时默认同时打开横屏
+    /// 封面流下雪、整栏展开，封面流开关仍可再手动关掉
+    /// （手动关只影响封面流，不回头关总开关）。
     @Published var winterSnowfall: Bool {
-        didSet { UserDefaults.standard.set(winterSnowfall, forKey: Keys.winterSnowfall) }
+        didSet {
+            UserDefaults.standard.set(winterSnowfall, forKey: Keys.winterSnowfall)
+            if winterSnowfall {
+                if !oldValue, !winterSnowfallCoverFlow {
+                    winterSnowfallCoverFlow = true
+                }
+            } else if winterSnowfallCoverFlow {
+                winterSnowfallCoverFlow = false
+            }
+        }
     }
 
-    /// 横屏封面流状态下是否下雪，默认开启；与冬季下雪开关
-    /// 分开控制封面流里的雪。
+    /// 横屏封面流状态下是否下雪，默认开启；受冬季下雪总
+    /// 开关管辖，总开关关时它也关，总开关重新打开时它
+    /// 默认跟着打开，之后可手动关。
     @Published var winterSnowfallCoverFlow: Bool {
         didSet { UserDefaults.standard.set(winterSnowfallCoverFlow, forKey: Keys.winterSnowfallCoverFlow) }
     }
@@ -655,8 +669,15 @@ final class SettingsManager: ObservableObject {
         fluidNowPlayingBackground = defaults.object(
             forKey: Keys.fluidNowPlayingBackground) as? Bool ?? true
         coverFlowEnabled = defaults.object(forKey: Keys.coverFlowEnabled) as? Bool ?? true
-        winterSnowfall = defaults.object(forKey: Keys.winterSnowfall) as? Bool ?? true
-        winterSnowfallCoverFlow = defaults.object(forKey: Keys.winterSnowfallCoverFlow) as? Bool ?? true
+        let storedWinterSnowfall = defaults.object(forKey: Keys.winterSnowfall) as? Bool ?? true
+        winterSnowfall = storedWinterSnowfall
+        // 总开关关着时封面流开关不许单独开着（旧版本存下
+        // 的冬季关/封面流开状态在这里纠正并写回）。
+        winterSnowfallCoverFlow = storedWinterSnowfall
+            && (defaults.object(forKey: Keys.winterSnowfallCoverFlow) as? Bool ?? true)
+        if !storedWinterSnowfall {
+            defaults.set(false, forKey: Keys.winterSnowfallCoverFlow)
+        }
         winterSnowfallSize = min(max(defaults.object(forKey: Keys.winterSnowfallSize) as? Double ?? 1.0, Self.winterSnowfallSizeRange.lowerBound), Self.winterSnowfallSizeRange.upperBound)
         winterSnowfallCount = min(max(defaults.object(forKey: Keys.winterSnowfallCount) as? Double ?? 1.0, Self.winterSnowfallCountRange.lowerBound), Self.winterSnowfallCountRange.upperBound)
         winterSnowfallSpeed = min(max(defaults.object(forKey: Keys.winterSnowfallSpeed) as? Double ?? 1.0, Self.winterSnowfallSpeedRange.lowerBound), Self.winterSnowfallSpeedRange.upperBound)

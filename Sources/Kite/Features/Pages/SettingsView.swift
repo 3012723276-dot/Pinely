@@ -48,19 +48,36 @@ struct SettingsView: View {
         Form {
             #if os(iOS)
             Section("冬季下雪") {
-                Toggle("冬季下雪", isOn: $settings.winterSnowfall)
+                Toggle("冬季下雪", isOn: Binding(
+                    get: { settings.winterSnowfall },
+                    set: { newValue in
+                        withAnimation {
+                            settings.winterSnowfall = newValue
+                        }
+                    }
+                ))
                     .tint(.green)
-                Text("冬季特别版：界面持续满屏下雪，营造冬季氛围")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("横屏封面流下雪", isOn: $settings.winterSnowfallCoverFlow)
-                    .tint(.green)
-                Text("横屏封面流状态下是否下雪")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                snowfallSlider("雪花大小", value: $settings.winterSnowfallSize, range: SettingsManager.winterSnowfallSizeRange)
-                snowfallSlider("雪花数量", value: $settings.winterSnowfallCount, range: SettingsManager.winterSnowfallCountRange)
-                snowfallSlider("雪花速度", value: $settings.winterSnowfallSpeed, range: SettingsManager.winterSnowfallSpeedRange)
+                // 冬季下雪关时整栏收起，只留上面的冬季开关；
+                // 横屏封面流开关同时被关（SettingsManager 里
+                // 连带关闭），三个数值调节也不再显示。重新
+                // 打开冬季开关时整栏展开，横屏封面流开关默认
+                // 同时打开（可再手动关），三个数值调节回来。
+                if settings.winterSnowfall {
+                    Text("冬季特别版：界面持续满屏下雪，营造冬季氛围")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("横屏封面流下雪", isOn: $settings.winterSnowfallCoverFlow)
+                        .tint(.green)
+                    Text("横屏封面流状态下是否下雪")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    snowfallSlider("雪花大小", value: $settings.winterSnowfallSize, range: SettingsManager.winterSnowfallSizeRange)
+                    snowfallSlider("雪花数量", value: $settings.winterSnowfallCount, range: SettingsManager.winterSnowfallCountRange)
+                    snowfallSlider("雪花速度", value: $settings.winterSnowfallSpeed, range: SettingsManager.winterSnowfallSpeedRange)
+                    Text("长按数值可手动编辑")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             #endif
 
@@ -197,27 +214,14 @@ struct SettingsView: View {
                 Toggle("主界面环境色", isOn: $settings.showMainWindowAmbientBackground)
                     .tint(.green)
                 if settings.showMainWindowAmbientBackground {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("背景色强度")
-                            Spacer()
-                            Text("\(Int(settings.mainWindowAmbientBackgroundIntensity * 100))%")
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(
-                            value: $settings.mainWindowAmbientBackgroundIntensity,
-                            in: SettingsManager.mainWindowAmbientBackgroundIntensityRange,
-                            step: 0.1
-                        )
-                        .tint(.primary)
-                        HStack {
-                            Text("50%")
-                            Spacer()
-                            Text("150%")
-                        }
+                    PercentSliderRow(
+                        title: "背景色强度",
+                        value: $settings.mainWindowAmbientBackgroundIntensity,
+                        range: SettingsManager.mainWindowAmbientBackgroundIntensityRange
+                    )
+                    Text("长按数值可手动编辑")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    }
                 }
                 #if os(macOS)
                 Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
@@ -440,31 +444,69 @@ struct SettingsView: View {
     }
 
     #if os(iOS)
-    @ViewBuilder
     private func snowfallSlider(
         _ title: LocalizedStringKey,
         value: Binding<Double>,
         range: ClosedRange<Double>
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text("\(Int(value.wrappedValue * 100))%")
-                    .foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: range, step: 0.1)
-                .tint(.primary)
-            HStack {
-                Text("\(Int(range.lowerBound * 100))%")
-                Spacer()
-                Text("\(Int(range.upperBound * 100))%")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
+        PercentSliderRow(title: title, value: value, range: range)
     }
     #endif
+
+    private struct PercentSliderRow: View {
+        let title: LocalizedStringKey
+        @Binding var value: Double
+        let range: ClosedRange<Double>
+        @State private var isEditingValue = false
+        @State private var editText = ""
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    Text("\(Int((value * 100).rounded()))%")
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+                .onLongPressGesture {
+                    editText = "\(Int((value * 100).rounded()))"
+                    isEditingValue = true
+                }
+                Slider(value: $value, in: range, step: 0.01)
+                    .tint(.primary)
+                HStack {
+                    Text("\(Int(range.lowerBound * 100))%")
+                    Spacer()
+                    Text("\(Int(range.upperBound * 100))%")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .alert(title, isPresented: $isEditingValue) {
+                #if os(iOS)
+                TextField("\(Int(range.lowerBound * 100))–\(Int(range.upperBound * 100))", text: $editText)
+                    .keyboardType(.numberPad)
+                #else
+                TextField("\(Int(range.lowerBound * 100))–\(Int(range.upperBound * 100))", text: $editText)
+                #endif
+                Button("取消", role: .cancel) {}
+                Button("保存") { commitEdit() }
+            } message: {
+                Text("输入百分比数值")
+            }
+        }
+
+        private func commitEdit() {
+            let cleaned = editText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "%", with: "")
+            guard let percent = Double(cleaned) else { return }
+            let clamped = min(max(percent, range.lowerBound * 100),
+                              range.upperBound * 100)
+            value = clamped.rounded() / 100
+        }
+    }
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"

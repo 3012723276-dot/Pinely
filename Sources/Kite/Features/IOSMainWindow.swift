@@ -99,7 +99,14 @@ public struct IOSMainWindow: View {
     public var body: some View {
         presentationRoot
             .overlay {
-                if hidesTabBarForLandscapeCoverFlow ? settings.winterSnowfallCoverFlow : settings.winterSnowfall {
+                // 「冬季下雪」是总开关（2026-12-27 改）：关掉
+                // 时连带关掉「横屏封面流下雪」，哪儿都不下雪；
+                // 总开关开着时，横屏封面流再看封面流开关。
+                // 判定不借 hidesTabBarForLandscapeCoverFlow——
+                // 那条带登录/内容门槛，会误杀封面流的雪。
+                if settings.winterSnowfall
+                    && (!isLandscapeCoverFlowSnowContext
+                        || settings.winterSnowfallCoverFlow) {
                     WinterSnowfallView(
                         size: settings.winterSnowfallSize,
                         count: settings.winterSnowfallCount,
@@ -300,6 +307,27 @@ public struct IOSMainWindow: View {
     /// as Android. Rotating back to portrait restores both. Other
     /// landscape pages keep them; this only applies where Cover
     /// Flow is showing.
+    /// 横屏封面流下雪的判定：只看是不是横屏封面流页面，
+    /// 不带登录/内容门槛；是否真下雪还要过冬季总开关。
+    private var isLandscapeCoverFlowSnowContext: Bool {
+        guard settings.coverFlowEnabled, verticalSizeClass == .compact else {
+            return false
+        }
+        if selectedTab == .library, libraryPath.isEmpty {
+            return true
+        }
+        switch binding(for: selectedTab).wrappedValue.last {
+        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_),
+             .localPlaylist(_), .album(_), .artist(_),
+             .platformArtist(_), .downloaded, .localMusic,
+             .crossPlatformFavorites, .likedSongs, .library,
+             .cloud, .collections, .daily, .localPlaylists:
+            return true
+        default:
+            return false
+        }
+    }
+
     private var hidesTabBarForLandscapeCoverFlow: Bool {
         guard settings.coverFlowEnabled, verticalSizeClass == .compact else {
             return false

@@ -100,7 +100,12 @@ private final class SnowEmitterUIView: UIView {
         emitter.emitterMode = .surface
         emitter.renderMode = .unordered
         if prewarm {
-            emitter.beginTime = CACurrentMediaTime() - 16 // 预热：进页面即有雪，不从空开始
+            // 预热：进页面即满屏有雪。偏移必须小于粒子寿命
+            // （14/speed 秒）——此前写死 16 秒超过寿命，预热的
+            // 粒子全死了，冬季关、封面流开时刚进封面流几乎
+            // 看不见雪，要等十几秒才慢慢铺满。10/speed 秒让
+            // 粒子年龄分布在 0–10 秒、铺满整个屏幕高度。
+            emitter.beginTime = CACurrentMediaTime() - 10 / speed
         }
 
         let cell = CAEmitterCell()
