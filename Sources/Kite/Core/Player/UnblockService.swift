@@ -33,8 +33,7 @@ enum UnblockService {
         // failure fall-through exactly as before.
         var attempts: [(AudioSourceID, Task<ResolvedAudioSource?, Never>)] = []
         // Beta31: collection order is the user's 查看音源
-        // order (locked sources included — they can be
-        // reordered, just not switched off).
+        // order; only enabled sources are tried.
         for id in orderedSources {
             guard enabledSources.contains(id),
                   !attemptedSources.contains(id) else { continue }

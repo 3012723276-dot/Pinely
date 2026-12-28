@@ -7,6 +7,80 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.1.9 - 2026-12-29
+
+### **Added**
+
+·Added many unknown bugs.
+·Added Xinghai as a built-in audio source, covering Qishui Music.
+·QQ Music and Qishui Music tracks now open the matching artist's album page from the player.
+·Artist pages on NetEase, QQ Music and Qishui Music now show all songs in the platform's own order.
+
+### **Fixed**
+
+·Fixed Storage Space in Settings not opening when tapped.
+·Fixed QQ Music artist search returning no results.
+·Fixed artist pages only showing part of the songs.
+·Fixed the platform picker showing on the search page before searching.
+·Fixed liked-song and Douyin Favorites covers not syncing across the app and landscape Cover Flow.
+·Fixed songs in local playlist search results not supporting swipe to delete.
+·Fixed the plugin swipe-to-delete button showing as a blank white circle.
+·Fixed audio source plugins timing out and grey songs failing to play.
+·Fixed snowfall not showing on the player page.
+·Fixed Qishui Music listening-time reporting (seeking no longer inflates seconds, repeat-one reports again, skipping no longer counts as finishing).
+·Fixed returning from an album opened from the landscape player not going back to the player.
+·Fixed Audio Sources becoming unresponsive after toggling or reordering a source.
+·Fixed some known issues.
+
+### **Improved**
+
+·QQ Music and Qishui Music artist pages now match the NetEase artist page style.
+·Built-in audio sources no longer appear on the Plugins page, only in Audio Sources.
+·Removed the 1010 and Qilingmiao built-in audio sources, keeping Dialen and Xinghai.
+·Membership badges are now shown by default.
+·Plugin audio sources are now enabled by default.
+·QQ Music, Qishui Music and pyncmd audio sources can now be turned off.
+·Audio Sources now only shows the sorting hint, and all switches look the same.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### **新增**
+
+·新增许多未知Bug。
+·新增星海内置音源，支持汽水音乐。
+·QQ音乐、汽水音乐在播放页点击专辑可以跳转到对应歌手的对应专辑页。
+·网易云、QQ音乐、汽水音乐歌手主页全部歌曲完整显示，顺序与对应软件一致。
+
+### **修复**
+
+·修复设置里存储空间点了没用的问题。
+·修复QQ音乐搜索歌手没结果的问题。
+·修复歌手主页歌曲只显示一部分的问题。
+·修复搜索页没搜东西时显示平台选择的问题。
+·修复我喜欢的音乐、抖音收藏封面在其他地方和横屏封面流不同步的问题。
+·修复本地歌单搜索出来的歌不能左滑删除的问题。
+·修复插件左滑删除按钮是白色圆圈的问题，改为红色图标。
+·修复音源插件超时、灰度歌曲播不了的问题。
+·修复播放页不下雪的问题。
+·修复汽水音乐听歌时长上报不准的问题（拖进度不再虚报秒数、单曲循环第二遍重新上报、切歌不再冒充播完）。
+·修复播放页横屏跳转专辑后点返回不回播放页的问题。
+·修复查看音源开关或排序一次后其他操作点不动的问题。
+·修复一些已知问题。
+
+### **改进**
+
+·QQ音乐、汽水音乐歌手主页样式改为网易云歌手主页样式。
+·内置音源不在插件页显示，只在查看音源里显示。
+·删除1010、七零喵内置音源，只保留Dialen和星海。
+·显示会员标识默认开启。
+·启用插件音源默认开启。
+·QQ音乐、汽水音乐、pyncmd音源不再锁定，可以关闭。
+·查看音源只保留排序提示，开关样式统一。
+
+以上仅作为本次更新的大致内容的介绍，具体软件的更新请以实际软件内的更新为主。
+
 ## iOS 0.1.8 - 2026-12-27
 
 ### **Added**

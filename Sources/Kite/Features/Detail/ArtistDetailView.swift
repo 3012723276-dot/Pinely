@@ -160,9 +160,17 @@ struct ArtistDetailView: View {
             isFollowed = response.artist.followed
             isLoading = false
 
-            if let result = try? await NeteaseAPI.artistAlbums(id: artistID, limit: 60) {
-                albums = result.hotAlbums.filter { $0.size > 1 }
-                epsAndSingles = result.hotAlbums.filter { $0.size <= 1 }
+            // All songs in hot order, not just the 50-song
+            // hotSongs head; the head stays on screen while
+            // pages load and if the full fetch fails.
+            if let all = try? await NeteaseAPI.artistAllSongs(
+                id: artistID), all.count > hotSongs.count {
+                hotSongs = all
+            }
+            if let allAlbums = try? await NeteaseAPI
+                .artistAllAlbums(id: artistID) {
+                albums = allAlbums.filter { $0.size > 1 }
+                epsAndSingles = allAlbums.filter { $0.size <= 1 }
             }
             if account.isLoggedIn {
                 similar = (try? await NeteaseAPI.similarArtists(id: artistID)) ?? []

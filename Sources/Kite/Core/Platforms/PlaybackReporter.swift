@@ -33,13 +33,15 @@ enum PlaybackReporter {
     }
 
     /// Actual seconds to report: never negative, never past the
-    /// track's own duration (a seek to the end must not inflate the
-    /// listening time beyond the song).
+    /// track's own duration. `progress` is the player's accumulated
+    /// listened time, not the playhead position, and completing a
+    /// track must not inflate it to the full duration — seeking to
+    /// the end after 30s listened reports 30s, not the whole song.
     static func reportSeconds(progress: TimeInterval,
                               duration: TimeInterval,
                               completed: Bool) -> Int {
-        let raw = completed ? duration : progress
-        let capped = duration > 0 ? min(raw, duration) : raw
+        _ = completed
+        let capped = duration > 0 ? min(progress, duration) : progress
         return max(0, Int(capped))
     }
 
@@ -61,7 +63,7 @@ enum PlaybackReporter {
     }
 
     static func reportFinish(track: Track, neteaseSourceID: Int,
-                             seconds: Int) {
+                             seconds: Int, completed: Bool = false) {
         guard seconds > 0 else { return }
         switch target(for: track) {
         case .netease:
@@ -78,8 +80,8 @@ enum PlaybackReporter {
             }
         case .soda(let ref):
             Task.detached {
-                await SodaMusicClient.reportPlayFinish(ref: ref,
-                                                       seconds: seconds)
+                await SodaMusicClient.reportPlayFinish(
+                    ref: ref, seconds: seconds, completed: completed)
             }
         case .none:
             break

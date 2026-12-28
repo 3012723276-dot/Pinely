@@ -613,6 +613,55 @@ enum NeteaseAPI {
         try await weapi(ArtistResponse.self, "/v1/artist/\(id)")
     }
 
+    struct ArtistSongsResponse: Decodable {
+        let songs: [Track]
+        let total: Int?
+        let more: Bool?
+    }
+
+    /// One page of the artist's songs in hot order — the same
+    /// order `/v1/artist`'s hotSongs head uses, continued past
+    /// its 50-song cap.
+    static func artistSongs(id: Int, limit: Int = 50,
+                            offset: Int = 0)
+        async throws -> ArtistSongsResponse {
+        try await weapi(ArtistSongsResponse.self, "/v1/artist/songs",
+                        ["id": id, "private_cloud": true,
+                         "work_type": 1, "order": "hot",
+                         "offset": offset, "limit": limit,
+                         "total": true])
+    }
+
+    /// Every song by the artist, server hot order preserved
+    /// page by page (never re-sorted locally), deduped by id
+    /// keeping first occurrence. A later page failing keeps
+    /// the pages already fetched instead of blanking the page.
+    static func artistAllSongs(id: Int) async throws -> [Track] {
+        var songs: [Track] = []
+        var seen = Set<Int>()
+        var offset = 0
+        for page in 0..<100 {
+            let response: ArtistSongsResponse
+            do {
+                response = try await artistSongs(
+                    id: id, limit: 50, offset: offset)
+            } catch {
+                if page == 0 { throw error }
+                break
+            }
+            if response.songs.isEmpty { break }
+            for song in response.songs
+            where seen.insert(song.id).inserted {
+                songs.append(song)
+            }
+            offset += response.songs.count
+            if response.more == false { break }
+            if let total = response.total, total > 0,
+               offset >= total { break }
+        }
+        return songs
+    }
+
     struct ArtistAlbumsResponse: Decodable {
         let hotAlbums: [AlbumSummary]
         let more: Bool?
@@ -621,6 +670,32 @@ enum NeteaseAPI {
     static func artistAlbums(id: Int, limit: Int = 100, offset: Int = 0) async throws -> ArtistAlbumsResponse {
         try await weapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
                         ["limit": limit, "offset": offset, "total": true])
+    }
+
+    /// Every album by the artist in server order (the artist
+    /// page used to cap the shelf at 60 of e.g. 86 albums).
+    static func artistAllAlbums(id: Int) async throws -> [AlbumSummary] {
+        var albums: [AlbumSummary] = []
+        var seen = Set<Int>()
+        var offset = 0
+        for page in 0..<20 {
+            let response: ArtistAlbumsResponse
+            do {
+                response = try await artistAlbums(
+                    id: id, limit: 100, offset: offset)
+            } catch {
+                if page == 0 { throw error }
+                break
+            }
+            if response.hotAlbums.isEmpty { break }
+            for album in response.hotAlbums
+            where seen.insert(album.id).inserted {
+                albums.append(album)
+            }
+            offset += response.hotAlbums.count
+            if response.more == false { break }
+        }
+        return albums
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {

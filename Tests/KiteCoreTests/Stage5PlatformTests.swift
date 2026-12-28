@@ -51,6 +51,40 @@ struct Stage5PlatformTests {
         #expect(decoded.platformRef?.extra?["songID"] == "123")
     }
 
+    @Test func platformAlbumRefCarriesArtistForAlbumPage() throws {
+        // QQ: album mid + artist ride along to the QQ album page.
+        let qq = PlatformTrackRef(
+            platformID: "qqmusic", trackID: "m1", title: "晴天",
+            artist: "周杰伦", album: "叶惠美",
+            extra: ["albumID": "alb1"])
+        #expect(qq.albumPlaylistRef?.playlistID == "album:alb1")
+        #expect(qq.albumPlaylistRef?.title == "叶惠美")
+        #expect(qq.albumPlaylistRef?.artistName == "周杰伦")
+        #expect(Track(platformRef: qq).nowPlayingAlbumDestination
+                == .platformPlaylist(qq.albumPlaylistRef!))
+
+        // 汽水 without an album id resolves by album name + artist.
+        let soda = PlatformTrackRef(
+            platformID: "qishui", trackID: "s1", title: "歌",
+            artist: "歌手", album: "专辑")
+        #expect(soda.albumPlaylistRef?.playlistID == "album:专辑")
+        #expect(soda.albumPlaylistRef?.artistName == "歌手")
+
+        // QQ without an album mid has no album page to open.
+        let qqNoAlbum = PlatformTrackRef(
+            platformID: "qqmusic", trackID: "m2", title: "歌",
+            artist: "歌手", album: "专辑")
+        #expect(qqNoAlbum.albumPlaylistRef == nil)
+        #expect(Track(platformRef: qqNoAlbum)
+                .nowPlayingAlbumDestination == nil)
+
+        // Old persisted refs without artistName still decode.
+        let old = try JSONDecoder().decode(
+            PlatformPlaylistRef.self,
+            from: Data(#"{"platformID":"qishui","playlistID":"album:1","title":"专辑"}"#.utf8))
+        #expect(old.artistName == nil)
+    }
+
     @Test func platformRefDecodingIsTolerant() throws {
         let json = #"{"trackID": 42, "title": "只有标题"}"#
         let ref = try JSONDecoder().decode(

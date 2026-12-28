@@ -770,12 +770,14 @@ struct NowPlayingView: View {
     }
 
     /// Album the artwork tap should open, when the setting is on and the
-    /// current track carries a usable album reference.
-    private var artworkAlbum: AlbumRef? {
+    /// current track carries a usable album reference. QQ音乐/汽水音乐
+    /// tracks open that platform's album page, not NetEase's.
+    private var artworkAlbum: (name: String, destination: Destination)? {
         guard settings.openAlbumOnArtworkClick,
-              let album = player.currentTrack?.album,
-              album.id > 0, !album.name.isEmpty else { return nil }
-        return album
+              let track = player.currentTrack,
+              let destination = track.nowPlayingAlbumDestination
+        else { return nil }
+        return (track.nowPlayingAlbumName, destination)
     }
 
     /// Opens the current album from an artwork tap. Returns false when the
@@ -783,7 +785,7 @@ struct NowPlayingView: View {
     @discardableResult
     private func openArtworkAlbum() -> Bool {
         guard let album = artworkAlbum else { return false }
-        onOpenDestination(.album(album.id))
+        onOpenDestination(album.destination)
         return true
     }
 
@@ -791,7 +793,7 @@ struct NowPlayingView: View {
         Group {
             if let album = artworkAlbum {
                 Button {
-                    onOpenDestination(.album(album.id))
+                    onOpenDestination(album.destination)
                 } label: {
                     artworkSurface(size: size)
                 }

@@ -47,6 +47,10 @@ struct PlaybackReportTests {
         // Seeking past the end never inflates listening time.
         #expect(PlaybackReporter.reportSeconds(
             progress: 999, duration: 200, completed: false) == 200)
+        // Completing after a seek reports listened time only,
+        // not the full track duration.
+        #expect(PlaybackReporter.reportSeconds(
+            progress: 30, duration: 200, completed: true) == 30)
         #expect(PlaybackReporter.reportSeconds(
             progress: -5, duration: 200, completed: false) == 0)
     }

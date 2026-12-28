@@ -94,6 +94,57 @@ struct Beta17Tests {
         #expect(r2.playlists.first?.playlistID == "9578603072")
     }
 
+    @Test func qqFilteredSearchIsBlockedNotEmpty() throws {
+        // Risk-filter shape (verified live on Android
+        // 2026-12-26): code 2001, is_filter -12, lists empty.
+        // It must read as blocked so search retries anonymously
+        // and falls back to smartbox, not as "没有找到歌手".
+        let filtered = """
+        {"req_1":{"code":2001,"data":{"body":{
+        "song":{"list":[]},"singer":{"list":[]},
+        "album":{"list":[]},"songlist":{"list":[]}},
+        "meta":{"sum":0,"is_filter":-12}}}}
+        """
+        let outcome = try QQMusicClient.parseMusicuSearchOutcome(
+            Data(filtered.utf8))
+        #expect(outcome.blocked)
+        #expect(outcome.filtered)
+        #expect(outcome.code == 2001)
+        #expect(outcome.isFilter == -12)
+        // Direct callers still get the explicit error.
+        #expect(throws: QQMusicClient.ClientError.self) {
+            try QQMusicClient.parseMusicuSearch(Data(filtered.utf8))
+        }
+        // Genuine no-match is not blocked.
+        let empty = """
+        {"req_1":{"code":0,"data":{"body":{
+        "song":{"list":[]},"singer":{"list":[]},
+        "album":{"list":[]},"songlist":{"list":[]}},
+        "meta":{"sum":0,"is_filter":0}}}}
+        """
+        #expect(try !QQMusicClient.parseMusicuSearchOutcome(
+            Data(empty.utf8)).blocked)
+    }
+
+    @Test func qqSmartboxParsesSingerRows() throws {
+        // data.singer.itemlist mid/name/pic (verified live on
+        // Android 2026-12-26): the 歌手-tab fallback source.
+        let json = """
+        {"code":0,"data":{
+        "song":{"itemlist":[]},
+        "album":{"itemlist":[]},
+        "singer":{"itemlist":[
+          {"mid":"0025NhlN2yWrP4","name":"周杰伦",
+           "pic":"http://y.gtimg.cn/T001.jpg"}]}}}
+        """
+        let result = try QQMusicClient.parseSmartboxSearch(
+            Data(json.utf8))
+        #expect(result.artists.first?.artistID == "0025NhlN2yWrP4")
+        #expect(result.artists.first?.name == "周杰伦")
+        #expect(result.artists.first?.avatarURL?
+            .hasPrefix("https://") == true)
+    }
+
     @Test func sodaCategorizedSearchParsesArtistAndAlbum() throws {
         // entity shapes verified live 2026-12-25 (search/all).
         let payload = """

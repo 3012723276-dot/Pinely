@@ -95,7 +95,7 @@ struct MembershipBadgeView: View {
 /// Beta8:「我的」header account switcher.
 ///
 /// The header shows the current display account (avatar + nickname,
-/// membership badge when 设置 → 显示会员标识 is on — off by
+/// membership badge when 设置 → 显示会员标识 is on — on by
 /// default) with a chevron.down switch mark after the nickname.
 /// Tapping expands every signed-in platform account (avatar,
 /// nickname, badge, platform caption at the right edge), an

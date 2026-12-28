@@ -69,6 +69,21 @@ public struct IOSMainWindow: View {
     @State private var libraryPath: [Destination] = []
     @State private var iPadPath: [Destination] = []
 
+    /// 播放页横屏点专辑跳进专辑页（横屏即封面流）后，点
+    /// 上面的返回要回到播放页（2026-12-29 反馈）：跳之前
+    /// 播放页已被关掉、专辑只是塞进当前 tab 栈，系统返回
+    /// 只能落到栈里上一页。记下这次跳转落在哪条栈、多深，
+    /// 该页被返回弹掉（栈深正好少一层）时重新打开播放页。
+    /// 只记横屏时从播放页跳的专辑，竖屏跳转和普通页面
+    /// 跳转行为不变；从专辑再往深处跳、再退回专辑不触发。
+    @State private var playerAlbumReturn: PlayerAlbumReturn?
+
+    private struct PlayerAlbumReturn {
+        /// nil = iPad 的 iPadPath。
+        let tab: IOSTab?
+        let depth: Int
+    }
+
     public init() {}
 
     /// Pages locked to portrait on iPhone (2026-12-27): the
@@ -126,6 +141,25 @@ public struct IOSMainWindow: View {
             }
             .onChange(of: locksPortraitForCurrentPage) { locked in
                 IOSOrientationLock.update(lockedToPortrait: locked)
+            }
+            // 播放页横屏跳专辑后点返回回播放页：盯各条栈深。
+            .onChange(of: homePath.count) { depth in
+                handlePathChange(tab: .home, depth: depth)
+            }
+            .onChange(of: explorePath.count) { depth in
+                handlePathChange(tab: .explore, depth: depth)
+            }
+            .onChange(of: fmPath.count) { depth in
+                handlePathChange(tab: .fm, depth: depth)
+            }
+            .onChange(of: searchPath.count) { depth in
+                handlePathChange(tab: .search, depth: depth)
+            }
+            .onChange(of: libraryPath.count) { depth in
+                handlePathChange(tab: .library, depth: depth)
+            }
+            .onChange(of: iPadPath.count) { depth in
+                handlePathChange(tab: nil, depth: depth)
             }
             .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !player.showNowPlaying))
             .modifier(MeteredDownloadAlert(enabled: !player.showNowPlaying))
@@ -320,11 +354,17 @@ public struct IOSMainWindow: View {
             usesSystemInteractiveDismissal: usesSystemInteractiveDismissal,
             dismissAnimation: dismissAnimation
         ) {
-            NowPlayingView(onOpenDestination: openDestination)
+            NowPlayingView(onOpenDestination: openDestinationFromPlayer)
                 .environmentObject(player)
                 .environmentObject(account)
                 .environmentObject(settings)
         }
+        // 播放页下雪：播放页是 fullScreenCover，主界面
+        // 那层雪在它底下、且打开播放页时主层暂停，所以
+        // 给播放页自己挂一层（同弹窗雪层）：跟冬季总开关、
+        // 大小/数量/速度、倾斜开关走，不拦截触摸，
+        // 下拉关闭/点封面/歌词滚动都不受影响。
+        .sheetSnowfall()
         .modifier(NowPlayingLoginPresenter())
     }
 
@@ -540,6 +580,46 @@ public struct IOSMainWindow: View {
         var destinations = path.wrappedValue
         destinations.appendIfNotCurrent(destination)
         path.wrappedValue = destinations
+    }
+
+    /// 播放页里点歌手/专辑等跳转：横屏跳专辑（网易云
+    /// .album、QQ/汽水 .platformPlaylist 专辑页，横屏都
+    /// 是封面流）记一笔返回目标，专辑页点返回回播放页；
+    /// 其他跳转清掉旧记录，免得过期记录之后误触发。
+    private func openDestinationFromPlayer(_ destination: Destination) {
+        let isAlbum: Bool
+        switch destination {
+        case .album(_), .platformPlaylist(_):
+            isAlbum = true
+        default:
+            isAlbum = false
+        }
+        guard isAlbum, verticalSizeClass == .compact else {
+            playerAlbumReturn = nil
+            openDestination(destination)
+            return
+        }
+        openDestination(destination)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            playerAlbumReturn = PlayerAlbumReturn(
+                tab: nil, depth: iPadPath.count)
+        } else {
+            playerAlbumReturn = PlayerAlbumReturn(
+                tab: selectedTab,
+                depth: binding(for: selectedTab).wrappedValue.count)
+        }
+    }
+
+    /// 栈深变化时看是不是记下的专辑页被返回弹掉了：
+    /// 正好少一层才算点返回（一次清栈回根不算），
+    /// 是就清记录并重新打开播放页。
+    private func handlePathChange(tab: IOSTab?, depth: Int) {
+        guard let pending = playerAlbumReturn,
+              pending.tab == tab,
+              depth == pending.depth - 1
+        else { return }
+        playerAlbumReturn = nil
+        player.showNowPlaying = true
     }
 
     @ViewBuilder
@@ -994,7 +1074,12 @@ struct IOSLibraryView: View {
                         ForEach(account.subscribedPlaylists) { playlist in
                             NavigationLink(value: Destination.playlist(playlist.id)) {
                                 HStack(spacing: 10) {
-                                    CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
+                                    LikedCoverArtwork(
+                                        platformID: "netease",
+                                        enabled: playlist.isLikedSongsList,
+                                        fallbackURL: playlist.coverURL?
+                                            .resizedImageURL(80),
+                                        editable: false)
                                         .frame(width: 32, height: 32)
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     VStack(alignment: .leading, spacing: 1) {

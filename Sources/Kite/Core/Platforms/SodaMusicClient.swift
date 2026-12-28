@@ -88,12 +88,14 @@ enum SodaMusicClient {
     }
 
     private static func searchData(_ path: String,
-                                   _ keyword: String) async throws -> Data {
+                                   _ keyword: String,
+                                   cursor: String = "")
+        async throws -> Data {
         var components = URLComponents(
             string: "https://api.qishui.com/luna/pc/search/\(path)")!
         components.queryItems = baseQueryItems() + [
             .init(name: "q", value: keyword),
-            .init(name: "cursor", value: ""),
+            .init(name: "cursor", value: cursor),
             .init(name: "search_id", value: ""),
             .init(name: "search_method", value: "input"),
             .init(name: "from_search_id", value: ""),
@@ -126,6 +128,131 @@ enum SodaMusicClient {
             return try parseSearch(
                 try await searchData("playlist", keyword))
         }
+    }
+
+    /// Next-page cursor of one search group; nil when the
+    /// group reports has_more=false or an empty cursor
+    /// (search/all's tracks group always does — verified
+    /// live 2026-12-28 — while search/album pages by 20).
+    static func searchNextCursor(_ data: Data,
+                                 groupID: String) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              let groups = root["result_groups"]
+                as? [[String: Any]] else { return nil }
+        for group in groups where group["id"] as? String == groupID {
+            guard (group["has_more"] as? NSNumber)?.boolValue
+                    == true,
+                  let next = group["next_cursor"] as? String,
+                  !next.isEmpty else { return nil }
+            return next
+        }
+        return nil
+    }
+
+    /// Artist page tracks, as complete as the unsigned API
+    /// allows: search/all only ever returns ~7 tracks for an
+    /// artist (its tracks group never pages), and no unsigned
+    /// artist-detail endpoint answers (probed 2026-12-28:
+    /// pc/artist/detail, pc/artist/tracks, pc/queue/detail
+    /// all 404). So: the search head first (hot order), then
+    /// every album by this artist (search/album paged by
+    /// cursor) expanded through album-title search, keeping
+    /// only rows on that album by this artist. Deduped by
+    /// track id + media type, first occurrence wins, so the
+    /// hot head keeps its order at the top.
+    static func artistTracks(name: String, artistID: String,
+                             trackCount: Int?)
+        async throws -> [PlatformTrackRef] {
+        func isMine(_ ref: PlatformTrackRef) -> Bool {
+            let ids = (ref.extra?["artistIDs"] ?? "")
+                .split(separator: ",").map(String.init)
+            if ids.contains(artistID) { return true }
+            return ids.isEmpty
+                && ref.artist.localizedCaseInsensitiveContains(name)
+        }
+        var tracks: [PlatformTrackRef] = []
+        var seen = Set<String>()
+        func append(_ refs: [PlatformTrackRef]) {
+            for ref in refs where isMine(ref) {
+                let key = ref.trackID + "|"
+                    + (ref.extra?["mediaType"] ?? "track")
+                if seen.insert(key).inserted { tracks.append(ref) }
+            }
+        }
+        append(try await searchSongs(keyword: name).tracks)
+        if let trackCount, trackCount > 0,
+           tracks.count >= trackCount {
+            return tracks
+        }
+        // All albums by this artist, cursor-paged.
+        var albums: [PlatformPlaylistRef] = []
+        var seenAlbums = Set<String>()
+        var cursor = ""
+        for _ in 0..<10 {
+            guard let data = try? await searchData(
+                    "album", name, cursor: cursor),
+                  let result = try? parseSearch(data)
+            else { break }
+            for album in result.albums
+            where seenAlbums.insert(album.playlistID).inserted {
+                let owner = album.artistName ?? ""
+                if owner.localizedCaseInsensitiveContains(name)
+                    || name.localizedCaseInsensitiveContains(owner)
+                        && !owner.isEmpty {
+                    albums.append(album)
+                }
+            }
+            guard let next = searchNextCursor(data,
+                                              groupID: "albums"),
+                  next != cursor else { break }
+            cursor = next
+        }
+        // Expand albums four at a time, merged back in album
+        // order regardless of completion order.
+        let capped = Array(albums.prefix(60))
+        var byIndex: [Int: [PlatformTrackRef]] = [:]
+        var start = 0
+        while start < capped.count {
+            let batch = Array(capped[start..<min(
+                start + 4, capped.count)])
+            let base = start
+            await withTaskGroup(
+                of: (Int, [PlatformTrackRef]).self
+            ) { group in
+                for (offset, album) in batch.enumerated() {
+                    group.addTask {
+                        let albumKey = album.playlistID
+                            .hasPrefix("album:")
+                            ? String(album.playlistID.dropFirst(6))
+                            : album.playlistID
+                        guard let data = try? await searchData(
+                                "all", album.title),
+                              let result = try? parseSearch(data)
+                        else { return (base + offset, []) }
+                        return (base + offset,
+                                result.tracks.filter {
+                                    $0.extra?["albumID"] == albumKey
+                                        || $0.album == album.title
+                                })
+                    }
+                }
+                for await (index, refs) in group {
+                    byIndex[index] = refs
+                }
+            }
+            start += batch.count
+            if let trackCount, trackCount > 0,
+               tracks.count
+                + byIndex.values.reduce(0, { $0 + $1.count })
+                >= trackCount * 2 {
+                break
+            }
+        }
+        for index in capped.indices {
+            append(byIndex[index] ?? [])
+        }
+        return tracks
     }
 
     // MARK: - Lyrics (Beta36 原平台)
@@ -3711,14 +3838,22 @@ enum SodaMusicClient {
     private static let sodaReportLock = NSLock()
 
     static func reportPlayStart(ref: PlatformTrackRef) async {
-        await enqueueSodaReport(trackID: ref.trackID, seconds: 0)
-        await sendSodaApplog(
+        // Three channels in parallel: the recently-played flush
+        // does a write plus a readback (and may chew through a
+        // backed-up outbox), and running it first delayed the
+        // audio_play applog past short plays — the finish events
+        // could land before the start event.
+        async let recent: Void = enqueueSodaReport(
+            trackID: ref.trackID, seconds: 0)
+        async let applog: Void = sendSodaApplog(
             events: [applogEvent("audio_play",
                                  trackID: ref.trackID,
                                  params: [:])],
             isPlaying: true,
             label: "开播", trackID: ref.trackID, seconds: 0)
-        await reportSodaPlayAction(trackID: ref.trackID)
+        async let action: Void = reportSodaPlayAction(
+            trackID: ref.trackID)
+        _ = await (recent, applog, action)
     }
 
     struct SodaReportEntry: Codable, Equatable {
@@ -3756,36 +3891,47 @@ enum SodaMusicClient {
     private static let sodaOutboxLock = NSLock()
 
     static func reportPlayFinish(ref: PlatformTrackRef,
-                                 seconds: Int) async {
+                                 seconds: Int,
+                                 completed: Bool = false) async {
         guard seconds >= 5, !ref.trackID.isEmpty else { return }
         // Duration applog fires on every finish, start
         // write or not — it is the only channel carrying
-        // listened seconds.
+        // listened seconds. A skip is not a finish: it
+        // reports audio_over(next) only, without the
+        // audio_finish / player_metrics(finish) pair that
+        // claims the track played through.
         let playedMS = seconds * 1000
         let totalSeconds = Double(ref.durationMS ?? 0) / 1000
         let pct = totalSeconds > 0
             ? min(1, Double(playedMS) / (totalSeconds * 1000)) : 0
-        await sendSodaApplog(events: [
+        var events = [
             applogEvent("audio_over", trackID: ref.trackID,
                         params: ["duration": playedMS,
                                  "duration_pct": pct,
-                                 "audio_over_status": "finished"]),
-            applogEvent("audio_finish", trackID: ref.trackID,
-                        params: ["duration": playedMS,
-                                 "duration_pct": pct,
-                                 "audio_finish_status": "finished",
-                                 "foreground_dur": playedMS,
-                                 "background_dur": 0,
-                                 "is_lyrics_move": 0,
-                                 "is_progress_bar_move": 0]),
-            applogEvent("player_metrics", trackID: ref.trackID,
-                        params: ["type": "finish",
-                                 "engine_version": "v4",
-                                 "cost": playedMS,
-                                 "duration": totalSeconds,
-                                 "extra_data": ""]),
-        ], isPlaying: false, label: "时长",
-           trackID: ref.trackID, seconds: seconds)
+                                 "audio_over_status":
+                                    completed ? "finished" : "next"]),
+        ]
+        if completed {
+            events.append(
+                applogEvent("audio_finish", trackID: ref.trackID,
+                            params: ["duration": playedMS,
+                                     "duration_pct": pct,
+                                     "audio_finish_status": "finished",
+                                     "foreground_dur": playedMS,
+                                     "background_dur": 0,
+                                     "is_lyrics_move": 0,
+                                     "is_progress_bar_move": 0]))
+            events.append(
+                applogEvent("player_metrics", trackID: ref.trackID,
+                            params: ["type": "finish",
+                                     "engine_version": "v4",
+                                     "cost": playedMS,
+                                     "duration": totalSeconds,
+                                     "extra_data": ""]))
+        }
+        await sendSodaApplog(events: events,
+                             isPlaying: false, label: "时长",
+                             trackID: ref.trackID, seconds: seconds)
         // Recently-played: start already wrote this play; a
         // finish write would just re-head the same row.
         // Only backfill when the start write never happened
@@ -3934,8 +4080,18 @@ enum SodaMusicClient {
     ) async {
         guard PlatformAccountStore.storedQishuiCookie != nil
         else { return }
+        let userID = await sodaUserID()
+        if userID.isEmpty {
+            // Without user_id the envelope cannot be
+            // credited to the account; still send (device
+            // identity may count), but never log it as a
+            // clean success.
+            await logFailure(
+                "汽水听歌\(label)上报：拿不到 user_id，"
+                + "applog 可能不计入官方时长 track=\(trackID)")
+        }
         let body = applogBody(deviceID: applogDeviceID(),
-                              userID: await sodaUserID(),
+                              userID: userID,
                               isPlaying: isPlaying, events: events)
         guard let data = try? JSONSerialization.data(
             withJSONObject: body) else { return }
@@ -4015,20 +4171,26 @@ enum SodaMusicClient {
                 "汽水最近播放上报：无 sessionid（只有车机凭证），"
                 + "接口必回1000016，请扫码登录重登")
         }
-        sodaReportLock.lock()
-        lastSodaReport = (trackID, Date())
-        sodaReportLock.unlock()
+        let entry = SodaReportEntry(trackID: trackID,
+                                    seconds: seconds)
         sodaOutboxLock.lock()
         var entries = loadSodaOutbox()
             .filter { $0.trackID != trackID }
-        entries.append(SodaReportEntry(trackID: trackID,
-                                       seconds: seconds))
+        entries.append(entry)
         if entries.count > 500 {
             entries.removeFirst(entries.count - 500)
         }
         saveSodaOutbox(entries)
         sodaOutboxLock.unlock()
-        await flushSodaReportOutbox()
+        // Only a write verified in readback counts as the
+        // start write; marking it before flushing made the
+        // finish path skip its backfill even when this
+        // write was rejected or dropped after retries.
+        if await flushSodaReportOutbox().contains(entry.id) {
+            sodaReportLock.lock()
+            lastSodaReport = (trackID, Date())
+            sodaReportLock.unlock()
+        }
     }
 
     static func loadSodaOutbox(
@@ -4048,13 +4210,31 @@ enum SodaMusicClient {
         }
     }
 
-    static func flushSodaReportOutbox() async {
+    /// One flush at a time: start/finish/next-song reports
+    /// fire detached and used to flush concurrently,
+    /// double-posting the same entries and racing the
+    /// attempts counters. Returns the entry ids verified
+    /// landed in readback during this flush.
+    private nonisolated(unsafe) static var sodaFlushing = false
+
+    @discardableResult
+    static func flushSodaReportOutbox() async -> Set<UUID> {
         guard PlatformAccountStore.storedQishuiCookie != nil
-        else { return }
+        else { return [] }
         sodaOutboxLock.lock()
+        if sodaFlushing {
+            sodaOutboxLock.unlock()
+            return []
+        }
+        sodaFlushing = true
         let entries = loadSodaOutbox()
         sodaOutboxLock.unlock()
-        guard !entries.isEmpty else { return }
+        defer {
+            sodaOutboxLock.lock()
+            sodaFlushing = false
+            sodaOutboxLock.unlock()
+        }
+        guard !entries.isEmpty else { return [] }
         var done = Set<UUID>()
         var bumped: [UUID: Int] = [:]
         for entry in entries {
@@ -4118,6 +4298,7 @@ enum SodaMusicClient {
             saveSodaOutbox(remaining)
             sodaOutboxLock.unlock()
         }
+        return done
     }
 
     /// Pure body builder (testable). Measured shape is
@@ -4519,7 +4700,9 @@ enum SodaMusicClient {
                         playlistID: "album:\(id)", title: name,
                         coverURL: coverURL(from: inner)?.absoluteString,
                         trackCount: intValue(
-                            inner, ["count_tracks", "track_count"])))
+                            inner, ["count_tracks", "track_count"]),
+                        artistName: artistNames(from: inner)
+                            .joined(separator: " / ")))
                 }
                 return
             }

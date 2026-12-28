@@ -758,7 +758,12 @@ struct AddToPlaylistSheet: View {
                                 add(to: playlist)
                             } label: {
                                 HStack(spacing: 10) {
-                                    CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
+                                    LikedCoverArtwork(
+                                        platformID: "netease",
+                                        enabled: playlist.isLikedSongsList,
+                                        fallbackURL: playlist.coverURL?
+                                            .resizedImageURL(80),
+                                        editable: false)
                                         .frame(width: 36, height: 36)
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     VStack(alignment: .leading, spacing: 2) {

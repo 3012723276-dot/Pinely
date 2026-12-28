@@ -125,16 +125,22 @@ struct LocalPlaylistsView: View {
             switch platform {
             case .qqmusic:
                 guard let qqPlaylists else { continue }
+                let likedID = QQMusicClient.likedPlaylist(
+                    in: qqPlaylists)?.id
                 items += qqPlaylists.created.map {
-                    Self.coverFlowItem($0, kind: "创建的歌单")
+                    Self.coverFlowItem($0, kind: "创建的歌单",
+                                       likedID: likedID)
                 }
                 items += qqPlaylists.subscribed.map {
-                    Self.coverFlowItem($0, kind: "收藏的歌单")
+                    Self.coverFlowItem($0, kind: "收藏的歌单",
+                                       likedID: likedID)
                 }
             case .qishui:
                 guard let sodaPlaylists else { continue }
+                let likedID = SodaMusicClient.likedPlaylist(
+                    in: sodaPlaylists)?.id
                 items += sodaPlaylists.map {
-                    Self.coverFlowItem($0, kind: nil)
+                    Self.coverFlowItem($0, kind: nil, likedID: likedID)
                 }
             default:
                 guard account.isLoggedIn else { continue }
@@ -146,6 +152,8 @@ struct LocalPlaylistsView: View {
                         subtitle: String(localized: "\(playlist.trackCount) 首")
                             + " · " + String(localized: "创建的歌单"),
                         coverURL: playlist.coverURL?.resizedImageURL(512),
+                        likedCoverPlatformID: playlist.isLikedSongsList
+                            ? "netease" : nil,
                         destination: .playlist(playlist.id)
                     )
                 }
@@ -157,6 +165,8 @@ struct LocalPlaylistsView: View {
                         subtitle: String(localized: "\(playlist.trackCount) 首")
                             + " · " + String(localized: "收藏的歌单"),
                         coverURL: playlist.coverURL?.resizedImageURL(512),
+                        likedCoverPlatformID: playlist.isLikedSongsList
+                            ? "netease" : nil,
                         destination: .playlist(playlist.id)
                     )
                 }
@@ -166,7 +176,8 @@ struct LocalPlaylistsView: View {
     }
 
     private static func coverFlowItem(
-        _ ref: PlatformPlaylistRef, kind: String?
+        _ ref: PlatformPlaylistRef, kind: String?,
+        likedID: String? = nil
     ) -> CoverFlowItem {
         var subtitle = ref.trackCount.map {
             String(localized: "\($0) 首")
@@ -183,6 +194,11 @@ struct LocalPlaylistsView: View {
             title: ref.title,
             subtitle: subtitle,
             coverURL: ref.coverURL?.resizedImageURL(512),
+            // QQ/汽水「我喜欢的音乐」+ 汽水「抖音收藏」用长按
+            // 换的本机封面（抖音收藏单独一份 douyin）。
+            likedCoverPlatformID: LikedCoverStore
+                .coverPlatformID(for: ref)
+                ?? (ref.id == likedID ? ref.platformID : nil),
             destination: .platformPlaylist(ref)
         )
     }
@@ -520,8 +536,11 @@ struct LocalPlaylistsView: View {
                             kind: LocalizedStringKey) -> some View {
         NavigationLink(value: Destination.playlist(playlist.id)) {
             HStack(spacing: 12) {
-                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(192),
-                                 animated: false)
+                LikedCoverArtwork(
+                    platformID: "netease",
+                    enabled: playlist.isLikedSongsList,
+                    fallbackURL: playlist.coverURL?.resizedImageURL(192),
+                    editable: false)
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(
                         cornerRadius: Theme.Radius.standard,
@@ -562,8 +581,12 @@ struct LocalPlaylistsView: View {
                              kind: LocalizedStringKey?) -> some View {
         NavigationLink(value: Destination.platformPlaylist(ref)) {
             HStack(spacing: 12) {
-                CachedAsyncImage(url: ref.coverURL?.resizedImageURL(192),
-                                 animated: false)
+                LikedCoverArtwork(
+                    platformID: LikedCoverStore.coverPlatformID(for: ref)
+                        ?? ref.platformID,
+                    enabled: LikedCoverStore.coverPlatformID(for: ref) != nil,
+                    fallbackURL: ref.coverURL?.resizedImageURL(192),
+                    editable: false)
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(
                         cornerRadius: Theme.Radius.standard,
@@ -973,7 +996,6 @@ struct LocalPlaylistDetailView: View {
                                 bottom: 2, trailing: 16))
                             .listRowSeparator(.hidden)
                             .moveDisabled(isFiltering)
-                            .deleteDisabled(isFiltering)
                         }
                         .onMove { offsets, destination in
                             guard !isFiltering else { return }
@@ -982,9 +1004,12 @@ struct LocalPlaylistDetailView: View {
                                               toOffset: destination)
                         }
                         .onDelete { offsets in
-                            guard !isFiltering else { return }
+                            // 搜索结果也能左滑删除（2026-12-28）：
+                            // offsets 是当前显示列表（过滤后）的下标，
+                            // 必须按 entries 的 id 删，不能拿去索引
+                            // playlist.entries，否则会删错歌。
                             for offset in offsets {
-                                store.removeEntry(playlist.entries[offset].id,
+                                store.removeEntry(entries[offset].id,
                                                   from: playlistID)
                             }
                         }
@@ -1233,6 +1258,8 @@ struct AddSongsToLocalPlaylistSheet: View {
                                       badge: "网易云",
                                       coverURL: playlist.coverURL?
                                         .resizedImageURL(192),
+                                      likedCoverPlatformID: playlist.isLikedSongsList
+                                        ? "netease" : nil,
                                       showsPlaylistCover: true) {
                                 await loadNeteasePlaylist(playlist)
                             }
@@ -1243,6 +1270,8 @@ struct AddSongsToLocalPlaylistSheet: View {
                                       platformID: ref.platformID,
                                       coverURL: ref.coverURL?
                                         .resizedImageURL(192),
+                                      likedCoverPlatformID: LikedCoverStore
+                                        .coverPlatformID(for: ref),
                                       showsPlaylistCover: true) {
                                 await loadPlatformPlaylist(ref)
                             }
@@ -1320,6 +1349,7 @@ struct AddSongsToLocalPlaylistSheet: View {
                            badge: LocalizedStringKey? = nil,
                            platformID: String? = nil,
                            coverURL: URL? = nil,
+                           likedCoverPlatformID: String? = nil,
                            localPlaylist: LocalAggregatePlaylist? = nil,
                            showsPlaylistCover: Bool = false,
                            action: @escaping () async -> Void) -> some View {
@@ -1331,8 +1361,12 @@ struct AddSongsToLocalPlaylistSheet: View {
                     LocalPlaylistCoverView(playlist: localPlaylist,
                                            size: 40)
                 } else if showsPlaylistCover {
-                    if let coverURL {
-                        CachedAsyncImage(url: coverURL, animated: false)
+                    if coverURL != nil || likedCoverPlatformID != nil {
+                        LikedCoverArtwork(
+                            platformID: likedCoverPlatformID ?? "",
+                            enabled: likedCoverPlatformID != nil,
+                            fallbackURL: coverURL,
+                            editable: false)
                             .frame(width: 40, height: 40)
                             .clipShape(RoundedRectangle(
                                 cornerRadius: Theme.Radius.standard,

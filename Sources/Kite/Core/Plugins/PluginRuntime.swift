@@ -11,7 +11,8 @@ import JavaScriptCore
 ///   objects are exposed; the only host surface is `kite.*` / `lx.*` below.
 /// - Network access is a single host fetch: HTTPS only (plain-http URLs
 ///   and redirect hops are upgraded to https before anything is sent),
-///   10 s timeout, 2 MB response cap, `Cookie`/`Authorization` request
+///   per-request total deadline (script `timeout`, else 10 s), 2 MB
+///   streaming response cap, `Cookie`/`Authorization` request
 ///   headers stripped.
 /// - Every call has a watchdog timeout. A script that never answers (or
 ///   loops forever) is abandoned — its context is dropped and the next
@@ -501,11 +502,104 @@ final class PluginRuntime: @unchecked Sendable {
         return url
     }
 
-    /// Upgrades http redirect hops to https so a fetch that started
-    /// (after upgrading) on https cannot be bounced back to plain
-    /// http mid-chain; non-http(s) hops stop the redirect.
-    private final class FetchRedirectUpgrader: NSObject,
-        URLSessionTaskDelegate, @unchecked Sendable {
+    /// Shared host-fetch session. One session for every plugin
+    /// fetch (connection reuse across the many small requests a
+    /// fallback chain makes — a fresh session per fetch paid a
+    /// TLS handshake every time and chains timed out), no cookie
+    /// jar for scripts to ride on. Responses stream through the
+    /// delegate so an over-cap body is cut off as soon as it
+    /// crosses the cap instead of downloading in full first:
+    /// lx precheck/probe requests ask for `Range: bytes=0-511`,
+    /// but CDNs that ignore Range returned the whole song, and
+    /// several of those in parallel saturated the link until
+    /// the real API requests timed out with them.
+    private final class FetchSession: NSObject,
+        URLSessionDataDelegate, @unchecked Sendable {
+        static let shared = FetchSession()
+
+        private final class State {
+            var response: HTTPURLResponse?
+            var data = Data()
+            let maximumBytes: Int
+            /// Range requests only need status/headers (plus a
+            /// body sniff); deliver once this many bytes arrived
+            /// even if the server ignored the Range header.
+            let partialLimit: Int?
+            let completion: (Data?, HTTPURLResponse?, Error?) -> Void
+            var deadline: DispatchWorkItem?
+            var finished = false
+
+            init(maximumBytes: Int, partialLimit: Int?,
+                 completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void) {
+                self.maximumBytes = maximumBytes
+                self.partialLimit = partialLimit
+                self.completion = completion
+            }
+        }
+
+        private let lock = NSLock()
+        private var states: [Int: State] = [:]
+        private lazy var session: URLSession = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.httpMaximumConnectionsPerHost = 8
+            return URLSession(configuration: configuration,
+                              delegate: self, delegateQueue: nil)
+        }()
+
+        func fetch(_ request: URLRequest, timeout: TimeInterval,
+                   maximumBytes: Int, partialLimit: Int?,
+                   completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void) {
+            let task = session.dataTask(with: request)
+            let state = State(maximumBytes: maximumBytes,
+                              partialLimit: partialLimit,
+                              completion: completion)
+            lock.lock()
+            states[task.taskIdentifier] = state
+            lock.unlock()
+            // Total deadline, not just URLRequest's idle timeout:
+            // a trickling whole-song download used to hold a
+            // fetch (and the plugin chain behind it) far past
+            // the timeout the script asked for.
+            let deadline = DispatchWorkItem { [weak self, weak task] in
+                task?.cancel()
+                self?.finish(taskID: task?.taskIdentifier ?? -1,
+                             data: nil,
+                             error: NSError(
+                                domain: NSURLErrorDomain,
+                                code: NSURLErrorTimedOut,
+                                userInfo: [NSLocalizedDescriptionKey: "请求超时"]))
+            }
+            state.deadline = deadline
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + timeout, execute: deadline)
+            task.resume()
+        }
+
+        private func finish(taskID: Int, data: Data?, error: Error?) {
+            lock.lock()
+            guard let state = states[taskID], !state.finished else {
+                lock.unlock()
+                return
+            }
+            state.finished = true
+            states[taskID] = nil
+            lock.unlock()
+            state.deadline?.cancel()
+            state.completion(data, state.response, error)
+        }
+
+        private func state(for task: URLSessionTask) -> State? {
+            lock.lock()
+            defer { lock.unlock() }
+            return states[task.taskIdentifier]
+        }
+
+        // Upgrades http redirect hops to https so a fetch that
+        // started (after upgrading) on https cannot be bounced
+        // back to plain http mid-chain; non-http(s) hops stop
+        // the redirect.
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse,
@@ -522,6 +616,43 @@ final class PluginRuntime: @unchecked Sendable {
             next.url = upgraded
             completionHandler(next)
         }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            state(for: dataTask)?.response = response as? HTTPURLResponse
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            guard let state = state(for: dataTask), !state.finished else { return }
+            state.data.append(data)
+            if let partialLimit = state.partialLimit,
+               state.data.count >= partialLimit {
+                let partial = state.data.prefix(partialLimit)
+                finish(taskID: dataTask.taskIdentifier,
+                       data: Data(partial), error: nil)
+                dataTask.cancel()
+            } else if state.data.count > state.maximumBytes {
+                finish(taskID: dataTask.taskIdentifier, data: nil,
+                       error: NSError(
+                        domain: "PluginRuntime", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Response too large"]))
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            guard let state = state(for: task) else { return }
+            if let error {
+                finish(taskID: task.taskIdentifier, data: nil, error: error)
+            } else {
+                finish(taskID: task.taskIdentifier,
+                       data: state.data, error: nil)
+            }
+        }
     }
 
     /// Runs the host fetch (http upgraded to https, see
@@ -532,7 +663,12 @@ final class PluginRuntime: @unchecked Sendable {
                               options: JSValue, callback: JSValue, lxStyle: Bool) {
         func fail(_ message: String) {
             session.queue.async {
-                _ = callback.call(withArguments: [message, NSNull()])
+                // lx scripts expect an Error (`err.message`); a bare
+                // string made every failure log "undefined" (星海's
+                // httpFetch rejects with err, then reads e.message).
+                let error = JSValue(newErrorFromMessage: message,
+                                    in: callback.context)!
+                _ = callback.call(withArguments: [error, NSNull()])
             }
         }
         guard let url = Self.upgradedHTTPSURL(from: urlString) else {
@@ -566,28 +702,36 @@ final class PluginRuntime: @unchecked Sendable {
             }
         }
 
-        let maximumBytes = maximumFetchBytes
-        // Ephemeral: no cookie jar for scripts to ride on, and the
-        // delegate upgrades any http redirect hop back to https.
-        let fetchSession = URLSession(
-            configuration: .ephemeral,
-            delegate: FetchRedirectUpgrader(), delegateQueue: nil)
-        fetchSession.dataTask(with: request) { data, response, error in
-            fetchSession.finishTasksAndInvalidate()
+        // Range requests (lx precheck/probe) only need the
+        // status and headers; if the server ignores Range and
+        // streams the whole song, deliver early instead of
+        // downloading it all (see FetchSession).
+        var partialLimit: Int?
+        if let range = request.value(forHTTPHeaderField: "Range") {
+            partialLimit = 256 * 1024
+            let parts = range.replacingOccurrences(of: "bytes=", with: "")
+                .split(separator: "-")
+            if parts.count == 2, let start = Int(parts[0]),
+               let end = Int(parts[1]), end >= start {
+                partialLimit = min(maximumFetchBytes,
+                                   max(256 * 1024, end - start + 1))
+            }
+        }
+        FetchSession.shared.fetch(
+            request, timeout: effectiveTimeout,
+            maximumBytes: maximumFetchBytes,
+            partialLimit: partialLimit
+        ) { data, response, error in
             if let error {
                 fail(error.localizedDescription)
                 return
             }
-            guard let http = response as? HTTPURLResponse,
+            guard let http = response,
                   http.url?.scheme?.lowercased() == "https" else {
                 fail("Invalid response")
                 return
             }
             let bodyData = data ?? Data()
-            guard bodyData.count <= maximumBytes else {
-                fail("Response too large")
-                return
-            }
             let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
             session.queue.async {
                 if lxStyle {
@@ -611,7 +755,7 @@ final class PluginRuntime: @unchecked Sendable {
                     _ = callback.call(withArguments: [NSNull(), result])
                 }
             }
-        }.resume()
+        }
     }
 
     private static func formEncoded(_ fields: [String: Any]) -> String {
@@ -787,8 +931,19 @@ final class PluginRuntime: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + callTimeout) {
             [weak self] in
             guard once.claim() else { return }
-            // Abandon the context: a wedged script never runs again.
-            self?.invalidate(pluginID: session.plugin.id)
+            // Only abandon the context when the script is
+            // actually wedged (its queue no longer runs work).
+            // A merely slow async chain keeps its context: the
+            // promise can still settle and populate the
+            // script's own cache, and the next track does not
+            // pay a full script reload + token refetch (the
+            // 472 KB 七零喵 script timed out, was dropped, and
+            // started cold on every grey track).
+            let probe = DispatchSemaphore(value: 0)
+            session.queue.async { probe.signal() }
+            if probe.wait(timeout: .now() + 0.5) == .timedOut {
+                self?.invalidate(pluginID: session.plugin.id)
+            }
             onTimeout()
         }
     }
@@ -841,13 +996,14 @@ final class PluginRuntime: @unchecked Sendable {
         // platform track carries in `track.id` — scripts keyed on
         // songmid (QQ mid / 汽水 id) could not resolve it.
         let songmid = track.platformRef?.trackID ?? String(track.id)
+        // 酷狗 scripts key on `hash`; same value until a real
+        // hash is known, matching lx-music's own fallback.
+        let hash = track.platformRef?.extra?["hash"]
+            ?? track.platformRef?.extra?["mainHash"] ?? songmid
         let seconds = track.durationMS / 1000
         var info: [String: Any] = [
             "songmid": songmid,
-            // 酷狗 scripts key on `hash`; same value until a real
-            // hash is known, matching lx-music's own fallback.
-            "hash": track.platformRef?.extra?["hash"]
-                ?? track.platformRef?.extra?["mainHash"] ?? songmid,
+            "hash": hash,
             "name": track.name,
             "singer": track.artistNames,
             "albumName": track.album.name,
@@ -873,8 +1029,11 @@ final class PluginRuntime: @unchecked Sendable {
         }
         if !qualitys.isEmpty {
             info["types"] = qualitys.map { ["type": $0] }
+            // Per-quality entries carry the hash: 酷狗 lines read
+            // `_types[quality].hash` (星海 kg sends it as `hash`
+            // alongside `mainHash`) and an empty dict dropped it.
             info["_types"] = Dictionary(
-                uniqueKeysWithValues: qualitys.map { ($0, [String: Any]()) })
+                uniqueKeysWithValues: qualitys.map { ($0, ["hash": hash]) })
         }
         return info
     }
@@ -889,7 +1048,18 @@ final class PluginRuntime: @unchecked Sendable {
 /// Kite quality → lx-music quality keys, and picking the best declared
 /// quality that does not exceed what the user asked for.
 enum LXQuality {
-    static let ordered = ["128k", "192k", "320k", "flac", "flac24bit"]
+    /// Ladder including the tiers scripts actually declare above
+    /// flac (星海: hires/spatial/atmos/atmos_plus/master; Dialen
+    /// wy: hires). The old ladder stopped at flac24bit, so those
+    /// declarations were filtered out and a Hi-Res request always
+    /// degraded to flac. Spatial/atmos rank below hires so a
+    /// Hi-Res request picks hires over a multichannel tier, while
+    /// an atmos request still lands on atmos/spatial.
+    static let ordered = [
+        "128k", "192k", "320k", "flac", "flac24bit",
+        "spatial", "atmos", "atmos_plus", "hires",
+        "jyeffect", "sky", "master", "jymaster",
+    ]
 
     static func lxQuality(for quality: AudioQuality) -> String {
         switch quality {
@@ -897,7 +1067,9 @@ enum LXQuality {
         case .higher: return "192k"
         case .exhigh: return "320k"
         case .lossless: return "flac"
-        case .hires, .zhenpin, .atmos: return "flac24bit"
+        case .hires: return "hires"
+        case .zhenpin: return "master"
+        case .atmos: return "atmos"
         }
     }
 

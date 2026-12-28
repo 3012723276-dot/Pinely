@@ -251,21 +251,32 @@ enum AggregatePlatformService {
         }
     }
 
-    /// Artist page tracks: no unsigned singer-song-list endpoint
-    /// answered for either platform (probed 2026-12-25), so the
-    /// page searches the artist name and keeps rows actually by
-    /// that artist — never unrelated search hits.
+    /// Artist page tracks, all of them: no unsigned
+    /// singer-song-list endpoint answered for either platform
+    /// (probed 2026-12-25), so QQ pages the name search to
+    /// exhaustion (50/page, search relevance = hot order,
+    /// exact singer-mid match when rows carry it) and 汽水
+    /// expands the artist's albums (see
+    /// `SodaMusicClient.artistTracks`). Only rows actually by
+    /// that artist — never unrelated search hits. Order is
+    /// the server's, preserved; dedupe keeps first occurrence.
     @MainActor
     static func artistTracks(_ artist: PlatformArtistRef) async throws
         -> [PlatformTrackRef] {
-        let result: PlatformSearchResult
         if artist.platformID == QQMusicClient.platformID {
-            result = try await QQMusicClient.searchSongs(
-                keyword: artist.name, pageSize: 50)
-        } else if artist.platformID == SodaMusicClient.platformID {
-            result = try await SodaMusicClient.searchSongs(
+            return try await qqArtistTracks(artist)
+        }
+        if artist.platformID == SodaMusicClient.platformID {
+            let mine = try await SodaMusicClient.artistTracks(
+                name: artist.name, artistID: artist.artistID,
+                trackCount: artist.trackCount)
+            if !mine.isEmpty { return mine }
+            let result = try await SodaMusicClient.searchSongs(
                 keyword: artist.name)
-        } else {
+            return result.tracks
+        }
+        let result: PlatformSearchResult
+        do {
             // Beta26: plugin artist page searches that plugin,
             // never falls through to 汽水音乐.
             let groups = await search(
@@ -280,6 +291,67 @@ enum AggregatePlatformService {
             $0.artist.localizedCaseInsensitiveContains(artist.name)
         }
         return mine.isEmpty ? result.tracks : mine
+    }
+
+    /// QQ artist songs paged to exhaustion. Stops when a page
+    /// comes back short/empty, two pages in a row add no new
+    /// song by this artist (search relevance has drifted past
+    /// them), the known track count is reached, or a bounded
+    /// page cap derived from that count. A later page failing
+    /// (e.g. risk-filtered) keeps the songs already fetched.
+    @MainActor
+    private static func qqArtistTracks(_ artist: PlatformArtistRef)
+        async throws -> [PlatformTrackRef] {
+        let pageSize = 50
+        let target = artist.trackCount ?? 0
+        let maxPages = min(60, max(10, target / pageSize + 6))
+        var tracks: [PlatformTrackRef] = []
+        var seen = Set<String>()
+        var useIDMatch: Bool?
+        var stalePages = 0
+        for page in 1...maxPages {
+            let result: PlatformSearchResult
+            do {
+                result = try await QQMusicClient.searchSongs(
+                    keyword: artist.name, page: page,
+                    pageSize: pageSize)
+            } catch {
+                if page == 1 { throw error }
+                RunLogStore.shared.log(
+                    "QQ歌手歌曲第\(page)页失败，已保留前\(tracks.count)首：\(error.localizedDescription)",
+                    level: .warning, category: "qqmusic")
+                break
+            }
+            if result.tracks.isEmpty { break }
+            if useIDMatch == nil {
+                useIDMatch = result.tracks.contains {
+                    ($0.extra?["artistIDs"] ?? "")
+                        .split(separator: ",")
+                        .contains { $0 == artist.artistID }
+                }
+            }
+            var added = 0
+            for ref in result.tracks {
+                let ids = (ref.extra?["artistIDs"] ?? "")
+                    .split(separator: ",").map(String.init)
+                let mine = useIDMatch == true
+                    ? ids.contains(artist.artistID)
+                        || (ids.isEmpty && ref.artist
+                            .localizedCaseInsensitiveContains(
+                                artist.name))
+                    : ref.artist
+                        .localizedCaseInsensitiveContains(artist.name)
+                guard mine, seen.insert(ref.id).inserted
+                else { continue }
+                tracks.append(ref)
+                added += 1
+            }
+            if target > 0, tracks.count >= target { break }
+            if result.tracks.count < pageSize { break }
+            stalePages = added == 0 ? stalePages + 1 : 0
+            if stalePages >= 2 { break }
+        }
+        return tracks
     }
 
     @MainActor
@@ -299,12 +371,40 @@ enum AggregatePlatformService {
             if ref.playlistID.hasPrefix("album:") {
                 // No unsigned album-detail endpoint (404 probed
                 // 2026-12-25): the album page is the album's own
-                // tracks from search, filtered by album name.
+                // tracks from search. Prefer the exact album id,
+                // then album name + this artist, so a same-name
+                // album by another artist never mixes in.
+                let albumKey = String(ref.playlistID.dropFirst(6))
+                let keyword = ref.title.isEmpty ? albumKey : ref.title
                 let result = try await SodaMusicClient.searchSongs(
-                    keyword: ref.title)
-                let mine = result.tracks.filter {
-                    $0.album == ref.title
+                    keyword: keyword)
+                let byID = result.tracks.filter {
+                    $0.extra?["albumID"] == albumKey
                 }
+                let wantedArtists = Set(
+                    (ref.artistName ?? "")
+                        .split(separator: "/")
+                        .map {
+                            $0.trimmingCharacters(in: .whitespaces)
+                                .lowercased()
+                        }
+                        .filter { !$0.isEmpty })
+                let byAlbumAndArtist = result.tracks.filter { track in
+                    guard track.album == keyword,
+                          !wantedArtists.isEmpty else { return false }
+                    let trackArtists = Set(
+                        track.artist.split(separator: "/").map {
+                            $0.trimmingCharacters(in: .whitespaces)
+                                .lowercased()
+                        })
+                    return !wantedArtists.isDisjoint(with: trackArtists)
+                }
+                let byAlbum = result.tracks.filter {
+                    $0.album == keyword
+                }
+                let mine = !byID.isEmpty ? byID
+                    : !byAlbumAndArtist.isEmpty ? byAlbumAndArtist
+                    : byAlbum
                 return PlatformPlaylistResult(
                     playlist: ref,
                     tracks: mine.isEmpty ? result.tracks : mine)

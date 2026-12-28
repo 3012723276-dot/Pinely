@@ -120,10 +120,19 @@ struct Stage4PluginTests {
         #expect(LXQuality.lxQuality(for: .standard) == "128k")
         #expect(LXQuality.lxQuality(for: .exhigh) == "320k")
         #expect(LXQuality.lxQuality(for: .lossless) == "flac")
-        #expect(LXQuality.lxQuality(for: .hires) == "flac24bit")
+        #expect(LXQuality.lxQuality(for: .hires) == "hires")
+        #expect(LXQuality.lxQuality(for: .zhenpin) == "master")
+        #expect(LXQuality.lxQuality(for: .atmos) == "atmos")
         // Best declared quality at or below the request.
         #expect(LXQuality.bestMatch(for: .exhigh, declared: ["128k", "320k", "flac"]) == "320k")
         #expect(LXQuality.bestMatch(for: .lossless, declared: ["128k", "320k"]) == "320k")
+        // Tiers above flac that scripts declare (星海 qs/wy/tx)
+        // must be reachable, not filtered down to flac.
+        #expect(LXQuality.bestMatch(for: .hires, declared: ["128k", "320k", "flac", "spatial", "hires"]) == "hires")
+        #expect(LXQuality.bestMatch(for: .atmos, declared: ["128k", "320k", "flac", "spatial", "hires"]) == "spatial")
+        #expect(LXQuality.bestMatch(for: .zhenpin, declared: ["128k", "320k", "flac", "hires", "atmos", "master"]) == "master")
+        // Scripts declaring only flac24bit still serve Hi-Res.
+        #expect(LXQuality.bestMatch(for: .hires, declared: ["128k", "320k", "flac", "flac24bit"]) == "flac24bit")
         // Nothing at or below: take the lowest declared.
         #expect(LXQuality.bestMatch(for: .standard, declared: ["320k", "flac"]) == "320k")
         // No declaration: pass the mapped quality through.
@@ -203,12 +212,29 @@ struct Stage4PluginTests {
     @Test func bundledAudioSourcesDecodeAndParse() {
         // Beta32: 洛雪独家音源 / 独家音源V5 deleted (TypeError
         // on load). 2026-12-27: original six replaced by
-        // Dialen / 1010 / 七零喵星海聚合； three remain.
-        #expect(BundledAudioSources.all.count == 3)
-        #expect(Set(BundledAudioSources.all.map(\.id)).count == 3)
+        // Dialen / 1010 / 七零喵星海聚合. 2026-12-28: 1010 /
+        // 七零喵 deleted, then 星海音乐源 (declares qs) added
+        // back as second bundled source after Dialen, under
+        // a new id distinct from the retired old-six one.
+        #expect(BundledAudioSources.all.count == 2)
+        #expect(BundledAudioSources.all.map(\.id)
+                == ["bundled-dialen", "bundled-xinghai-qs"])
         #expect(!BundledAudioSources.all.contains {
             $0.id == "bundled-luoxue-dujia" || $0.id == "bundled-dujia-v5"
+                || $0.id == "bundled-1010" || $0.id == "bundled-qlm"
+                || $0.id == "bundled-xinghai"
         })
+        // 2026-12-28 (user request): bundled sources are built-in
+        // audio sources and stay off the 插件 page unless
+        // specially marked; neither Dialen nor 星海 is marked.
+        // A user-imported script never carries the bundled id,
+        // so it still shows.
+        #expect(BundledAudioSources.isHiddenFromPluginsPage(
+            id: "bundled-dialen"))
+        #expect(BundledAudioSources.isHiddenFromPluginsPage(
+            id: "bundled-xinghai-qs"))
+        #expect(!BundledAudioSources.isHiddenFromPluginsPage(
+            id: "user-imported-dialen"))
         for entry in BundledAudioSources.all {
             let script = entry.script
             #expect(script != nil)

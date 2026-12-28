@@ -236,6 +236,13 @@ final class PlayerService: ObservableObject {
     private var advancingAfterFailure = false
     private var scrobbled = false
     private var startScrobbled = false
+    /// Real listened time this play session, accumulated from
+    /// wall-clock ticks while the engine actually plays.
+    /// Reporting the playhead position instead inflated the
+    /// duration on every seek forward and undercounted
+    /// seek-back replays.
+    private var listenedSeconds: TimeInterval = 0
+    private var lastListenTick: Date?
 
     // MARK: - Offline playback (downloads)
 
@@ -353,7 +360,19 @@ final class PlayerService: ObservableObject {
             forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, !self.isScrubbing else { return }
+                guard let self else { return }
+                // Accumulate before the scrubbing guard:
+                // playback continues while scrubbing. The
+                // 1s cap keeps pause/buffer gaps (observer
+                // silent, then one late tick) from counting.
+                let now = Date()
+                if self.isPlaying, self.engine.rate > 0,
+                   let last = self.lastListenTick {
+                    self.listenedSeconds += min(
+                        max(now.timeIntervalSince(last), 0), 1)
+                }
+                self.lastListenTick = now
+                guard !self.isScrubbing else { return }
                 let seconds = time.seconds
                 guard seconds.isFinite else { return }
 
@@ -961,11 +980,19 @@ final class PlayerService: ObservableObject {
         guard isPlaying else { return }
 
         if repeatMode == .one, !isFMMode {
+            // A replay is a new play session: without
+            // resetting startScrobbled/listenedSeconds the
+            // second loop never reported its start and
+            // double-counted the first loop's seconds.
             scrobbled = false
+            startScrobbled = false
+            listenedSeconds = 0
+            lastListenTick = nil
             seek(to: 0)
             Self.activateAudioSession()
             engine.play()
             isPlaying = true
+            scrobbleStartIfNeeded()
             return
         }
         advanceToNext(userInitiated: false)
@@ -1025,6 +1052,8 @@ final class PlayerService: ObservableObject {
         lyrics = nil
         scrobbled = false
         startScrobbled = false
+        listenedSeconds = 0
+        lastListenTick = nil
         isPlaying = true
         lyricsCursor.activeIndex = nil
         // Before the URL is even resolved: holds the bars still rather than
@@ -1532,6 +1561,16 @@ final class PlayerService: ObservableObject {
             order: settings.playbackSourceOrder)
         for source in chain where source != own {
             guard generation == resolveGeneration else { return false }
+            if source != settings.preferredPlaybackSource {
+                if source == .qqmusic,
+                   !settings.enabledAudioSourceIDs.contains(.qqmusic) {
+                    continue
+                }
+                if source == .qishui,
+                   !settings.enabledAudioSourceIDs.contains(.qishui) {
+                    continue
+                }
+            }
             if source == .plugin,
                !PlaybackSourceMatcher.pluginSourceAvailable {
                 continue
@@ -1617,7 +1656,7 @@ final class PlayerService: ObservableObject {
 
     /// Gray-track fallback chain after the official URL
     /// fails. Beta31: enabled sources are tried one by
-    /// one in the user's 查看音源 order — locked built-ins,
+    /// one in the user's 查看音源 order — built-ins,
     /// bundled plugin sources and 酷狗/酷我 in a single
     /// list. Plugin sources additionally require their
     /// own opt-in switch and per-plugin enablement.
@@ -2640,10 +2679,12 @@ final class PlayerService: ObservableObject {
     }
 
     private func scrobbleIfNeeded(completed: Bool) {
-        guard let track = currentTrack, !scrobbled, progress > 1 else { return }
+        guard let track = currentTrack, !scrobbled,
+              listenedSeconds > 1 else { return }
         scrobbled = true
         let seconds = PlaybackReporter.reportSeconds(
-            progress: progress, duration: duration, completed: completed)
+            progress: listenedSeconds, duration: duration,
+            completed: completed)
         // Listening report (stage 2): same once-per-play hook as the
         // NetEase scrobble, but local files count here too.
         let stats = ListeningStatsStore.shared
@@ -2651,7 +2692,8 @@ final class PlayerService: ObservableObject {
         stats.record(track: track, seconds: seconds)
         PlaybackReporter.reportFinish(track: track,
                                       neteaseSourceID: source.sourceID,
-                                      seconds: seconds)
+                                      seconds: seconds,
+                                      completed: completed)
     }
 
     // MARK: - Shuffle helpers

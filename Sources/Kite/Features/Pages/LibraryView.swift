@@ -317,7 +317,11 @@ struct LibraryView: View {
                              showsBadge: Bool = false) -> some View {
         NavigationLink(value: Destination.playlist(playlist.id)) {
             HStack(spacing: 10) {
-                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
+                LikedCoverArtwork(
+                    platformID: "netease",
+                    enabled: playlist.isLikedSongsList,
+                    fallbackURL: playlist.coverURL?.resizedImageURL(80),
+                    editable: false)
                     .frame(width: 32, height: 32)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
@@ -370,8 +374,12 @@ struct LibraryView: View {
     ) -> some View {
         NavigationLink(value: Destination.platformPlaylist(ref)) {
             HStack(spacing: 10) {
-                CachedAsyncImage(url: ref.coverURL?.resizedImageURL(80),
-                                 animated: false)
+                LikedCoverArtwork(
+                    platformID: LikedCoverStore.coverPlatformID(for: ref)
+                        ?? ref.platformID,
+                    enabled: LikedCoverStore.coverPlatformID(for: ref) != nil,
+                    fallbackURL: ref.coverURL?.resizedImageURL(80),
+                    editable: false)
                     .frame(width: 32, height: 32)
                     .clipShape(RoundedRectangle(cornerRadius: 6,
                                                 style: .continuous))

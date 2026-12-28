@@ -98,7 +98,10 @@ struct SearchView: View {
         // iPad enters SearchView from the sidebar, where the desktop window
         // toolbar search field is unavailable. On macOS, MainWindow owns the
         // only search field and navigates here with its submitted query.
-        .searchable(text: $searchText, prompt: "搜索歌曲、歌手、专辑、歌单")
+        .searchable(
+            text: $searchText,
+            prompt: "搜索歌曲、歌手、专辑、歌单"
+        )
         // beta4: the blinking input caret follows tint; it was red (the app
         // accent) — make it blue like the other beta4 accents.
         .tint(Theme.accent)
@@ -146,9 +149,12 @@ struct SearchView: View {
         if source == .netease {
             mixedResults
         } else if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            // 未输入搜索词时不显示平台选择（2026-12-28 反馈）：
+            // 网易云/QQ/汽水/插件平台/聚合那条 segmented 只在
+            // 有搜索词时出现，空搜索页只留提示。已选的平台
+            // 保留，输入后选择条带着原选择重新出现。
             ScrollView {
                 VStack(spacing: 20) {
-                    sourcePicker
                     emptySearchPrompt
                     PlayerClearanceSpacer()
                 }
