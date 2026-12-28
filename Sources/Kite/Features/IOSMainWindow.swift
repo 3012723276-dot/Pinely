@@ -325,6 +325,12 @@ public struct IOSMainWindow: View {
                 .environmentObject(account)
                 .environmentObject(settings)
         }
+        // 播放页下雪：播放页是 fullScreenCover，主界面
+        // 那层雪在它底下、且打开播放页时主层暂停，所以
+        // 给播放页自己挂一层（同弹窗雪层）：跟冬季总开关、
+        // 大小/数量/速度、倾斜开关走，不拦截触摸，
+        // 下拉关闭/点封面/歌词滚动都不受影响。
+        .sheetSnowfall()
         .modifier(NowPlayingLoginPresenter())
     }
 
@@ -994,7 +1000,12 @@ struct IOSLibraryView: View {
                         ForEach(account.subscribedPlaylists) { playlist in
                             NavigationLink(value: Destination.playlist(playlist.id)) {
                                 HStack(spacing: 10) {
-                                    CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
+                                    LikedCoverArtwork(
+                                        platformID: "netease",
+                                        enabled: playlist.isLikedSongsList,
+                                        fallbackURL: playlist.coverURL?
+                                            .resizedImageURL(80),
+                                        editable: false)
                                         .frame(width: 32, height: 32)
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     VStack(alignment: .leading, spacing: 1) {

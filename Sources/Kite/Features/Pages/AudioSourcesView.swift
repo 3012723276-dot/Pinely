@@ -5,8 +5,8 @@ import UIKit
 
 /// Beta26: 查看音源 — everything that used to sit under 设置→音源
 /// (the source switches and their hints) moved behind this page.
-/// Beta31: one reorderable list — QQ音乐 / 汽水音乐 / pyncmd
-/// (locked on, but reorderable), the plugin sources
+/// Beta31: one reorderable list — QQ音乐 / 汽水音乐 / pyncmd,
+/// the plugin sources
 /// each with its own switch, and the combined 酷狗/酷我音乐
 /// row. Gray tracks try enabled sources in this exact order.
 /// Beta32: user-imported plugin sources sync into this
@@ -56,9 +56,6 @@ struct AudioSourcesView: View {
                         .padding(.horizontal, 32)
                     card
                         .padding(.horizontal, 16)
-                    captions
-                        .padding(.horizontal, 32)
-                        .padding(.top, 4)
                 }
                 .padding(.vertical, 16)
             }
@@ -77,7 +74,6 @@ struct AudioSourcesView: View {
                         order = newOrder
                         settings.audioSourceOrder = newOrder
                     }
-                    captions
                 } header: {
                     header
                 }
@@ -110,17 +106,6 @@ struct AudioSourcesView: View {
                 .foregroundStyle(.secondary)
                 .textCase(nil)
         }
-    }
-
-    private var captions: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("QQ音乐、汽水音乐与 pyncmd 音源固定开启、不能关，但可以排序；取链失败时按上面排的顺序依次找替代链接")
-            Text("pyncmd 是补网易云会员歌曲的：没开通网易云会员时靠它才能听会员歌，所以锁定开启、不能关")
-            Text("导入的插件音源会自动同步到这里，可以开关和排序")
-            Text("因版权问题，部分歌曲目前暂不支持播放，建议从云端导入")
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
     }
 
     #if os(iOS)
@@ -290,6 +275,7 @@ struct AudioSourcesView: View {
                     }
                 }
             ))
+            .toggleStyle(.switch)
             .tint(.green)
             // While a row is being dragged, switches must
             // not flip under the dragging finger.
@@ -297,30 +283,29 @@ struct AudioSourcesView: View {
         } else if token.hasPrefix("builtin:"),
                   let source = AudioSourceID(
                     rawValue: String(token.dropFirst("builtin:".count))) {
-            // Locked sources: always on, but the row
-            // still moves in the order. A disabled
-            // Toggle also killed the row's drag, so
-            // locked sources rebounded when dragged;
-            // draw the switch instead and leave the row
-            // itself fully interactive. Drawn a touch
-            // larger and brighter than a stock toggle:
-            // at stock size with dimmed colours it read
-            // as a small, half-off switch next to the
-            // real ones.
-            HStack {
-                Text(source.displayName)
-                Spacer()
-                ZStack(alignment: .trailing) {
-                    Capsule()
-                        .fill(Color.green.opacity(0.8))
-                        .frame(width: 58, height: 35)
-                    Circle()
-                        .fill(Color(white: 0.92))
-                        .frame(width: 31, height: 31)
-                        .padding(.trailing, 2)
+            // QQ音乐/汽水音乐/pyncmd: real switches like
+            // every other row (unlocked 2026-12-28; they
+            // used to be drawn always-on fake switches).
+            // Turning one off only removes it from the
+            // gray-track fallback chain — the platform's
+            // own songs still play through its official
+            // stream. Default on for existing installs:
+            // their stored set already contains them.
+            Toggle(source.displayName, isOn: Binding(
+                get: {
+                    settings.enabledAudioSourceIDs.contains(source)
+                },
+                set: { isEnabled in
+                    if isEnabled {
+                        settings.enabledAudioSourceIDs.insert(source)
+                    } else {
+                        settings.enabledAudioSourceIDs.remove(source)
+                    }
                 }
-                .accessibilityHidden(true)
-            }
+            ))
+            .toggleStyle(.switch)
+            .tint(.green)
+            .allowsHitTesting(draggingToken == nil)
         } else if token.hasPrefix("plugin:"),
                   let plugin = pluginManager.plugin(
                     id: String(token.dropFirst("plugin:".count))) {
@@ -334,6 +319,7 @@ struct AudioSourcesView: View {
                     }
                 }
             ))
+            .toggleStyle(.switch)
             .tint(.green)
             .allowsHitTesting(draggingToken == nil)
         }

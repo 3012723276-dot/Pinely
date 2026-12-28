@@ -53,7 +53,7 @@ struct PlatformTrackRow: View {
     /// footnote artist, red heart before a fixed-width
     /// duration, no platform badge, no separators (the
     /// lists hide them). Badge stays only where platforms
-    /// mix in one list (aggregate search / artist page).
+    /// mix in one list (aggregate search).
     var body: some View {
         HStack(spacing: 12) {
             CachedAsyncImage(url: ref.coverURL?.resizedImageURL(160), animated: false)
@@ -159,22 +159,7 @@ struct PlatformTrackRow: View {
     }
 
     private var albumRef: PlatformPlaylistRef? {
-        if let albumID = ref.extra?["albumID"], !albumID.isEmpty {
-            return PlatformPlaylistRef(
-                platformID: ref.platformID,
-                playlistID: "album:\(albumID)",
-                title: ref.album ?? "",
-                coverURL: ref.coverURL)
-        }
-        // 汽水 album page resolves by album name search.
-        if ref.platformID == SodaMusicClient.platformID,
-           let album = ref.album, !album.isEmpty {
-            return PlatformPlaylistRef(
-                platformID: ref.platformID,
-                playlistID: "album:\(album)", title: album,
-                coverURL: ref.coverURL)
-        }
-        return nil
+        ref.albumPlaylistRef
     }
 
     private var artistRefs: [PlatformArtistRef] {
@@ -656,12 +641,26 @@ struct PlatformPlaylistView: View {
         _title = State(initialValue: playlist.title)
     }
 
+    /// 本机封面归属：从任何入口进来都认（我喜欢页传了
+    /// isLikedList，资料库/我的歌单点进来没传，靠标题
+    /// 识别同一个喜欢歌单），封面全软件同步。
+    private var coverPlatformID: String? {
+        if isLikedList { return playlist.platformID }
+        return LikedCoverStore.coverPlatformID(for: playlist,
+                                               title: title)
+            ?? LikedCoverStore.coverPlatformID(for: playlist)
+    }
+
+    private var isLiked: Bool {
+        isLikedList
+            || LikedCoverStore.isLikedPlaylist(playlist, title: title)
+            || LikedCoverStore.isLikedPlaylist(playlist)
+    }
+
     /// 汽水「抖音收藏」歌单同样可长按换封面（只存本机，
     /// 与汽水「我喜欢的音乐」封面分开存）。
     private var isDouyinFavorite: Bool {
-        playlist.platformID == SodaMusicClient.platformID
-            && (playlist.title.contains("抖音收藏")
-                || title.contains("抖音收藏"))
+        coverPlatformID == "douyin"
     }
 
     var body: some View {
@@ -720,7 +719,7 @@ struct PlatformPlaylistView: View {
                                 } label: {
                                     PlatformTrackRow(
                                         ref: ref, showsBadge: false,
-                                        likedHeart: isLikedList)
+                                        likedHeart: isLiked)
                                 }
                                 .buttonStyle(.plain)
                                 .listRowInsets(EdgeInsets(
@@ -849,13 +848,12 @@ struct PlatformPlaylistView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 LikedCoverArtwork(
-                    platformID: isDouyinFavorite
-                        ? "douyin" : playlist.platformID,
-                    enabled: isLikedList || isDouyinFavorite,
+                    platformID: coverPlatformID ?? playlist.platformID,
+                    enabled: coverPlatformID != nil,
                     fallbackURL: (loadedCoverURL ?? playlist.coverURL
                                   ?? tracks.first?.coverURL)?
                         .resizedImageURL(384),
-                    likedPlaceholder: isLikedList)
+                    likedPlaceholder: isLiked)
                     .frame(width: 120, height: 120)
                     .clipShape(RoundedRectangle(
                         cornerRadius: Theme.Radius.standard,
@@ -864,7 +862,7 @@ struct PlatformPlaylistView: View {
                             radius: 10, y: 4)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(isLikedList
+                    Text(isLiked
                          ? AppLanguageBundle.localizedString("我喜欢的音乐")
                          : (title.isEmpty
                             ? AggregatePlatformService.displayName(
@@ -900,7 +898,7 @@ struct PlatformPlaylistView: View {
                 DownloadCollectionButton(
                     tracks: tracks.map { Track(platformRef: $0) },
                     owner: "platform-playlist:\(playlist.id)",
-                    name: isLikedList
+                    name: isLiked
                         ? AppLanguageBundle.localizedString("我喜欢的音乐")
                         : title,
                     compact: true)
@@ -1059,19 +1057,33 @@ struct CrossPlatformFavoritesView: View {
 
 // MARK: - Platform artist
 
-/// Beta17: QQ/汽水 singer page from categorized search. Header
-/// mirrors the platform playlist header; tracks come from
-/// `AggregatePlatformService.artistTracks` (name search filtered
-/// to the artist — no unsigned singer-song-list endpoint).
+/// Beta17: QQ/汽水 singer page from categorized search. UI
+/// mirrors the NetEase artist page (`ArtistDetailView`):
+/// no large title duplicating the header, 100pt round avatar
+/// + name + 首歌曲/张专辑 counts, 播放热门 capsule, 热门单曲
+/// section, badge-free rows without separators. Tracks come
+/// from `AggregatePlatformService.artistTracks` (name search
+/// filtered to the artist — no unsigned singer-song-list
+/// endpoint).
 struct PlatformArtistView: View {
     let artist: PlatformArtistRef
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var tracks: [PlatformTrackRef] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .phone
+            || horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
 
     /// 平台歌手主页横屏封面流（2026-12-27）：同网易云歌手页，
     /// 横屏+开关开+有曲目整页封面墙，底栏+播放条整排删。
@@ -1111,16 +1123,42 @@ struct PlatformArtistView: View {
                     Section {
                         header
                             .listRowInsets(EdgeInsets(
-                                top: 12, leading: 16,
-                                bottom: 8, trailing: 16))
+                                top: isCompact ? 12 : 16,
+                                leading: isCompact
+                                    ? 16 : Theme.Layout.contentInset,
+                                bottom: 0,
+                                trailing: isCompact
+                                    ? 16 : Theme.Layout.contentInset))
                             .listRowSeparator(.hidden)
+                    }
+                    if !tracks.isEmpty {
+                        Section {
+                            SectionHeader(title: "热门单曲")
+                                .listRowInsets(EdgeInsets(
+                                    top: isCompact ? 16 : 26,
+                                    leading: isCompact
+                                        ? 16 : Theme.Layout.contentInset,
+                                    bottom: 8,
+                                    trailing: isCompact
+                                        ? 16 : Theme.Layout.contentInset))
+                                .listRowSeparator(.hidden)
+                        }
                     }
                     Section {
                         ForEach(tracks) { ref in
                             Button { play(ref) } label: {
-                                PlatformTrackRow(ref: ref)
+                                PlatformTrackRow(ref: ref,
+                                                 showsBadge: false)
                             }
                             .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(
+                                top: 2,
+                                leading: isCompact
+                                    ? 16 : Theme.Layout.contentInset,
+                                bottom: 2,
+                                trailing: isCompact
+                                    ? 16 : Theme.Layout.contentInset))
+                            .listRowSeparator(.hidden)
                         }
                     }
                     Section {
@@ -1132,55 +1170,111 @@ struct PlatformArtistView: View {
                 .listStyle(.plain)
             }
         }
+        #if os(macOS)
         .navigationTitle(artist.name)
+        #else
+        // Like NetEase's artist page: no large title
+        // duplicating the header name.
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .task { await load() }
     }
 
+    @ViewBuilder
     private var header: some View {
+        if isCompact {
+            compactHeader
+        } else {
+            regularHeader
+        }
+    }
+
+    /// NetEase `compactHeader` mirrored: 100pt avatar, name,
+    /// counts, full-width 播放热门 capsule. No follow button —
+    /// QQ/汽水 have no verified follow write API, never fake it
+    /// (NetEase also hides it when logged out).
+    private var compactHeader: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
                 CachedAsyncImage(
                     url: artist.avatarURL?.resizedImageURL(384))
-                    .frame(width: 120, height: 120)
+                    .frame(width: 100, height: 100)
                     .clipShape(Circle())
                     .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(artist.name)
-                        .font(.system(size: 16, weight: .bold))
-                        .lineLimit(3)
+                        .font(.system(size: 18, weight: .bold))
+                        .lineLimit(2)
                     Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
-            Button {
-                player.play(tracks: tracks.map { Track(platformRef: $0) },
-                            source: .none, preserveTrackSources: true)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "play.fill")
-                    Text("播放全部 (\(tracks.count))")
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.onAccent)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(Theme.accentGradient, in: Capsule())
-                .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
-            }
-            .buttonStyle(.pressable)
-            .disabled(tracks.isEmpty)
+            playHotButton(fullWidth: true)
         }
     }
 
+    /// NetEase `regularHeader` mirrored for iPad/Mac.
+    private var regularHeader: some View {
+        HStack(alignment: .center, spacing: 28) {
+            CachedAsyncImage(
+                url: artist.avatarURL?.resizedImageURL(512))
+                .frame(width: 180, height: 180)
+                .clipShape(Circle())
+                .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("歌手")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                Text(artist.name)
+                    .font(.largeTitle.weight(.bold))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 6)
+                playHotButton(fullWidth: false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func playHotButton(fullWidth: Bool) -> some View {
+        Button {
+            player.play(tracks: tracks.map { Track(platformRef: $0) },
+                        source: .none, preserveTrackSources: true)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "play.fill")
+                Text("播放热门")
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Theme.onAccent)
+            .frame(maxWidth: fullWidth ? CGFloat.infinity : nil)
+            .padding(.horizontal, fullWidth ? 0 : 18)
+            .padding(.vertical, fullWidth ? 9 : 8)
+            .background(Theme.accentGradient, in: Capsule())
+            .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
+        }
+        .buttonStyle(.pressable)
+        .disabled(tracks.isEmpty)
+    }
+
+    /// NetEase counts line: "605 首歌曲 · 86 张专辑", no
+    /// platform prefix. Platform name only as fallback when
+    /// the ref carries no counts (e.g. from a row menu).
     private var subtitle: String {
-        var parts = [AggregatePlatformService.displayName(
-            for: artist.platformID)]
+        var parts: [String] = []
         if let count = artist.trackCount {
-            parts.append(String(localized: "\(count) 首"))
+            parts.append(String(localized: "\(count) 首歌曲"))
         }
         if let count = artist.albumCount {
             parts.append(String(localized: "\(count) 张专辑"))
+        }
+        if parts.isEmpty {
+            parts.append(AggregatePlatformService.displayName(
+                for: artist.platformID))
         }
         return parts.joined(separator: " · ")
     }

@@ -43,6 +43,11 @@ enum DetailTintMath {
 /// iOS only (stage 3), the view itself compiles everywhere.
 struct DetailArtworkBackground: View {
     let coverURLString: String?
+    /// 「我喜欢的音乐」本机封面：背景取色也跟着换，
+    /// 不然封面换了、背景还是平台旧封面的颜色。
+    var likedCoverPlatformID: String? = nil
+
+    @ObservedObject private var likedCovers = LikedCoverStore.shared
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var colors: ArtworkColors = .fallback
@@ -65,12 +70,29 @@ struct DetailArtworkBackground: View {
         .ignoresSafeArea(edges: .top)
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.6), value: colors)
-        .task(id: coverURLString) {
+        .task(id: taskKey) {
             await load()
         }
     }
 
+    private var customCoverData: Data? {
+        guard let likedCoverPlatformID else { return nil }
+        return likedCovers.covers[likedCoverPlatformID]
+    }
+
+    private var taskKey: String {
+        if let likedCoverPlatformID, let data = customCoverData {
+            return "liked:\(likedCoverPlatformID):\(data.count)"
+        }
+        return coverURLString ?? ""
+    }
+
     private func load() async {
+        if let data = customCoverData,
+           let image = PlatformImage(data: data) {
+            apply(image, key: taskKey)
+            return
+        }
         guard let coverURLString,
               let url = coverURLString.resizedImageURL(384) else {
             colors = .fallback
@@ -88,7 +110,7 @@ struct DetailArtworkBackground: View {
 
     @MainActor
     private func apply(_ image: PlatformImage, key: String) {
-        guard !Task.isCancelled, coverURLString == key else { return }
+        guard !Task.isCancelled, taskKey == key else { return }
         colors = ArtworkPalette.extract(from: image, cacheKey: key)
     }
 }
@@ -97,10 +119,13 @@ extension View {
     /// Stage-3 detail tint, iOS entry only; macOS keeps its plain
     /// background untouched.
     @ViewBuilder
-    func detailArtworkBackground(coverURLString: String?) -> some View {
+    func detailArtworkBackground(coverURLString: String?,
+                                 likedCoverPlatformID: String? = nil) -> some View {
         #if os(iOS)
         background(alignment: .top) {
-            DetailArtworkBackground(coverURLString: coverURLString)
+            DetailArtworkBackground(
+                coverURLString: coverURLString,
+                likedCoverPlatformID: likedCoverPlatformID)
         }
         #else
         self

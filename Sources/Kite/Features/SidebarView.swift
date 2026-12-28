@@ -418,7 +418,11 @@ private struct SidebarPlaylistRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(64), animated: false)
+                LikedCoverArtwork(
+                    platformID: "netease",
+                    enabled: playlist.isLikedSongsList,
+                    fallbackURL: playlist.coverURL?.resizedImageURL(64),
+                    editable: false)
                     .frame(width: 22, height: 22)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(playlist.name)

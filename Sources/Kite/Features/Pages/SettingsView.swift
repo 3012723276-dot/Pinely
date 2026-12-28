@@ -188,7 +188,7 @@ struct SettingsView: View {
                     }
                 }
                 .tint(.secondary)
-                // Beta8: between 语言 and 点击封面打开专辑. Off by
+                // Beta8: between 语言 and 点击封面打开专辑. On by
                 // default; when on,「我的」shows the current
                 // account's membership level badge by the nickname.
                 #if os(iOS)
@@ -252,10 +252,29 @@ struct SettingsView: View {
 
 
             Section("存储") {
+                #if os(iOS)
+                // 直达式链接，和插件/平台账号等行一致：
+                // 值式 NavigationLink(value:) 的目的地
+                // 注册在 Form 上，但设置页本身是被
+                // navigationDestination(isPresented:) 推
+                // 进来的，值式链接点了没反应（2026-12-28
+                // 反馈存储空间点了没用）。macOS 仍走
+                // 路径式导航（工具栏返回靠它）。
+                NavigationLink {
+                    StorageSpaceView {
+                        dismiss()
+                        openDestination(.downloaded)
+                    }
+                } label: {
+                    Label("存储空间", systemImage: "internaldrive")
+                }
+                .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
+                #else
                 NavigationLink(value: SettingsPage.storage) {
                     Label("存储空间", systemImage: "internaldrive")
                 }
                 .snowLandingSurface(grainYOffset: -11, topOffset: -11, fullWidthCard: true)
+                #endif
             }
 
             #if os(macOS)

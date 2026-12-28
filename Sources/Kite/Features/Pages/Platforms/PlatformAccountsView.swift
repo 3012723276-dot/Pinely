@@ -105,7 +105,7 @@ struct PlatformAccountsView: View {
             }
 
             Section {
-                if pluginManager.plugins.isEmpty {
+                if pluginManager.visiblePlugins.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("还没有插件平台")
                             .foregroundStyle(.secondary)
@@ -115,7 +115,7 @@ struct PlatformAccountsView: View {
                         }
                     }
                 } else {
-                    ForEach(pluginManager.plugins) { plugin in
+                    ForEach(pluginManager.visiblePlugins) { plugin in
                         HStack(spacing: 10) {
                             Image(systemName: "puzzlepiece.extension")
                                 .foregroundStyle(plugin.isEnabled

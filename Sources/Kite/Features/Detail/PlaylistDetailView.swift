@@ -28,6 +28,30 @@ final class LikedCoverStore: ObservableObject {
         }
     }
 
+    /// 全软件统一识别「我喜欢的音乐」：不管从哪个入口进来
+    /// （我喜欢页/资料库/我的歌单/封面流），只要是 QQ/汽水
+    /// 账号自己的喜欢歌单，就用同一份本机封面。识别口径与
+    /// QQMusicClient/SodaMusicClient.likedPlaylist 一致（标题
+    /// 匹配）；汽水「抖音收藏」单独一份。返回 nil = 普通歌单。
+    static func coverPlatformID(for ref: PlatformPlaylistRef,
+                                title: String? = nil) -> String? {
+        let name = title ?? ref.title
+        if ref.platformID == "qishui", name.contains("抖音收藏") {
+            return "douyin"
+        }
+        guard ref.platformID == "qqmusic"
+                || ref.platformID == "qishui" else { return nil }
+        return name.contains("我喜欢") || name.contains("喜欢的音乐")
+            ? ref.platformID : nil
+    }
+
+    static func isLikedPlaylist(_ ref: PlatformPlaylistRef,
+                                title: String? = nil) -> Bool {
+        guard let id = coverPlatformID(for: ref, title: title)
+        else { return false }
+        return id != "douyin"
+    }
+
     func setCover(_ data: Data?, for platformID: String) {
         let url = Self.fileURL(for: platformID)
         if let data {
@@ -110,6 +134,9 @@ struct LikedCoverArtwork: View {
     let enabled: Bool
     let fallbackURL: URL?
     var likedPlaceholder = false
+    /// 列表行只同步显示、不挂长按编辑（避免和行本身的
+    /// 导航/长按菜单打架）；歌单头才可长按换封面。
+    var editable = true
     @ObservedObject private var store = LikedCoverStore.shared
 
     var body: some View {
@@ -132,7 +159,8 @@ struct LikedCoverArtwork: View {
             CachedAsyncImage(url: fallbackURL)
             #endif
         }
-        .likedCoverEditor(platformID: platformID, enabled: enabled)
+        .likedCoverEditor(platformID: platformID,
+                          enabled: enabled && editable)
     }
 }
 
@@ -155,6 +183,14 @@ struct PlaylistDetailView: View {
     @State private var showSearch = false
     @State private var searchFocused = false
     #endif
+
+    /// 从任何入口进来都认：入口没传 isLikedList 时，靠歌单
+    /// 本身的 specialType==5 / 账号的喜欢歌单 id 识别，
+    /// 本机封面全软件同步显示。
+    private var isLiked: Bool {
+        isLikedList || model.detail?.specialType == 5
+            || account.likedSongsPlaylist?.id == playlistID
+    }
 
     init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil) {
         self.playlistID = playlistID
@@ -305,7 +341,8 @@ struct PlaylistDetailView: View {
                 playlistScrollView
             }
         }
-        .detailArtworkBackground(coverURLString: model.detail?.coverImgUrl)
+        .detailArtworkBackground(coverURLString: model.detail?.coverImgUrl,
+                                  likedCoverPlatformID: isLiked ? "netease" : nil)
         .navigationTitle(isSearchActive ? AppLanguageBundle.localizedString("搜索歌单内歌曲") : (showsTrackCoverFlow ? (model.detail?.name ?? "") : ""))
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -493,7 +530,7 @@ struct PlaylistDetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 LikedCoverArtwork(platformID: "netease",
-                                  enabled: isLikedList,
+                                  enabled: isLiked,
                                   fallbackURL: detail.coverImgUrl?
                                       .resizedImageURL(384))
                     .frame(width: 120, height: 120)
@@ -501,11 +538,11 @@ struct PlaylistDetailView: View {
                     .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(isLikedList ? AppLanguageBundle.localizedString("我喜欢的音乐") : detail.name)
+                    Text(isLiked ? AppLanguageBundle.localizedString("我喜欢的音乐") : detail.name)
                         .font(.system(size: 16, weight: .bold))
                         .lineLimit(3)
 
-                    if let creator = detail.creator, !isLikedList {
+                    if let creator = detail.creator, !isLiked {
                         HStack(spacing: 6) {
                             CachedAsyncImage(url: creator.avatarUrl?.resizedImageURL(48), animated: false)
                                 .frame(width: 18, height: 18)
@@ -580,7 +617,7 @@ struct PlaylistDetailView: View {
 
                 downloadButton(detail, compact: true)
 
-                if isLikedList {
+                if isLiked {
                     Button {
                         startHeartbeat()
                     } label: {
@@ -612,7 +649,7 @@ struct PlaylistDetailView: View {
     private func regularHeader(_ detail: PlaylistDetail) -> some View {
         HStack(alignment: .bottom, spacing: 24) {
             LikedCoverArtwork(platformID: "netease",
-                              enabled: isLikedList,
+                              enabled: isLiked,
                               fallbackURL: detail.coverImgUrl?
                                   .resizedImageURL(512))
                 .frame(width: 200, height: 200)
@@ -620,7 +657,7 @@ struct PlaylistDetailView: View {
                 .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(isLikedList ? AppLanguageBundle.localizedString("我喜欢的音乐") : AppLanguageBundle.localizedString("歌单"))
+                Text(isLiked ? AppLanguageBundle.localizedString("我喜欢的音乐") : AppLanguageBundle.localizedString("歌单"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
@@ -691,7 +728,7 @@ struct PlaylistDetailView: View {
             .buttonStyle(.pressable)
             .disabled(playable.isEmpty)
 
-            if isLikedList {
+            if isLiked {
                 Button {
                     startHeartbeat()
                 } label: {

@@ -8,7 +8,9 @@ import UniformTypeIdentifiers
 /// scripts. Kite ships no unzip dependency and iOS has no public zip
 /// reader, so the import format is one script file with an embedded
 /// manifest header (native `kite-plugin` JSON or lx `@name` header)
-/// rather than a `.kiteplugin` archive.
+/// rather than a `.kiteplugin` archive. Bundled built-in sources
+/// (Dialen / 星海) never appear here unless specially marked in
+/// `BundledAudioSources`; they live in 设置 → 查看音源.
 struct PluginsView: View {
     @ObservedObject private var manager = PluginManager.shared
     @EnvironmentObject private var settings: SettingsManager
@@ -31,7 +33,7 @@ struct PluginsView: View {
                 Text("插件音源")
             }
 
-            if manager.plugins.isEmpty {
+            if manager.visiblePlugins.isEmpty {
                 Section {
                     VStack(spacing: 16) {
                         EmptyStateView(
@@ -45,11 +47,17 @@ struct PluginsView: View {
                 }
             } else {
                 Section("已安装插件") {
-                    ForEach(manager.plugins) { plugin in
+                    ForEach(manager.visiblePlugins) { plugin in
                         pluginRow(plugin)
                     }
                     .onDelete { offsets in
-                        manager.remove(atOffsets: offsets)
+                        // Offsets index the visible list, which
+                        // excludes hidden bundled sources.
+                        for id in offsets.map({
+                            manager.visiblePlugins[$0].id
+                        }) {
+                            manager.remove(pluginID: id)
+                        }
                     }
                 }
 
@@ -179,6 +187,7 @@ struct PluginsView: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            .tint(.red)
         }
     }
 
@@ -224,7 +233,7 @@ struct CustomSourcesSection: View {
     @State private var declarations: [String: [String: PluginRuntime.LXSourceDeclaration]] = [:]
 
     private var customSources: [InstalledPlugin] {
-        manager.plugins.filter { $0.origin == .lxCustomSource }
+        manager.visiblePlugins.filter { $0.origin == .lxCustomSource }
     }
 
     var body: some View {

@@ -90,31 +90,55 @@ final class PluginManager: ObservableObject {
     /// Their audio-source-order tokens are unknown to
     /// SettingsManager's normalization now and drop out there.
     /// 2026-12-27 (user request): the original six bundled
-    /// sources are retired the same way, replaced by Dialen /
-    /// 1010 / 七零喵星海聚合.
+    /// sources are retired the same way. 2026-12-28 (user
+    /// request): 1010 / 七零喵星海聚合 are retired too, so
+    /// existing installs purge the seeded 1010 / 七零喵 copies
+    /// (script + index entry) and their 查看音源 rows drop out
+    /// in normalization. The 星海音乐源 added back later that
+    /// day uses the new id `bundled-xinghai-qs`, so this purge
+    /// of the old-six `bundled-xinghai` never touches it.
     private func removeRetiredBundledAudioSources() {
         for id in ["bundled-luoxue-dujia", "bundled-dujia-v5",
                    "bundled-quandouyao", "bundled-xinglan",
                    "bundled-xinghai", "bundled-nianxin",
-                   "bundled-molan", "bundled-changqing"] {
+                   "bundled-molan", "bundled-changqing",
+                   "bundled-1010", "bundled-qlm"] {
             remove(pluginID: id)
         }
     }
 
     private func seedBundledAudioSourcesIfNeeded() {
-        // New key for the 2026-12-27 three-source set so
+        // New key for the 2026-12-27 replacement set so
         // existing installs (seeded with the old six) seed
-        // the replacements once; manual removal afterwards
-        // does not resurrect them.
+        // the replacement once; manual removal afterwards
+        // does not resurrect it. Key unchanged for the
+        // 2026-12-28 Dialen-only set for the same reason.
         let key = "settings.bundledAudioSourcesSeeded20261227"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        for entry in BundledAudioSources.all
-        where plugin(id: entry.id) == nil {
-            guard let script = entry.script else { continue }
+        if !UserDefaults.standard.bool(forKey: key) {
+            for entry in BundledAudioSources.all
+            where plugin(id: entry.id) == nil {
+                guard let script = entry.script else { continue }
+                _ = try? install(script: script, idOverride: entry.id,
+                                 nameOverride: entry.name)
+            }
+            UserDefaults.standard.set(true, forKey: key)
+        }
+        // 2026-12-28: 星海音乐源 joined the bundled set after
+        // existing installs had already seeded (key above set),
+        // so it gets its own one-time seed. Targeted at this
+        // entry only: bumping the shared key would resurrect a
+        // Dialen the user had manually removed.
+        let xinghaiKey = "settings.bundledXinghaiSeeded20261228"
+        guard !UserDefaults.standard.bool(forKey: xinghaiKey)
+        else { return }
+        if let entry = BundledAudioSources.all.first(
+            where: { $0.id == "bundled-xinghai-qs" }),
+           plugin(id: entry.id) == nil,
+           let script = entry.script {
             _ = try? install(script: script, idOverride: entry.id,
                              nameOverride: entry.name)
         }
-        UserDefaults.standard.set(true, forKey: key)
+        UserDefaults.standard.set(true, forKey: xinghaiKey)
     }
 
     /// Beta28 (user request): bundled plugin sources default
@@ -125,11 +149,33 @@ final class PluginManager: ObservableObject {
     /// also default ON once on existing installs.
     private func enableBundledAudioSourcesOnce() {
         let key = "settings.bundledAudioSourcesDefaultOn20261227"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        for entry in BundledAudioSources.all {
-            setEnabled(true, pluginID: entry.id)
+        if !UserDefaults.standard.bool(forKey: key) {
+            for entry in BundledAudioSources.all {
+                setEnabled(true, pluginID: entry.id)
+            }
+            UserDefaults.standard.set(true, forKey: key)
         }
-        UserDefaults.standard.set(true, forKey: key)
+        // 2026-12-28: 星海 defaults ON once on existing
+        // installs too, under its own key so a Dialen the
+        // user manually switched off stays off; later manual
+        // toggles of 星海 stick the same way.
+        let xinghaiKey =
+            "settings.bundledXinghaiDefaultOn20261228"
+        guard !UserDefaults.standard.bool(forKey: xinghaiKey)
+        else { return }
+        setEnabled(true, pluginID: "bundled-xinghai-qs")
+        UserDefaults.standard.set(true, forKey: xinghaiKey)
+    }
+
+    /// Plugins shown on the 插件 page. Bundled built-in sources
+    /// (Dialen / 星海) are excluded unless specially marked in
+    /// `BundledAudioSources` — they belong to 查看音源, not to
+    /// the user's installed plugins. Playback, seeding and the
+    /// 查看音源 sync keep using the full `plugins` list.
+    var visiblePlugins: [InstalledPlugin] {
+        plugins.filter {
+            !BundledAudioSources.isHiddenFromPluginsPage(id: $0.id)
+        }
     }
 
     var enabledPlugins: [InstalledPlugin] {

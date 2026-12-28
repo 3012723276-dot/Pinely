@@ -87,9 +87,12 @@ struct Beta13Tests {
         #expect(summary.contains("base_info,risk_info"))
     }
 
-    @Test func lockedAudioSources() {
-        #expect(AudioSourceID.locked.contains(.qqmusic))
-        #expect(AudioSourceID.locked.contains(.qishui))
-        #expect(AudioSourceID.locked.contains(.pyncmd))
+    @Test func builtinAudioSourcesUnlocked() {
+        // QQ/汽水/pyncmd are switchable like the rest
+        // (2026-12-28); they only keep their default
+        // place at the head of the fallback order.
+        #expect(AudioSourceID.priorityOrder == [
+            .qqmusic, .qishui, .pyncmd, .kugou, .kuwo,
+        ])
     }
 }

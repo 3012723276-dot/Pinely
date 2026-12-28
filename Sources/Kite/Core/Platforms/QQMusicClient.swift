@@ -33,6 +33,7 @@ enum QQMusicClient {
         case httpStatus(Int)
         case apiCode(Int)
         case noPlayableURL
+        case searchBlocked(String)
 
         var errorDescription: String? {
             switch self {
@@ -44,6 +45,9 @@ enum QQMusicClient {
                 return String(format: String(localized:
                     "QQ音乐接口返回异常（code %lld）"), Int64(code))
             case .noPlayableURL: return String(localized: "QQ音乐未能提供播放地址（可能需要登录或会员）")
+            case .searchBlocked(let what):
+                return String(format: String(localized:
+                    "QQ%@搜索被风控拦截，暂时搜不到结果，请稍后重试；未登录的话先登录QQ音乐再试"), what)
             }
         }
     }
@@ -62,22 +66,80 @@ enum QQMusicClient {
 
     // MARK: - Search / browse
 
+    /// One musicu search answer with its risk-filter shape kept
+    /// apart from a genuine no-match: the filter answers HTTP 200
+    /// with empty lists, req_1.code=2001 and meta.is_filter<0
+    /// (verified live on Android 2026-12-26). Throwing on that
+    /// code before any fallback runs was why QQ歌手 search came
+    /// back empty while smartbox still had the singer.
+    struct MusicuSearchOutcome {
+        var result: PlatformSearchResult
+        var code: Int?
+        var isFilter: Int?
+
+        var empty: Bool {
+            result.tracks.isEmpty && result.artists.isEmpty
+                && result.albums.isEmpty && result.playlists.isEmpty
+        }
+        var filtered: Bool {
+            empty && (code == 2001 || (isFilter ?? 0) < 0)
+        }
+        /// Filtered, or an error code with nothing usable.
+        var blocked: Bool {
+            filtered || (empty && code != nil && code != 0)
+        }
+    }
+
+    /// ag-1 search with one anonymous retry when the first
+    /// answer is risk-filtered empty: the filter can be bound
+    /// to the stored session (or simply transient), and search
+    /// needs no login, so a cookie-free retry often answers
+    /// normally. Raw code/is_filter go to the log; cookie
+    /// values never do.
+    private static func musicuSearchParsed(
+        keyword: String, page: Int, pageSize: Int, searchType: Int
+    ) async throws -> MusicuSearchOutcome {
+        let first = try parseMusicuSearchOutcome(
+            try await musicuSearch(keyword: keyword, page: page,
+                                   pageSize: pageSize,
+                                   searchType: searchType,
+                                   useCookie: true))
+        guard first.blocked else { return first }
+        await logFailure(
+            "QQ搜索被风控过滤（search_type=\(searchType)，code=\(first.code.map(String.init) ?? "无")，is_filter=\(first.isFilter.map(String.init) ?? "无")），改用匿名请求重试一次")
+        guard let retryData = try? await musicuSearch(
+                keyword: keyword, page: page, pageSize: pageSize,
+                searchType: searchType, useCookie: false),
+              let retry = try? parseMusicuSearchOutcome(retryData)
+        else { return first }
+        if retry.blocked {
+            await logFailure(
+                "QQ搜索匿名重试仍被过滤（search_type=\(searchType)，code=\(retry.code.map(String.init) ?? "无")，is_filter=\(retry.isFilter.map(String.init) ?? "无")）")
+        } else {
+            await logInfo("QQ搜索匿名重试成功（search_type=\(searchType)）")
+        }
+        return retry
+    }
+
     /// Beta12: the legacy soso endpoints now answer 500 /
     /// code -3003 unsigned, so search moved to musicu's desktop
     /// search module (the one the current web player uses), with
     /// the stored cookie attached by `fetch`. When musicu still
-    /// filters the result list empty (is_filter < 0), smartbox —
-    /// verified live — supplies a small unpaged fallback instead
-    /// of an error or fake results.
+    /// filters the result list empty, smartbox — verified live —
+    /// supplies a small unpaged fallback instead of an error or
+    /// fake results.
     static func searchSongs(keyword: String, page: Int = 1,
                             pageSize: Int = 30) async throws -> PlatformSearchResult {
-        let data = try await musicuSearch(keyword: keyword, page: page,
-                                          pageSize: pageSize)
-        var result = try parseMusicuSearch(data)
+        let outcome = try await musicuSearchParsed(
+            keyword: keyword, page: page, pageSize: pageSize,
+            searchType: 0)
+        var result = outcome.result
         if result.tracks.isEmpty, page == 1 {
-            await logFailure(
-                "QQ音乐搜索结果为空（is_filter=\(musicuSearchFilter(data) ?? 0)），改用智能提示兜底")
-            if var fallback = try? await smartboxSearch(keyword: keyword),
+            if outcome.blocked {
+                await logFailure(
+                    "QQ音乐搜索结果为空（code=\(outcome.code.map(String.init) ?? "无")，is_filter=\(outcome.isFilter.map(String.init) ?? "无")），改用智能提示兜底")
+            }
+            if var fallback = await smartboxFallback(keyword: keyword),
                !fallback.tracks.isEmpty {
                 // smartbox rows lack media_mid/album/duration/cover:
                 // enrich each via song detail (verified live
@@ -86,19 +148,35 @@ enum QQMusicClient {
                 if fallback.playlists.isEmpty {
                     fallback.playlists = result.playlists
                 }
-                result = fallback
+                if fallback.artists.isEmpty {
+                    fallback.artists = result.artists
+                }
+                if fallback.albums.isEmpty {
+                    fallback.albums = result.albums
+                }
+                return fallback
             }
+            if outcome.blocked {
+                throw ClientError.searchBlocked("音乐")
+            }
+        } else if result.tracks.isEmpty, outcome.blocked {
+            // A filtered later page is not "no more results".
+            throw ClientError.searchBlocked("音乐")
         }
         return result
     }
 
     static func searchPlaylists(keyword: String, page: Int = 0,
                                 pageSize: Int = 20) async throws -> [PlatformPlaylistRef] {
-        let data = try await musicuSearch(keyword: keyword,
-                                          page: page + 1,
-                                          pageSize: pageSize,
-                                          searchType: 3)
-        return try parseMusicuSearch(data).playlists
+        let outcome = try await musicuSearchParsed(
+            keyword: keyword, page: page + 1, pageSize: pageSize,
+            searchType: 3)
+        if outcome.result.playlists.isEmpty, outcome.blocked {
+            // Smartbox carries no playlists: say the search was
+            // blocked instead of returning a fake empty shelf.
+            throw ClientError.searchBlocked("歌单")
+        }
+        return outcome.result.playlists
     }
 
     /// Beta17 categorized search, same tabs as NetEase
@@ -112,24 +190,24 @@ enum QQMusicClient {
         switch category {
         case .all:
             async let songs = searchSongs(keyword: keyword, pageSize: 12)
-            async let artists = musicuSearch(keyword: keyword, page: 1,
-                                             pageSize: 10, searchType: 1)
-            async let albums = musicuSearch(keyword: keyword, page: 1,
-                                            pageSize: 10, searchType: 2)
-            async let playlists = musicuSearch(keyword: keyword, page: 1,
-                                               pageSize: 10, searchType: 3)
+            async let artists = searchCategoryPart(
+                keyword: keyword, searchType: 1)
+            async let albums = searchCategoryPart(
+                keyword: keyword, searchType: 2)
+            async let playlists = searchCategoryPart(
+                keyword: keyword, searchType: 3)
             var result = try await songs
-            if let data = try? await artists,
-               let parsed = try? parseMusicuSearch(data) {
-                result.artists = parsed.artists
+            let artistResult = await artists
+            let albumResult = await albums
+            let playlistResult = await playlists
+            if result.artists.isEmpty {
+                result.artists = artistResult.artists
             }
-            if let data = try? await albums,
-               let parsed = try? parseMusicuSearch(data) {
-                result.albums = parsed.albums
+            if result.albums.isEmpty {
+                result.albums = albumResult.albums
             }
-            if let data = try? await playlists,
-               let parsed = try? parseMusicuSearch(data) {
-                result.playlists = parsed.playlists
+            if result.playlists.isEmpty {
+                result.playlists = playlistResult.playlists
             }
             return result
         case .songs:
@@ -137,11 +215,71 @@ enum QQMusicClient {
         case .artists, .albums, .playlists:
             let type = category == .artists ? 1
                 : category == .albums ? 2 : 3
-            let data = try await musicuSearch(
+            let outcome = try await musicuSearchParsed(
                 keyword: keyword, page: 1, pageSize: 50,
                 searchType: type)
-            return try parseMusicuSearch(data)
+            var result = outcome.result
+            let wantedEmpty = category == .artists
+                ? result.artists.isEmpty
+                : category == .albums
+                    ? result.albums.isEmpty
+                    : result.playlists.isEmpty
+            guard wantedEmpty, outcome.blocked else { return result }
+            if category == .playlists {
+                throw ClientError.searchBlocked("歌单")
+            }
+            // 歌手/专辑 have a smartbox fallback; use it before
+            // giving up, and only then report the block.
+            if let fallback = await smartboxFallback(keyword: keyword) {
+                if category == .artists {
+                    result.artists = fallback.artists
+                } else {
+                    result.albums = fallback.albums
+                }
+            }
+            let stillEmpty = category == .artists
+                ? result.artists.isEmpty : result.albums.isEmpty
+            if stillEmpty {
+                throw ClientError.searchBlocked(
+                    category == .artists ? "歌手" : "专辑")
+            }
+            return result
         }
+    }
+
+    /// One 综合-tab part. Failures degrade to an empty part
+    /// (the songs part still stands) but are logged; a filtered
+    /// 歌手/专辑 part tops up from smartbox.
+    private static func searchCategoryPart(
+        keyword: String, searchType: Int
+    ) async -> PlatformSearchResult {
+        let outcome: MusicuSearchOutcome
+        do {
+            outcome = try await musicuSearchParsed(
+                keyword: keyword, page: 1, pageSize: 10,
+                searchType: searchType)
+        } catch {
+            await logFailure(
+                "QQ综合搜索分项失败（search_type=\(searchType)）：\(error.localizedDescription)，该分项暂空")
+            return PlatformSearchResult()
+        }
+        guard outcome.blocked else { return outcome.result }
+        if searchType == 1 || searchType == 2,
+           let fallback = await smartboxFallback(keyword: keyword) {
+            var filled = outcome.result
+            if filled.artists.isEmpty {
+                filled.artists = fallback.artists
+            }
+            if filled.albums.isEmpty {
+                filled.albums = fallback.albums
+            }
+            if !filled.artists.isEmpty || !filled.albums.isEmpty {
+                return filled
+            }
+        }
+        await logFailure(
+            "QQ综合搜索分项被风控过滤且无兜底（search_type=\(searchType)，code=\(outcome.code.map(String.init) ?? "无")，is_filter=\(outcome.isFilter.map(String.init) ?? "无")）")
+        return outcome.result
     }
 
     /// Encrypted ag-1 channel (musics.fcg): the plaintext
@@ -153,7 +291,8 @@ enum QQMusicClient {
     /// Constants are the public web player's, reimplemented.
     private static func musicuSearch(keyword: String, page: Int,
                                      pageSize: Int,
-                                     searchType: Int = 0) async throws -> Data {
+                                     searchType: Int = 0,
+                                     useCookie: Bool = true) async throws -> Data {
         let plain = try JSONSerialization.data(withJSONObject: [
             "req_1": [
                 "module": "music.search.SearchCgiService",
@@ -184,7 +323,7 @@ enum QQMusicClient {
                          forHTTPHeaderField: "Accept")
         request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         request.httpBody = try Self.ag1Encrypt(plain)
-        let data = try await fetch(request)
+        let data = try await fetch(request, useCookie: useCookie)
         // Plain JSON replies (errors) pass through; encrypted
         // replies decrypt to the same JSON shape.
         if (try? JSONSerialization.jsonObject(with: data)) != nil {
@@ -237,16 +376,40 @@ enum QQMusicClient {
         })
     }
 
-    private static func smartboxSearch(keyword: String) async throws
+    private static func smartboxSearch(keyword: String,
+                                       useCookie: Bool = true) async throws
         -> PlatformSearchResult {
         var components = URLComponents(
             string: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")!
         components.queryItems = [
             .init(name: "key", value: keyword),
             .init(name: "format", value: "json"),
-            .init(name: "g_tk", value: String(gTK)),
+            .init(name: "g_tk", value: useCookie ? String(gTK) : "5381"),
         ]
-        return try parseSmartboxSearch(try await fetch(components.url!))
+        return try parseSmartboxSearch(
+            try await fetch(components.url!, useCookie: useCookie))
+    }
+
+    /// Smartbox with an anonymous second attempt when the
+    /// signed-in attempt fails or comes back empty (same
+    /// poisoned-session escape as the ag-1 retry). Nil only
+    /// when both attempts yield nothing; failures are logged.
+    private static func smartboxFallback(keyword: String) async
+        -> PlatformSearchResult? {
+        func usable(_ result: PlatformSearchResult?) -> Bool {
+            guard let result else { return false }
+            return !result.tracks.isEmpty || !result.artists.isEmpty
+                || !result.albums.isEmpty
+        }
+        let first = try? await smartboxSearch(keyword: keyword,
+                                              useCookie: true)
+        if usable(first) { return first }
+        guard PlatformAccountStore.storedQQCookie != nil else {
+            return first
+        }
+        let retry = try? await smartboxSearch(keyword: keyword,
+                                              useCookie: false)
+        return usable(retry) ? retry : first
     }
 
     private static func logFailure(_ message: String) async {
@@ -2071,18 +2234,23 @@ enum QQMusicClient {
 
     // MARK: - Transport
 
-    private static func fetch(_ url: URL) async throws -> Data {
-        try await fetch(URLRequest(url: url))
+    private static func fetch(_ url: URL,
+                              useCookie: Bool = true) async throws -> Data {
+        try await fetch(URLRequest(url: url), useCookie: useCookie)
     }
 
-    private static func fetch(_ request: URLRequest) async throws -> Data {
+    private static func fetch(_ request: URLRequest,
+                              useCookie: Bool = true) async throws -> Data {
         var request = request
         request.timeoutInterval = 10 // Beta9: fail faster on a hung platform request
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        if let cookie = PlatformAccountStore.storedQQCookie {
+        // Anonymous search retry: no stored cookie, and don't
+        // let the shared cookie jar re-attach one either.
+        request.httpShouldHandleCookies = useCookie
+        if useCookie, let cookie = PlatformAccountStore.storedQQCookie {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         do {
@@ -2205,11 +2373,22 @@ enum QQMusicClient {
     /// `songlist.list`, song objects in the same shape trackRef
     /// already reads. A non-zero module code is an explicit error.
     static func parseMusicuSearch(_ data: Data) throws -> PlatformSearchResult {
-        let root = try jsonObject(data)
-        let req = dict(root["req_1"])
-        if let code = int(req, ["code"]), code != 0 {
+        let outcome = try parseMusicuSearchOutcome(data)
+        // A non-zero module code with nothing usable is an
+        // explicit error for direct callers; the search paths
+        // use the outcome form so the filtered shape can fall
+        // back instead of dying.
+        if outcome.blocked, let code = outcome.code, code != 0 {
             throw ClientError.apiCode(code)
         }
+        return outcome.result
+    }
+
+    static func parseMusicuSearchOutcome(_ data: Data) throws
+        -> MusicuSearchOutcome {
+        let root = try jsonObject(data)
+        let req = dict(root["req_1"])
+        let code = int(req, ["code"])
         let body = dict(dict(req["data"])["body"])
         let tracks = array(dict(body["song"])["list"])
             .compactMap(trackRef(from:))
@@ -2255,10 +2434,12 @@ enum QQMusicClient {
             }
         let meta = dict(dict(req["data"])["meta"])
         let total = int(meta, ["sum"]) ?? tracks.count
-        return PlatformSearchResult(
-            tracks: tracks, playlists: playlists,
-            artists: artists, albums: albums,
-            hasMore: tracks.count < total)
+        return MusicuSearchOutcome(
+            result: PlatformSearchResult(
+                tracks: tracks, playlists: playlists,
+                artists: artists, albums: albums,
+                hasMore: tracks.count < total),
+            code: code, isFilter: int(meta, ["is_filter"]))
     }
 
     static func musicuSearchFilter(_ data: Data) -> Int? {
@@ -2302,7 +2483,25 @@ enum QQMusicClient {
                     },
                     trackCount: nil)
             }
-        return PlatformSearchResult(tracks: tracks, albums: albums)
+        // Singer rows ride along too (verified live on Android
+        // 2026-12-26: data.singer.itemlist carries mid/name/pic),
+        // so a filtered 歌手 tab still has a fallback instead of
+        // a fake empty.
+        let artists = array(dict(dict(root["data"])["singer"])["itemlist"])
+            .compactMap { item -> PlatformArtistRef? in
+                guard let mid = string(item, ["mid"]) else { return nil }
+                return PlatformArtistRef(
+                    platformID: platformID, artistID: mid,
+                    name: string(item, ["name", "singer"]) ?? "",
+                    avatarURL: string(item, ["pic"]).map {
+                        $0.replacingOccurrences(
+                            of: "http://", with: "https://")
+                    } ?? "https://y.gtimg.cn/music/photo_new/"
+                        + "T001R300x300M000\(mid).jpg",
+                    trackCount: nil, albumCount: nil)
+            }
+        return PlatformSearchResult(tracks: tracks, artists: artists,
+                                    albums: albums)
     }
 
     /// Full song object via musicu song detail; nil on any failure.

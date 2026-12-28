@@ -80,6 +80,11 @@ struct CoverFlowItem: Identifiable {
     /// Local playlists may carry a custom cover as raw data
     /// instead of a URL (LocalAggregatePlaylist.coverData).
     var coverData: Data? = nil
+    /// 三平台「我喜欢的音乐」+ 汽水「抖音收藏」：长按换的
+    /// 本机封面在 LikedCoverStore 里按平台存
+    /// （netease/qqmusic/qishui/douyin），封面流优先显示它，
+    /// 没有才用平台封面。
+    var likedCoverPlatformID: String? = nil
     var destination: Destination? = nil
     var onActivate: (() -> Void)? = nil
 }
@@ -94,6 +99,9 @@ struct CoverFlowView: View {
 
     @Environment(\.openDestination) private var openDestination
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 观察本机自定义封面：竖屏长按换了封面，
+    /// 横屏封面流立刻跟着换，不用重启。
+    @ObservedObject private var likedCovers = LikedCoverStore.shared
     @State private var position: Double = 0
     @State private var dragStartPosition: Double?
     @State private var lastHapticIndex = 0
@@ -200,7 +208,13 @@ struct CoverFlowView: View {
 
     private func artwork(_ item: CoverFlowItem, size: CGFloat) -> some View {
         Group {
-            if let data = item.coverData, let image = UIImage(data: data) {
+            if let platformID = item.likedCoverPlatformID,
+               let data = likedCovers.covers[platformID],
+               let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else if let data = item.coverData, let image = UIImage(data: data) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -281,6 +295,8 @@ struct PlaylistCoverFlowPage: View {
                     : playlist.name,
                 subtitle: String(localized: "\(playlist.trackCount) 首"),
                 coverURL: playlist.coverURL?.resizedImageURL(512),
+                likedCoverPlatformID: playlist.isLikedSongsList
+                    ? "netease" : nil,
                 destination: .playlist(playlist.id)
             )
         } + platformItems
@@ -295,17 +311,23 @@ struct PlaylistCoverFlowPage: View {
         var loaded: [CoverFlowItem] = []
         if PlatformAccountStore.storedQQUin != nil,
            let qq = try? await QQMusicClient.userPlaylists() {
-            loaded += Self.items(qq.created + qq.subscribed)
+            loaded += Self.items(
+                qq.created + qq.subscribed,
+                likedID: QQMusicClient.likedPlaylist(in: qq)?.id)
         }
         if PlatformAccountStore.storedQishuiCookie != nil,
            let soda = try? await SodaMusicClient.userPlaylists() {
-            loaded += Self.items(soda)
+            loaded += Self.items(
+                soda,
+                likedID: SodaMusicClient.likedPlaylist(in: soda)?.id)
         }
         var seen = Set<String>()
         platformItems = loaded.filter { seen.insert($0.id).inserted }
     }
 
-    private static func items(_ refs: [PlatformPlaylistRef]) -> [CoverFlowItem] {
+    private static func items(
+        _ refs: [PlatformPlaylistRef], likedID: String?
+    ) -> [CoverFlowItem] {
         refs.map { ref in
             CoverFlowItem(
                 id: ref.id,
@@ -315,6 +337,12 @@ struct PlaylistCoverFlowPage: View {
                     String(localized: "\($0) 首")
                 } ?? "",
                 coverURL: ref.coverURL.flatMap(URL.init(string:)),
+                // QQ/汽水「我喜欢的音乐」+ 汽水「抖音收藏」用
+                // 长按换的本机封面，与竖屏歌单头同一份
+                // LikedCoverStore（抖音收藏单独一份 douyin）。
+                likedCoverPlatformID: LikedCoverStore
+                    .coverPlatformID(for: ref)
+                    ?? (ref.id == likedID ? ref.platformID : nil),
                 destination: .platformPlaylist(ref)
             )
         }

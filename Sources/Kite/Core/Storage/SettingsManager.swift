@@ -195,11 +195,13 @@ final class SettingsManager: ObservableObject {
         static let winterSnowfallRebased = "settings.winterSnowfallRebased20261227"
         static let coverFlowEnabled = "settings.coverFlowEnabled"
         static let showMembershipBadge = "settings.showMembershipBadge"
+        static let showMembershipBadgeDefaultOn = "settings.showMembershipBadgeDefaultOn20261228"
         static let playbackSourceOrder = "settings.playbackSourceOrder"
         static let commonMusicPlatform = "settings.commonMusicPlatform"
         static let preferredPlaybackSource = "settings.preferredPlaybackSource"
         static let enableAudioCache = "settings.enableAudioCache"
         static let enablePluginAudioSources = "settings.enablePluginAudioSources"
+        static let enablePluginAudioSourcesDefaultOn = "settings.enablePluginAudioSourcesDefaultOn20261228"
         static let audioSourceOrder = "settings.audioSourceOrder"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
@@ -324,11 +326,6 @@ final class SettingsManager: ObservableObject {
     /// Built-in third-party sources eligible for gray-track resolution.
     @Published var enabledAudioSourceIDs: Set<AudioSourceID> {
         didSet {
-            // Locked sources can never be switched off.
-            if !AudioSourceID.locked.isSubset(of: enabledAudioSourceIDs) {
-                enabledAudioSourceIDs.formUnion(AudioSourceID.locked)
-                return
-            }
             UserDefaults.standard.set(
                 enabledAudioSourceIDs.map(\.rawValue).sorted(),
                 forKey: Keys.unblockSources
@@ -343,8 +340,9 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Stage 4 (iOS): allow enabled plugins / custom-source scripts to
-    /// join gray-track resolution. Default off — third-party code only
-    /// runs when the user opts in here and enables a plugin.
+    /// join gray-track resolution. Default on (2026-12-28); the user
+    /// can still switch it off here, and each plugin keeps its own
+    /// enabled state.
     @Published var enablePluginAudioSources: Bool {
         didSet {
             UserDefaults.standard.set(
@@ -353,7 +351,7 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Beta31: unified audio-source order for 查看音源 —
-    /// locked built-ins, plugin sources (bundled and
+    /// built-ins, plugin sources (bundled and
     /// user-imported alike) and the combined 酷狗/酷我
     /// row in one reorderable list. Gray tracks try
     /// enabled sources in exactly this order. Tokens:
@@ -375,7 +373,7 @@ final class SettingsManager: ObservableObject {
 
     /// Default order for a given set of installed plugin
     /// sources (bundled first, then user-imported, in
-    /// install order): locked built-ins, plugins, and
+    /// install order): built-ins, plugins, and
     /// 酷狗/酷我 last.
     static func defaultAudioSourceOrder(
         pluginIDs: [String]
@@ -632,8 +630,8 @@ final class SettingsManager: ObservableObject {
 
     /// Beta8: show the membership badge （黑胶/绿钻/SVIP level) next
     /// to the account nickname in「我的」and in the account
-    /// switcher list. Off by default; the user turns it on manually
-    /// in Settings → 外观， between 语言 and 点击封面打开专辑.
+    /// switcher list. On by default (2026-12-28); the user can turn
+    /// it off in Settings → 外观， between 语言 and 点击封面打开专辑.
     @Published var showMembershipBadge: Bool {
         didSet {
             UserDefaults.standard.set(
@@ -717,22 +715,32 @@ final class SettingsManager: ObservableObject {
         // 50% 的升级后显示 100%、雪还是那么大那么多）；
         // 没存过的新用户直接默认 100%。
         let snowfallRebased = defaults.object(forKey: Keys.winterSnowfallRebased) as? Bool ?? false
-        let winterSnowfallSizeValue = Self.rebasedSnowfallValue(
+        winterSnowfallSize = Self.rebasedSnowfallValue(
             defaults, key: Keys.winterSnowfallSize,
             range: Self.winterSnowfallSizeRange, rebased: snowfallRebased)
-        let winterSnowfallCountValue = Self.rebasedSnowfallValue(
+        winterSnowfallCount = Self.rebasedSnowfallValue(
             defaults, key: Keys.winterSnowfallCount,
             range: Self.winterSnowfallCountRange, rebased: snowfallRebased)
-        winterSnowfallSize = winterSnowfallSizeValue
-        winterSnowfallCount = winterSnowfallCountValue
         if !snowfallRebased {
-            defaults.set(winterSnowfallSizeValue, forKey: Keys.winterSnowfallSize)
-            defaults.set(winterSnowfallCountValue, forKey: Keys.winterSnowfallCount)
+            defaults.set(winterSnowfallSize, forKey: Keys.winterSnowfallSize)
+            defaults.set(winterSnowfallCount, forKey: Keys.winterSnowfallCount)
             defaults.set(true, forKey: Keys.winterSnowfallRebased)
         }
         winterSnowfallSpeed = min(max(defaults.object(forKey: Keys.winterSnowfallSpeed) as? Double ?? 1.0, Self.winterSnowfallSpeedRange.lowerBound), Self.winterSnowfallSpeedRange.upperBound)
-        showMembershipBadge = defaults.object(
-            forKey: Keys.showMembershipBadge) as? Bool ?? false
+        // 显示会员标识改默认开启（2026-12-28）：旧版本默认关，
+        // 存过 false 的老用户光改兜底值看不到变化，所以一次性
+        // 迁移把开关打开并写回；迁移只跑一次，之后用户手动
+        // 关掉就保持关，不回弹。新装用户直接默认开。
+        let membershipBadgeDefaulted = defaults.object(
+            forKey: Keys.showMembershipBadgeDefaultOn) as? Bool ?? false
+        if membershipBadgeDefaulted {
+            showMembershipBadge = defaults.object(
+                forKey: Keys.showMembershipBadge) as? Bool ?? true
+        } else {
+            showMembershipBadge = true
+            defaults.set(true, forKey: Keys.showMembershipBadge)
+            defaults.set(true, forKey: Keys.showMembershipBadgeDefaultOn)
+        }
         // Beta33 migration: 常用音乐软件 starts from the head
         // music platform of the deleted 播放源顺序， so the
         // 我喜欢 default tab does not jump on upgrade.
@@ -780,11 +788,14 @@ final class SettingsManager: ObservableObject {
         // properties were initialized — self access during partial
         // initialization, which Swift rejects (build error ~571).
         var pluginSourcesOn = defaults.object(
-            forKey: Keys.enablePluginAudioSources) as? Bool ?? false
+            forKey: Keys.enablePluginAudioSources) as? Bool ?? true
         var sourceIDs: Set<AudioSourceID>
         if let rawSourceIDs = defaults.stringArray(forKey: Keys.unblockSources) {
+            // Stored set is honoured as-is: QQ/汽水/pyncmd
+            // are switchable now, and existing installs
+            // have them stored on, so they stay on until
+            // the user turns them off.
             sourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
-                .union(AudioSourceID.locked)
         } else {
             sourceIDs = Set(AudioSourceID.allCases)
         }
@@ -797,6 +808,18 @@ final class SettingsManager: ObservableObject {
             sourceIDs.formUnion([.kugou, .kuwo])
             defaults.set(true,
                          forKey: "settings.audioSourcesDefaultOnBeta28")
+        }
+        // 启用插件音源改默认开启（2026-12-28）：存过 false
+        // 的老用户光改兜底值看不到变化，所以一次性迁移把
+        // 开关打开并写回；迁移只跑一次，之后用户手动关掉
+        // 就保持关，不回弹。新装用户直接默认开。
+        if !defaults.bool(
+            forKey: Keys.enablePluginAudioSourcesDefaultOn) {
+            pluginSourcesOn = true
+            defaults.set(true,
+                         forKey: Keys.enablePluginAudioSources)
+            defaults.set(true,
+                         forKey: Keys.enablePluginAudioSourcesDefaultOn)
         }
         enablePluginAudioSources = pluginSourcesOn
         enabledAudioSourceIDs = sourceIDs

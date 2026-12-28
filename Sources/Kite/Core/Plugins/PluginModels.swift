@@ -293,20 +293,26 @@ struct PlatformPlaylistRef: Codable, Hashable, Identifiable {
     var title: String
     var coverURL: String?
     var trackCount: Int?
+    /// Album refs only: whose album this is, so a same-name
+    /// album by another artist never gets mixed in (汽水 album
+    /// pages resolve by search, see AggregatePlatformService).
+    var artistName: String? = nil
 
     var id: String { "\(platformID):\(playlistID)" }
 
     private enum CodingKeys: String, CodingKey {
-        case platformID, playlistID, title, coverURL, trackCount
+        case platformID, playlistID, title, coverURL, trackCount, artistName
     }
 
     init(platformID: String, playlistID: String, title: String,
-         coverURL: String? = nil, trackCount: Int? = nil) {
+         coverURL: String? = nil, trackCount: Int? = nil,
+         artistName: String? = nil) {
         self.platformID = platformID
         self.playlistID = playlistID
         self.title = title
         self.coverURL = coverURL
         self.trackCount = trackCount
+        self.artistName = artistName
     }
 
     init(from decoder: Decoder) throws {
@@ -317,6 +323,37 @@ struct PlatformPlaylistRef: Codable, Hashable, Identifiable {
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         coverURL = try? c.decode(String.self, forKey: .coverURL)
         trackCount = try? c.decode(Int.self, forKey: .trackCount)
+        artistName = try? c.decode(String.self, forKey: .artistName)
+    }
+}
+
+extension PlatformTrackRef {
+    /// This track's album as a platform album page ref
+    /// (playlistID "album:<id>"), carrying the artist so the
+    /// album page is this artist's album, not a same-name one.
+    /// QQ needs the album mid; 汽水 falls back to resolving by
+    /// album name + artist when no album id was carried.
+    var albumPlaylistRef: PlatformPlaylistRef? {
+        let albumName = (album ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let albumID = extra?["albumID"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !albumID.isEmpty {
+            return PlatformPlaylistRef(
+                platformID: platformID,
+                playlistID: "album:\(albumID)",
+                title: albumName, coverURL: coverURL,
+                artistName: artist.isEmpty ? nil : artist)
+        }
+        if platformID == SodaMusicClient.platformID,
+           !albumName.isEmpty {
+            return PlatformPlaylistRef(
+                platformID: platformID,
+                playlistID: "album:\(albumName)",
+                title: albumName, coverURL: coverURL,
+                artistName: artist.isEmpty ? nil : artist)
+        }
+        return nil
     }
 }
 
