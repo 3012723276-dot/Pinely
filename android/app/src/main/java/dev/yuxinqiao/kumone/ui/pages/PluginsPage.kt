@@ -186,16 +186,20 @@ fun PluginsPage(
     // their session order only; PluginManager has no reorder API.
     var audioRows by remember { mutableStateOf(store.audioSources()) }
     var localOrder by remember { mutableStateOf<List<String>?>(null) }
-    val displayPlugins = remember(plugins, audioRows, localOrder) {
-        val byId = plugins.associateBy { it.id }
+    // Bundled Dialen + 星海 are direct built-in audio sources: they do
+    // not appear on this page at all, only in 设置 → 查看音源. Only
+    // user-imported plugins are listed/managed here.
+    val visiblePlugins = remember(plugins) { plugins.filter { !it.isBundled } }
+    val displayPlugins = remember(visiblePlugins, audioRows, localOrder) {
+        val byId = visiblePlugins.associateBy { it.id }
         val orderedIds = localOrder ?: run {
             val rowIndex = audioRows.mapIndexed { index, row -> row.id to index }.toMap()
-            plugins.sortedBy {
+            visiblePlugins.sortedBy {
                 rowIndex[PluginAudioSources.token(it.id)] ?: Int.MAX_VALUE
             }.map { it.id }
         }
         val known = orderedIds.filter { it in byId }
-        val appended = plugins.map { it.id }.filter { it !in known }
+        val appended = visiblePlugins.map { it.id }.filter { it !in known }
         (known + appended).mapNotNull { byId[it] }
     }
 
@@ -233,10 +237,14 @@ fun PluginsPage(
         val moved = ids.removeAt(index)
         ids.add(target, moved)
         localOrder = ids
-        // Persist: plugin rows keep their slots in the 查看音源 list but
-        // take the new relative order.
+        // Persist: visible plugin rows keep their slots in the 查看音源
+        // list but take the new relative order. Bundled rows are not on
+        // this page and must keep their exact slots untouched.
         val rows = store.audioSources()
-        val slots = rows.indices.filter { PluginAudioSources.isPluginToken(rows[it].id) }
+        val visibleIds = displayPlugins.map { it.id }.toSet()
+        val slots = rows.indices.filter { index ->
+            PluginAudioSources.pluginIDFromToken(rows[index].id) in visibleIds
+        }
         val sortedPluginRows = slots.map { rows[it] }.sortedBy { row ->
             val pluginId = PluginAudioSources.pluginIDFromToken(row.id)
             pluginId?.let { ids.indexOf(it) }?.takeIf { it >= 0 } ?: Int.MAX_VALUE
@@ -487,6 +495,7 @@ private fun declarationText(
         "kw" to "酷我",
         "kg" to "酷狗",
         "mg" to "咪咕",
+        "qs" to "汽水音乐",
     )
     return sources.keys.sorted().joinToString(" · ") { key -> names[key] ?: key }
 }

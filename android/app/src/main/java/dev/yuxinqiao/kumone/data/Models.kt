@@ -38,6 +38,15 @@ data class Playlist(
     val trackCount: Long = 0L,
     val playCount: Long = 0L,
     val description: String? = null,
+    /**
+     * True only for the signed-in account's OWN playlist （创建的
+     * 歌单 / 汽水自有歌单）, set at the known-own sources
+     * (MyPlaylists / 资料库创建区）. Default false: 搜索 / 推荐 /
+     * 货架 / 榜单 / 专辑等公开歌单与收藏的歌单都是 false, so the
+     * 「我喜欢 / 抖音收藏」本机封面 (LibLikedCoverStore) can never
+     * be misapplied to a same-named public playlist.
+     */
+    val ownPlaylist: Boolean = false,
 )
 
 /** One timed word (or short run) inside a lyric line: measured timing from

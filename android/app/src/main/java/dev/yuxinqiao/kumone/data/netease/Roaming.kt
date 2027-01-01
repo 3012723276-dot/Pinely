@@ -365,22 +365,18 @@ class RoamingEngine(
     }
 
     /**
-     * 不喜欢当前曲： advance first, then report trash (NetEase only; other
-     * platforms just move on, as on iOS). Returns the next track to play.
+     * Report 不喜欢 for [track] (NetEase only; Soda just moves on, as on
+     * iOS). The caller owns advancing: Android roaming plays from the
+     * player queue, so this engine's [RoamingState.current] is only the
+     * first track of the batch and must not decide what gets trashed.
      */
-    suspend fun trashCurrent(): Track? {
-        val current = _state.value.current
-        val platform = _state.value.platform
-        val next = advanceInternal()
-        if (platform == MusicPlatform.NETEASE && current != null) {
-            current.id.toLongOrNull()?.let { id ->
-                runCatching { neteaseTrash?.invoke(id) }
-                    .onFailure {
-                        RunLog.warn("roaming", "漫游不喜欢上报失败：《${current.title}》", it)
-                    }
+    suspend fun trash(track: Track) {
+        if (_state.value.platform != MusicPlatform.NETEASE) return
+        val id = track.id.toLongOrNull() ?: return
+        runCatching { neteaseTrash?.invoke(id) }
+            .onFailure {
+                RunLog.warn("roaming", "漫游不喜欢上报失败：《${track.title}》", it)
             }
-        }
-        return next
     }
 
     private suspend fun advanceInternal(): Track? {

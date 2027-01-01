@@ -8,7 +8,11 @@ import dev.yuxinqiao.kumone.data.PlatformClient
 import dev.yuxinqiao.kumone.data.Playlist
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -176,12 +180,16 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
      * session the same way iOS fetchAnonymous does for playback.
      * Raw status detail goes to the log; the screen gets a sentence.
      */
-    private fun searchData(path: String, keyword: String): ByteArray {
+    private fun searchData(
+        path: String,
+        keyword: String,
+        cursor: String = "",
+    ): ByteArray {
         val url = http.apiUrl(
             "pc/search/$path",
             SodaHttp.baseQuery() + listOf(
                 "q" to keyword,
-                "cursor" to "",
+                "cursor" to cursor,
                 "search_id" to "",
                 "search_method" to "input",
                 "from_search_id" to "",
@@ -363,25 +371,173 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
     }
 
     /**
-     * Album page tracks: no unsigned album-detail endpoint exists, so
-     * this searches the album title and keeps rows actually on it.
+     * Album page tracks: no unsigned album-detail endpoint exists
+     * (404 probed 2026-12-25), so this searches the album title
+     * and keeps rows actually on it, in iOS
+     * AggregatePlatformService.playlistDetail's three tiers:
+     * exact album id first, then album name + this artist (the
+     * artist rides in [Playlist.description], " / "-joined), then
+     * album name alone — so a same-name album by another artist
+     * never mixes in when a stricter tier has rows. When all
+     * three tiers are empty this returns empty: the unfiltered
+     * search pack is never passed off as the album.
      */
     suspend fun albumTracks(album: Playlist): List<Track> {
-        val result = searchAll(album.name)
-        val mine = result.tracks.filter { it.album == album.name }
-        return mine.ifEmpty { result.tracks }
+        val albumKey = album.id.removePrefix("album:")
+        val keyword = album.name.ifEmpty { albumKey }
+        val result = searchAll(keyword)
+        val byId = result.tracks.filter {
+            SodaTrackMeta.of(it.id).albumId == albumKey
+        }
+        if (byId.isNotEmpty()) return byId
+        val wantedArtists = (album.description ?: "")
+            .split("/")
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val byAlbumAndArtist = if (wantedArtists.isEmpty()) {
+            emptyList()
+        } else {
+            result.tracks.filter { track ->
+                if (track.album != keyword) return@filter false
+                val trackArtists = track.artists
+                    .split("/")
+                    .map { it.trim().lowercase() }
+                    .toSet()
+                wantedArtists.intersect(trackArtists).isNotEmpty()
+            }
+        }
+        if (byAlbumAndArtist.isNotEmpty()) return byAlbumAndArtist
+        return result.tracks.filter { it.album == keyword }
     }
 
     /**
-     * Artist page tracks: no unsigned singer-song-list endpoint, so
-     * search the artist name and keep rows actually by that artist.
+     * Artist page tracks, as complete as the unsigned API allows
+     * (iOS SodaMusicClient.artistTracks): search/all only ever
+     * returns ~7 tracks for an artist (its tracks group never
+     * pages), and no unsigned artist-detail endpoint answers
+     * (probed 2026-12-28: pc/artist/detail, pc/artist/tracks,
+     * pc/queue/detail all 404). So: the search head first (hot
+     * order), then every album by this artist (search/album paged
+     * by cursor) expanded through album-title search, keeping
+     * only rows on that album by this artist. Deduped by track id
+     * + media type, first occurrence wins, so the hot head keeps
+     * its order at the top. This is best-effort complete — a
+     * non-album single the head missed can still be absent.
+     * When nothing at all is attributable to the artist, the
+     * unfiltered search head stands (iOS aggregate fallback)
+     * instead of a blank page.
      */
     suspend fun artistTracks(artist: SodaArtist): List<Track> {
-        val result = searchAll(artist.name)
-        val mine = result.tracks.filter {
-            it.artists.contains(artist.name, ignoreCase = true)
+        fun isMine(track: Track): Boolean {
+            val ids = SodaTrackMeta.of(track.id).artistIds
+            if (artist.id in ids) return true
+            return ids.isEmpty() &&
+                track.artists.contains(artist.name, ignoreCase = true)
         }
-        return mine.ifEmpty { result.tracks }
+        val tracks = mutableListOf<Track>()
+        val seen = HashSet<String>()
+        fun append(refs: List<Track>) {
+            for (track in refs) {
+                if (!isMine(track)) continue
+                val key = track.id + "|" +
+                    SodaTrackMeta.mediaTypeOf(track.id)
+                if (seen.add(key)) tracks += track
+            }
+        }
+        // Hot head (search/all tracks group; the playlist top-up
+        // searchAll adds carries no tracks, so read it directly).
+        val head = withContext(Dispatchers.IO) {
+            SodaParsers.parseSearch(searchData("all", artist.name))
+        }
+        append(head.tracks)
+        val trackCount = artist.trackCount
+        if (trackCount != null && trackCount > 0 &&
+            tracks.size >= trackCount
+        ) {
+            return tracks
+        }
+        // All albums by this artist, cursor-paged.
+        val albums = mutableListOf<Playlist>()
+        val seenAlbums = HashSet<String>()
+        var cursor = ""
+        for (page in 0 until 10) {
+            val pageData = try {
+                withContext(Dispatchers.IO) {
+                    val data = searchData("album", artist.name, cursor)
+                    SodaParsers.parseSearch(data) to
+                        SodaParsers.searchNextCursor(data, "albums")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RunLog.warn(
+                    "qishui",
+                    "汽水歌手专辑第${page + 1}页失败，已保留前${albums.size}张",
+                    e,
+                )
+                break
+            }
+            for (album in pageData.first.albums) {
+                if (!seenAlbums.add(album.id)) continue
+                val owner = album.description ?: ""
+                if (owner.contains(artist.name, ignoreCase = true) ||
+                    (owner.isNotEmpty() &&
+                        artist.name.contains(owner, ignoreCase = true))
+                ) {
+                    albums += album
+                }
+            }
+            val next = pageData.second
+            if (next == null || next == cursor) break
+            cursor = next
+        }
+        // Expand albums four at a time, merged back in album
+        // order regardless of completion order.
+        val capped = albums.take(60)
+        val byIndex = HashMap<Int, List<Track>>()
+        var start = 0
+        while (start < capped.size) {
+            val batch = capped.subList(start, minOf(start + 4, capped.size))
+            val base = start
+            val expanded = coroutineScope {
+                batch.mapIndexed { offset, album ->
+                    async(Dispatchers.IO) {
+                        val albumKey = album.id.removePrefix("album:")
+                        val refs = try {
+                            SodaParsers.parseSearch(
+                                searchData("all", album.name),
+                            ).tracks.filter { track ->
+                                SodaTrackMeta.of(track.id).albumId ==
+                                    albumKey || track.album == album.name
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            RunLog.warn(
+                                "qishui",
+                                "汽水歌手专辑展开失败：《${album.name}》",
+                                e,
+                            )
+                            emptyList()
+                        }
+                        (base + offset) to refs
+                    }
+                }.awaitAll()
+            }
+            for ((index, refs) in expanded) byIndex[index] = refs
+            start += batch.size
+            if (trackCount != null && trackCount > 0 &&
+                tracks.size + byIndex.values.sumOf { it.size } >=
+                trackCount * 2
+            ) {
+                break
+            }
+        }
+        for (index in capped.indices) {
+            append(byIndex[index] ?: emptyList())
+        }
+        return tracks.ifEmpty { head.tracks }
     }
 
     /** Listening scene cards (iOS QishuiScene.all). */
@@ -616,14 +772,26 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 ),
             ),
         )
+        val reasons = mutableListOf<String>()
         for (url in shapes) {
             val data = try {
-                http.get(url, SodaHttp.LUNA_PC_USER_AGENT)
-            } catch (_: Exception) {
+                http.get(url, SodaHttp.LUNA_PC_USER_AGENT, quiet = true)
+            } catch (e: Exception) {
+                reasons += e.message ?: "请求失败"
                 continue
             }
             SodaLyrics.parse(data)?.let { return@io it }
+            reasons += "无歌词（${data.size} 字节）"
         }
+        // One throttled summary per track instead of one transport
+        // warning per shape per UI retry (the UI retries lyrics up
+        // to 3x and each pass re-asks pc/track_v2 twice).
+        RunLog.logThrottled(
+            RunLog.Level.WARN, "qishui", "lyrics:${track.id}",
+            "汽水歌词获取失败：《${track.title}》" +
+                "（${reasons.joinToString("；")}）",
+            intervalMs = 300_000L,
+        )
         null
     }
 
@@ -635,7 +803,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         for (path in listOf("pc/me", "me/profile", "pc/user/profile", "pc/me/profile")) {
             val url = http.apiUrl(path, SodaHttp.baseQuery())
             val data = try {
-                http.get(url)
+                http.get(url, quiet = true)
             } catch (_: Exception) {
                 continue
             }
@@ -652,6 +820,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
      */
     suspend fun saveLogin(cookieHeader: String): String {
         val id = sessionStore.upsertAccount(cookieHeader)
+        http.clearGateCooldown()
         try {
             val profile = accountProfile()
             sessionStore.updateProfile(id, profile.nickname, profile.avatarUrl)
@@ -854,7 +1023,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         var previewSeen = false
         for ((label, url) in shapes) {
             val data = try {
-                http.get(url, SodaHttp.LUNA_PC_USER_AGENT)
+                http.get(url, SodaHttp.LUNA_PC_USER_AGENT, quiet = true)
             } catch (e: Exception) {
                 reasons += "$label: ${e.message}"
                 continue
@@ -864,6 +1033,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 track = track,
                 userAgent = SodaHttp.LUNA_PC_USER_AGENT,
                 anonymous = false,
+                quiet = true,
             )
             reasons += "$label${attempt.reason}"
             if (attempt.url != null && !attempt.isPreview) return attempt
@@ -874,11 +1044,17 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
 
     private fun h5Attempt(url: String, anonymous: Boolean, track: Track): Attempt {
         val data = try {
-            if (anonymous) http.getAnonymous(url) else http.get(url)
+            if (anonymous) {
+                http.getAnonymous(url, quiet = true)
+            } else {
+                http.get(url, quiet = true)
+            }
         } catch (e: Exception) {
             return Attempt(null, false, e.message ?: "请求失败")
         }
-        return attemptFromPayload(data, track, userAgent = null, anonymous = anonymous)
+        return attemptFromPayload(
+            data, track, userAgent = null, anonymous = anonymous, quiet = true,
+        )
     }
 
     /**
@@ -892,6 +1068,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         track: Track,
         userAgent: String?,
         anonymous: Boolean,
+        quiet: Boolean = false,
     ): Attempt {
         val marker = SodaParsers.previewMarker(data)
         val playerInfo = SodaParsers.parsePlayerInfoUrl(data)
@@ -908,7 +1085,11 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             }
         }
         val infoData = try {
-            if (anonymous) http.getAnonymous(playerInfo) else http.get(playerInfo, userAgent)
+            if (anonymous) {
+                http.getAnonymous(playerInfo, quiet = quiet)
+            } else {
+                http.get(playerInfo, userAgent, quiet = quiet)
+            }
         } catch (e: Exception) {
             return Attempt(null, false, "player-info: ${e.message}")
         }

@@ -34,6 +34,14 @@ class QQMusicApi(private val store: QQSessionStore) {
     /** QQ-only ids per song mid, filled by every parse (see [QQTrackMeta]). */
     private val metaCache = ConcurrentHashMap<String, QQTrackMeta>()
 
+    // GetPlaylistByUin shape that last returned rows, per uin. The
+    // desktop shape answered code 10006 on every load for this
+    // account while the web shape worked, so trying shapes in fixed
+    // order burned one doomed request + one warning per playlist
+    // load (8 loads in the 2026-12-27 log). Remember the winner
+    // and try it first; the full list still runs if it fails.
+    private val preferredByUinShape = ConcurrentHashMap<String, String>()
+
     fun meta(mid: String): QQTrackMeta? = metaCache[mid]
 
     private fun remember(meta: QQTrackMeta) {
@@ -566,16 +574,69 @@ class QQMusicApi(private val store: QQSessionStore) {
     }
 
     /**
-     * Artist page tracks: no unsigned singer-song-list endpoint answered
-     * on iOS either, so search the artist name and keep rows actually by
-     * that artist (iOS AggregatePlatformService.artistTracks).
+     * Artist page tracks, all of them (iOS
+     * AggregatePlatformService.qqArtistTracks): no unsigned
+     * singer-song-list endpoint answered for QQ, so page the name
+     * search to exhaustion (50/page, search relevance = hot order,
+     * exact singer-mid match when rows carry it via [metaCache]).
+     * Only rows actually by that artist — never unrelated search
+     * hits; order is the server's, preserved; dedupe by song mid
+     * keeps first occurrence. Stops when a page comes back
+     * short/empty, two pages in a row add no new song by this
+     * artist (relevance has drifted past them), the known track
+     * count is reached, or a bounded page cap derived from that
+     * count. A later page failing (e.g. risk-filtered) keeps the
+     * songs already fetched instead of blanking the page.
      */
     suspend fun artistTracks(artist: QQArtist): List<Track> {
-        val result = searchSongs(artist.name, pageSize = 50)
-        val mine = result.tracks.filter {
-            it.artists.contains(artist.name, ignoreCase = true)
+        val pageSize = 50
+        val target = artist.trackCount ?: 0
+        val maxPages = minOf(60, maxOf(10, target / pageSize + 6))
+        val tracks = mutableListOf<Track>()
+        val seen = HashSet<String>()
+        var useIdMatch: Boolean? = null
+        var stalePages = 0
+        for (page in 1..maxPages) {
+            val result = try {
+                searchSongs(artist.name, page = page, pageSize = pageSize)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (page == 1) throw e
+                RunLog.warn(
+                    "qqmusic",
+                    "QQ歌手歌曲第${page}页失败，已保留前${tracks.size}首",
+                    e,
+                )
+                break
+            }
+            if (result.tracks.isEmpty()) break
+            if (useIdMatch == null) {
+                useIdMatch = result.tracks.any {
+                    artist.mid in (metaCache[it.id]?.artistMids ?: emptyList())
+                }
+            }
+            var added = 0
+            for (track in result.tracks) {
+                val ids = metaCache[track.id]?.artistMids ?: emptyList()
+                val mine = if (useIdMatch == true) {
+                    artist.mid in ids ||
+                        (ids.isEmpty() &&
+                            track.artists.contains(artist.name, ignoreCase = true))
+                } else {
+                    track.artists.contains(artist.name, ignoreCase = true)
+                }
+                if (mine && seen.add(track.id)) {
+                    tracks += track
+                    added += 1
+                }
+            }
+            if (target > 0 && tracks.size >= target) break
+            if (result.tracks.size < pageSize) break
+            stalePages = if (added == 0) stalePages + 1 else 0
+            if (stalePages >= 2) break
         }
-        return mine.ifEmpty { result.tracks }
+        return tracks
     }
 
     // ---- Signed-in user's playlists ----
@@ -648,7 +709,12 @@ class QQMusicApi(private val store: QQSessionStore) {
             if (merged.isEmpty) {
                 RunLog.warn("qqmusic", "$summary，无可用来源；${sessionNote(cookieOverride)}")
                 merged.classificationBasis.forEach {
-                    RunLog.info("qqmusic", "QQ歌单分类依据 $it")
+                    // Same basis lines on every load flushed the
+                    // 500-entry log ring; collapse repeats for 5 min.
+                    RunLog.logThrottled(
+                        RunLog.Level.INFO, "qqmusic", "qq-basis|$it",
+                        "QQ歌单分类依据 $it", intervalMs = 300_000L,
+                    )
                 }
                 // Prefer the most actionable cause: code 1000 from any
                 // source means the session itself is rejected.
@@ -675,7 +741,10 @@ class QQMusicApi(private val store: QQSessionStore) {
             }
             RunLog.info("qqmusic", summary)
             merged.classificationBasis.forEach {
-                RunLog.info("qqmusic", "QQ歌单分类依据 $it")
+                RunLog.logThrottled(
+                    RunLog.Level.INFO, "qqmusic", "qq-basis|$it",
+                    "QQ歌单分类依据 $it", intervalMs = 300_000L,
+                )
             }
             merged
         }
@@ -891,9 +960,15 @@ class QQMusicApi(private val store: QQSessionStore) {
                 webComm,
             ),
         )
+        val preferred = preferredByUinShape[uin]
+        val orderedShapes = if (preferred == null) {
+            shapes
+        } else {
+            shapes.sortedByDescending { it.first == preferred }
+        }
         var lastError: Throwable? = null
         var sawEmptySuccess = false
-        for ((label, param, comm) in shapes) {
+        for ((label, param, comm) in orderedShapes) {
             // The music credential rides in comm too, like the generic
             // musicu() path; iOS omitted it here and relied on the
             // Cookie header alone.
@@ -921,7 +996,10 @@ class QQMusicApi(private val store: QQSessionStore) {
                         "，解析出${entries.size}个创建歌单" +
                         "（${entries.joinToString("、") { it.playlist.name }}）",
                 )
-                if (entries.isNotEmpty()) return entries
+                if (entries.isNotEmpty()) {
+                    preferredByUinShape[uin] = label
+                    return entries
+                }
                 sawEmptySuccess = true
             } catch (e: CancellationException) {
                 throw e

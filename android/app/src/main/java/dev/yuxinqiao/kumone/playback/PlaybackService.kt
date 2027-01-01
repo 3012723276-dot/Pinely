@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -43,8 +44,17 @@ class PlaybackService : MediaSessionService() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(8_000)
+        // DefaultDataSource dispatches by scheme: http(s) goes to
+        // httpFactory, file/content/asset go to their own sources.
+        // Passing httpFactory alone sent Soda's decrypted local
+        // file:// streams (and local/downloaded tracks) into the
+        // HTTP source, which cast FileURLConnection to
+        // HttpURLConnection and killed every such track on play
+        // (2026-12-27 log: 15x ClassCastException, resolve had
+        // already succeeded).
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     // Bigger buffer than the 50s default max: music

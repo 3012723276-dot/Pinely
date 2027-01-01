@@ -34,6 +34,7 @@ class SodaHttp(private val store: SodaSessionStore) {
         const val REFERER = "https://qishui.douyin.com/"
         private const val API_BASE = "https://api.qishui.com"
         private const val TIMEOUT_MS = 10_000
+        private const val GATE_COOLDOWN_MS = 60_000L
 
         /** Web-player query identity (iOS baseQueryItems). */
         fun baseQuery(): List<Pair<String, String>> = listOf(
@@ -123,15 +124,44 @@ class SodaHttp(private val store: SodaSessionStore) {
         url: String,
         userAgent: String? = null,
         explicitCookie: String? = null,
+        quiet: Boolean = false,
     ): ByteArray =
         request(url, method = "GET", body = null, contentType = null,
             userAgent = userAgent ?: WEB_USER_AGENT, attachCookie = true,
-            explicitCookie = explicitCookie)
+            explicitCookie = explicitCookie, quiet = quiet)
 
     /** Cookie-free GET for the h5 playback leg. */
-    fun getAnonymous(url: String): ByteArray =
+    fun getAnonymous(url: String, quiet: Boolean = false): ByteArray =
         request(url, method = "GET", body = null, contentType = null,
-            userAgent = WEB_USER_AGENT, attachCookie = false)
+            userAgent = WEB_USER_AGENT, attachCookie = false, quiet = quiet)
+
+    // Empty-body gate cooldown for the track_v2 legs, keyed by
+    // path+device_platform identity. One gated answer used to be
+    // re-asked by every same-name candidate, every lyrics retry
+    // (3 shapes x UI retries) and every prefetch, flooding the run
+    // log with identical warnings seconds apart (device log
+    // 2026-12-27: 7x pc/track_v2 empty in 13s). Inside the cooldown
+    // the same leg fails fast locally; the other legs (luna/track,
+    // h5, other identity) still get their turn, and a fresh login
+    // clears it via [clearGateCooldown].
+    private val gateCooldownUntilMs = HashMap<String, Long>()
+
+    fun clearGateCooldown() {
+        synchronized(gateCooldownUntilMs) { gateCooldownUntilMs.clear() }
+    }
+
+    private fun gateKey(url: String): String? {
+        val path = url.substringBefore('?')
+        if (!path.endsWith("/pc/track_v2") && !path.endsWith("/h5/track_v2")) {
+            return null
+        }
+        val identity = when {
+            url.contains("device_platform=windows") -> "pc"
+            url.contains("device_platform=web") -> "web"
+            else -> "other"
+        }
+        return "$path|$identity"
+    }
 
     /** POST JSON with PC identity (reporting / roaming feed). */
     fun postJsonPc(path: String, body: JSONObject): ByteArray {
@@ -165,17 +195,33 @@ class SodaHttp(private val store: SodaSessionStore) {
         timeoutMs: Int = TIMEOUT_MS,
         followRedirects: Boolean = true,
         explicitCookie: String? = null,
+        quiet: Boolean = false,
     ): ByteArray {
+        val path = url.substringBefore('?')
+        val gate = gateKey(url)
+        if (gate != null) {
+            val until = synchronized(gateCooldownUntilMs) {
+                gateCooldownUntilMs[gate] ?: 0L
+            }
+            if (System.currentTimeMillis() < until) {
+                throw SodaException(
+                    "汽水音乐接口未返回数据（签名/登录门冷却中，已跳过重复请求）",
+                )
+            }
+        }
+        val cookieHeader = if (attachCookie) {
+            sessionCookieHeader(explicitCookie)
+        } else {
+            null
+        }
         val connection = open(url, timeoutMs)
         try {
             connection.requestMethod = method
             connection.instanceFollowRedirects = followRedirects
             connection.setRequestProperty("Referer", REFERER)
             if (userAgent != null) connection.setRequestProperty("User-Agent", userAgent)
-            if (attachCookie) {
-                sessionCookieHeader(explicitCookie)?.let {
-                    connection.setRequestProperty("Cookie", it)
-                }
+            cookieHeader?.let {
+                connection.setRequestProperty("Cookie", it)
             }
             for ((key, value) in extraHeaders) connection.setRequestProperty(key, value)
             if (body != null) {
@@ -188,33 +234,57 @@ class SodaHttp(private val store: SodaSessionStore) {
             if (code !in 200..299) {
                 // Path only in the log: the query can carry ids, and
                 // the cookie must never reach it.
-                RunLog.warn(
-                    "qishui",
-                    "汽水请求返回 HTTP $code（${url.substringBefore('?')}）",
-                )
+                if (!quiet) {
+                    RunLog.logThrottled(
+                        RunLog.Level.WARN, "qishui", "http:$path:$code",
+                        "汽水请求返回 HTTP $code（$path）",
+                    )
+                }
                 throw SodaException("汽水音乐接口返回异常（HTTP $code），请稍后重试")
             }
             val data = connection.inputStream.use { it.readBytes() }
             if (data.isEmpty()) {
                 // Empty body is Luna's signing/login gate (iOS
                 // emptyResponse), on search and elsewhere alike.
-                RunLog.warn(
-                    "qishui",
-                    "汽水请求返回空数据（${url.substringBefore('?')}，" +
-                        "带登录态=$attachCookie）",
-                )
+                // Intermediate legs (playback/lyrics shapes, same-name
+                // candidates) pass quiet=true and aggregate their
+                // reasons into one summary instead of one warning
+                // per leg. 带登录态 reports the cookie actually
+                // sent, not merely attachCookie intent: with no
+                // stored session the old log claimed true while no
+                // Cookie header rode along at all.
+                if (gate != null) {
+                    synchronized(gateCooldownUntilMs) {
+                        gateCooldownUntilMs[gate] =
+                            System.currentTimeMillis() + GATE_COOLDOWN_MS
+                    }
+                }
+                if (!quiet) {
+                    RunLog.logThrottled(
+                        RunLog.Level.WARN, "qishui",
+                        "empty:$path:${cookieHeader != null}",
+                        "汽水请求返回空数据（$path，" +
+                            "带登录态=${cookieHeader != null}）",
+                    )
+                }
                 throw SodaException(
                     "汽水音乐接口未返回数据，可能需要签名或登录态已失效，" +
                         "请重新扫码登录汽水音乐后重试",
                 )
             }
+            if (gate != null) {
+                synchronized(gateCooldownUntilMs) {
+                    gateCooldownUntilMs.remove(gate)
+                }
+            }
             return data
         } catch (e: IOException) {
-            RunLog.warn(
-                "qishui",
-                "汽水请求失败（${url.substringBefore('?')}）",
-                e,
-            )
+            if (!quiet) {
+                RunLog.logThrottled(
+                    RunLog.Level.WARN, "qishui", "io:$path",
+                    "汽水请求失败（$path）", e,
+                )
+            }
             throw SodaException("汽水音乐请求失败，请检查网络后重试")
         } finally {
             connection.disconnect()

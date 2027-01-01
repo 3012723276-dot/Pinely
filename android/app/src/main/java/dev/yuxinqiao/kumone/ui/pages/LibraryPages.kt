@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,6 +60,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -87,6 +91,8 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -139,15 +145,20 @@ import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
 import dev.yuxinqiao.kumone.ui.SourceBadge
+import dev.yuxinqiao.kumone.ui.TrackSearchMatcher
 import dev.yuxinqiao.kumone.ui.formatDuration
 import dev.yuxinqiao.kumone.ui.formatPlayCount
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
 
 /**
@@ -232,6 +243,423 @@ private fun <T> rememberFlowValue(flow: StateFlow<T>): T {
     var value by remember(flow) { mutableStateOf(flow.value) }
     LaunchedEffect(flow) { flow.collect { value = it } }
     return value
+}
+
+
+// ---------------------------------------------------------------------------
+// 「我喜欢的音乐」/「抖音收藏」本机封面 (iOS LikedCoverStore +
+// LikedCoverArtwork): 长按歌单头封面编辑, 只存本机
+// filesDir/liked-covers/<key>-liked.jpg, 不上传任何平台; 删掉
+// 文件即恢复平台默认封面。三平台我喜欢各一份 (netease /
+// qqmusic / qishui), 汽水「抖音收藏」单独一份 (douyin), 与汽水
+// 我喜欢分开存。StateFlow 一处写入、全软件订阅处同步刷新。
+//
+// internal (not private) so PinelyApp / BrowsePages 的侧边栏、
+// 我的页歌单行、歌单详情头、收藏到歌单弹窗后续可直接复用
+// [LibLikedCoverStore.coverKeyFor] + [LibLikedCoverArtwork]
+// 接入同一份封面, 不要再另存一份。
+// ---------------------------------------------------------------------------
+
+internal object LibLikedCoverStore {
+    const val KEY_NETEASE = "netease"
+    const val KEY_QQ = "qqmusic"
+    const val KEY_SODA = "qishui"
+    const val KEY_DOUYIN = "douyin"
+
+    private val keys = listOf(KEY_NETEASE, KEY_QQ, KEY_SODA, KEY_DOUYIN)
+
+    private val _covers =
+        MutableStateFlow<Map<String, ByteArray>>(emptyMap())
+    val covers: StateFlow<Map<String, ByteArray>> = _covers.asStateFlow()
+
+    @Volatile
+    private var loaded = false
+
+    /** The liked-cover key for a platform's own「我喜欢的音乐」. */
+    fun keyForPlatform(platform: MusicPlatform): String = when (platform) {
+        MusicPlatform.NETEASE -> KEY_NETEASE
+        MusicPlatform.QQ -> KEY_QQ
+        MusicPlatform.SODA -> KEY_SODA
+    }
+
+    /**
+     * Which local cover (if any) a playlist row/detail shows.
+     * Only the account's OWN playlists qualify ([ownPlaylist] =
+     * 创建的歌单 / 汽水自有歌单): 收藏的歌单、搜索/推荐里的公开
+     * 歌单哪怕同名「我喜欢…」也返回 null, 绝不误套本机封面。
+     * QQ/汽水照 iOS LikedCoverStore.coverPlatformID 的标题口径
+     * (汽水先认「抖音收藏」单独一份); 网易云 iOS 靠
+     * specialType==5, 安卓 Playlist 模型没有该字段, 故收紧为
+     * 「<昵称>喜欢的音乐」结尾 / 恰为「我喜欢」, 避免自己建的
+     * 同名公开歌单误套。返回 null = 普通歌单, 显示平台封面。
+     */
+    fun coverKeyFor(playlist: Playlist, ownPlaylist: Boolean): String? {
+        if (!ownPlaylist) return null
+        val name = playlist.name.trim()
+        return when (playlist.platform) {
+            MusicPlatform.SODA -> when {
+                name.contains("抖音收藏") -> KEY_DOUYIN
+                name.contains("我喜欢") || name.contains("喜欢的音乐") ->
+                    KEY_SODA
+                else -> null
+            }
+            MusicPlatform.QQ ->
+                if (name.contains("我喜欢") ||
+                    name.contains("喜欢的音乐")
+                ) {
+                    KEY_QQ
+                } else {
+                    null
+                }
+            MusicPlatform.NETEASE ->
+                if (name.endsWith("喜欢的音乐") || name == "我喜欢") {
+                    KEY_NETEASE
+                } else {
+                    null
+                }
+        }
+    }
+
+    private fun directory(context: Context): File =
+        File(context.applicationContext.filesDir, "liked-covers")
+
+    private fun fileFor(context: Context, key: String): File =
+        File(directory(context), "$key-liked.jpg")
+
+    /** Load the saved covers once (small downscaled JPEGs). */
+    @Synchronized
+    fun ensureLoaded(context: Context) {
+        if (loaded) return
+        _covers.value = keys.mapNotNull { key ->
+            runCatching {
+                fileFor(context, key).takeIf { it.isFile }
+                    ?.readBytes()?.takeIf { it.isNotEmpty() }
+            }.getOrNull()?.let { key to it }
+        }.toMap()
+        loaded = true
+    }
+
+    /**
+     * Save ([bytes] != null) or remove (恢复默认封面) one cover.
+     * Call off the main thread; observers refresh via [covers].
+     * Returns false when the file write/delete failed, in which
+     * case the in-memory map is left untouched.
+     */
+    @Synchronized
+    fun setCover(context: Context, key: String, bytes: ByteArray?): Boolean {
+        if (key !in keys) return false
+        ensureLoaded(context)
+        val file = fileFor(context, key)
+        val ok = runCatching {
+            if (bytes != null) {
+                directory(context).mkdirs()
+                // Write-then-rename so a killed process never
+                // leaves a half-written cover behind.
+                val tmp = File(directory(context), "$key-liked.jpg.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(file)) {
+                    file.writeBytes(bytes)
+                    tmp.delete()
+                }
+            } else if (file.exists()) {
+                check(file.delete()) { "delete failed" }
+            }
+        }.isSuccess
+        if (!ok) return false
+        _covers.value = if (bytes != null) {
+            _covers.value + (key to bytes)
+        } else {
+            _covers.value - key
+        }
+        return true
+    }
+}
+
+/** Downscale picked cover bytes to a ≤1024px JPEG (iOS downscaledJPEG). */
+private fun libDownscaledCoverJpeg(bytes: ByteArray): ByteArray? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= 1024 ||
+        bounds.outHeight / (sample * 2) >= 1024
+    ) {
+        sample *= 2
+    }
+    val decoded = BitmapFactory.decodeByteArray(
+        bytes,
+        0,
+        bytes.size,
+        BitmapFactory.Options().apply { inSampleSize = sample },
+    ) ?: return null
+    val longest = maxOf(decoded.width, decoded.height)
+    val bitmap = if (longest > 1024) {
+        val scale = 1024f / longest
+        Bitmap.createScaledBitmap(
+            decoded,
+            (decoded.width * scale).toInt().coerceAtLeast(1),
+            (decoded.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+    } else {
+        decoded
+    }
+    val out = ByteArrayOutputStream()
+    val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+    if (bitmap !== decoded) bitmap.recycle()
+    decoded.recycle()
+    return if (ok) out.toByteArray() else null
+}
+
+/**
+ * Playlist artwork with the local liked/douyin cover applied:
+ * 本机封面优先, 没有才用平台封面 ([fallbackUrl]); 恢复默认后
+ * 自动回平台封面。[coverData] 是本地歌单自带封面 (与
+ * [likedCoverKey] 互斥, 本地歌单不走我喜欢封面)。
+ * [editable] 只给歌单头: 长按 → 编辑封面 / 恢复默认封面
+ * (iOS 列表行只同步显示、不挂长按, 免得和行菜单打架)。
+ * [likedPlaceholder]: 无平台封面时红底白心 (我喜欢头图形状)。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun LibLikedCoverArtwork(
+    likedCoverKey: String?,
+    fallbackUrl: String?,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 8.dp,
+    shadowElevation: Dp = 2.dp,
+    editable: Boolean = false,
+    likedPlaceholder: Boolean = false,
+    coverData: ByteArray? = null,
+    message: ((String) -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    remember(context) { LibLikedCoverStore.ensureLoaded(context) }
+    val covers = rememberFlowValue(LibLikedCoverStore.covers)
+    val customBytes = coverData
+        ?: likedCoverKey?.let { covers[it] }
+    val bitmap = remember(customBytes) {
+        customBytes?.let { bytes ->
+            runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    ?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    if (!editable || likedCoverKey == null) {
+        LibLikedCoverArtworkContent(
+            bitmap = bitmap,
+            fallbackUrl = fallbackUrl,
+            modifier = modifier,
+            cornerRadius = cornerRadius,
+            shadowElevation = shadowElevation,
+            likedPlaceholder = likedPlaceholder,
+        )
+        return
+    }
+    // 歌单头长按编辑 (iOS LikedCoverEditorModifier): 只存本机。
+    val scope = rememberCoroutineScope()
+    var menuOpen by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                val raw = runCatching {
+                    context.contentResolver.openInputStream(uri)
+                        ?.use { it.readBytes() }
+                }.getOrNull()
+                val jpeg = raw?.let { libDownscaledCoverJpeg(it) }
+                jpeg != null && LibLikedCoverStore.setCover(
+                    context,
+                    likedCoverKey,
+                    jpeg,
+                )
+            }
+            if (!saved) {
+                message?.invoke(t("这张图片读不了，换一张试试"))
+            }
+        }
+    }
+    Box {
+        LibLikedCoverArtworkContent(
+            bitmap = bitmap,
+            fallbackUrl = fallbackUrl,
+            modifier = modifier.combinedClickable(
+                onClick = {},
+                onLongClick = { menuOpen = true },
+            ),
+            cornerRadius = cornerRadius,
+            shadowElevation = shadowElevation,
+            likedPlaceholder = likedPlaceholder,
+        )
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text(t("编辑封面")) },
+                onClick = {
+                    menuOpen = false
+                    picker.launch("image/*")
+                },
+            )
+            if (covers[likedCoverKey] != null) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            t("恢复默认封面"),
+                            color = Color(0xFFFF3B30),
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        scope.launch {
+                            val removed = withContext(Dispatchers.IO) {
+                                LibLikedCoverStore.setCover(
+                                    context,
+                                    likedCoverKey,
+                                    null,
+                                )
+                            }
+                            if (!removed) {
+                                message?.invoke(
+                                    t("恢复默认封面失败，请稍后重试"),
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+
+/** Cover pixels only: 本机封面 > 我喜欢红心占位 > 平台封面。 */
+@Composable
+private fun LibLikedCoverArtworkContent(
+    bitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    fallbackUrl: String?,
+    modifier: Modifier,
+    cornerRadius: Dp,
+    shadowElevation: Dp,
+    likedPlaceholder: Boolean,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    when {
+        bitmap != null -> Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .shadow(elevation = shadowElevation, shape = shape, clip = false)
+                .clip(shape),
+        )
+        fallbackUrl.isNullOrBlank() && likedPlaceholder -> Box(
+            modifier = modifier
+                .shadow(elevation = shadowElevation, shape = shape, clip = false)
+                .clip(shape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(PinelyColors.FavoriteRed, Color(0xFFB3122E)),
+                    ),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            PinelyIcon(
+                glyph = PinelyGlyph.Heart,
+                color = Color.White,
+                size = 42.dp,
+            )
+        }
+        else -> RemoteCover(
+            url = fallbackUrl,
+            modifier = modifier,
+            cornerRadius = cornerRadius,
+            shadowElevation = shadowElevation,
+        )
+    }
+}
+
+/**
+ * 左滑露出红色删除钮 (照 AccountRow 的手写滑动, 不用
+ * SwipeToDismissBox): 点删除钮才删, [onDelete] 必须按条目 id
+ * 删 (搜索过滤后下标对不上原列表, 按下标会删错歌)。
+ * 调用方用 key(entry.id) 包住, 滑动状态不串到别的歌上。
+ */
+@Composable
+private fun LibSwipeToDeleteRow(
+    onDelete: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val deleteWidthPx = with(density) { 88.dp.toPx() }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(PinelyColors.FavoriteRed),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .width(88.dp)
+                    .fillMaxHeight()
+                    .clickable {
+                        offsetX = 0f
+                        onDelete()
+                    },
+                verticalArrangement = Arrangement.Center,
+            ) {
+                PinelyIcon(
+                    glyph = PinelyGlyph.Trash,
+                    color = Color.White,
+                    size = 18.dp,
+                )
+                Text(
+                    text = t("删除"),
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.roundToInt(), 0) }
+                .background(MaterialTheme.colorScheme.surface)
+                .pointerInput(onDelete) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            offsetX = if (offsetX < -deleteWidthPx / 2) {
+                                -deleteWidthPx
+                            } else {
+                                0f
+                            }
+                        },
+                        onDragCancel = { offsetX = 0f },
+                    ) { _, dragAmount ->
+                        offsetX = (offsetX + dragAmount)
+                            .coerceIn(-deleteWidthPx, 0f)
+                    }
+                },
+        ) {
+            content()
+        }
+        // 滑开状态点行身先收回, 不误触播放/行内按钮。
+        if (offsetX != 0f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .padding(end = 88.dp)
+                    .clickable { offsetX = 0f },
+            )
+        }
+    }
 }
 
 private fun libFormatBytes(bytes: Long): String {
@@ -1388,10 +1816,18 @@ fun LibraryPage(
             val uid = repository.account()?.userId
             if (uid != null && uid > 0) {
                 repository.userPlaylists(uid).forEach { summary ->
+                    // ownPlaylist 打标供点进 PinelyApp 歌单详情头
+                    // 认本机封面: 创建=true, 收藏=false。
                     if (summary.subscribed) {
-                        subscribed.add(summary.toPlaylist())
+                        subscribed.add(
+                            summary.toPlaylist()
+                                .copy(ownPlaylist = false),
+                        )
                     } else {
-                        created.add(summary.toPlaylist())
+                        created.add(
+                            summary.toPlaylist()
+                                .copy(ownPlaylist = true),
+                        )
                     }
                 }
             }
@@ -1400,8 +1836,16 @@ fun LibraryPage(
         (clients[MusicPlatform.QQ] as? QQPlatformClientImpl)?.let { qq ->
             if (qq.isLoggedIn()) {
                 runCatching { qq.userPlaylists() }.getOrNull()?.let { playlists ->
-                    created.addAll(playlists.created)
-                    subscribed.addAll(playlists.subscribed)
+                    created.addAll(
+                        playlists.created.map {
+                            it.copy(ownPlaylist = true)
+                        },
+                    )
+                    subscribed.addAll(
+                        playlists.subscribed.map {
+                            it.copy(ownPlaylist = false)
+                        },
+                    )
                 }
             }
         }
@@ -1409,7 +1853,11 @@ fun LibraryPage(
         (clients[MusicPlatform.SODA] as? SodaPlatformClientImpl)?.let { soda ->
             if (soda.isLoggedIn()) {
                 runCatching { soda.userPlaylists() }.getOrNull()?.let {
-                    created.addAll(it)
+                    created.addAll(
+                        it.map { playlist ->
+                            playlist.copy(ownPlaylist = true)
+                        },
+                    )
                 }
             }
         }
@@ -1443,22 +1891,29 @@ fun LibraryPage(
                         platform = null,
                         badge = t("本地歌单"),
                         onOpen = { route = LibRoute.LOCAL_PLAYLISTS },
+                        coverData = playlist.coverData,
                     ),
                 )
             }
-            (createdPlaylists + subscribedPlaylists).forEach { playlist ->
-                add(
-                    LibCoverFlowItem(
-                        id = "${playlist.platform.name}:${playlist.id}",
-                        title = playlist.name,
-                        subtitle = "${playlist.trackCount} 首",
-                        coverUrl = playlist.coverUrl,
-                        platform = playlist.platform,
-                        badge = null,
-                        onOpen = { openPlaylist(playlist) },
-                    ),
-                )
-            }
+            // 创建的歌单是自己的 (我喜欢/抖音收藏套本机封面);
+            // 收藏的歌单是别人的, 同名也不套。
+            (createdPlaylists.map { it to true } +
+                subscribedPlaylists.map { it to false })
+                .forEach { (playlist, own) ->
+                    add(
+                        LibCoverFlowItem(
+                            id = "${playlist.platform.name}:${playlist.id}",
+                            title = playlist.name,
+                            subtitle = "${playlist.trackCount} 首",
+                            coverUrl = playlist.coverUrl,
+                            platform = playlist.platform,
+                            badge = null,
+                            onOpen = { openPlaylist(playlist) },
+                            likedCoverKey = LibLikedCoverStore
+                                .coverKeyFor(playlist, ownPlaylist = own),
+                        ),
+                    )
+                }
         }.distinctBy { it.id }
         if (coverFlowItems.isNotEmpty()) {
             SideEffect { onCoverFlowActiveChanged(true) }
@@ -1545,6 +2000,7 @@ fun LibraryPage(
                         LibPlaylistRow(
                             name = playlist.name,
                             coverUrl = playlist.entries.firstOrNull()?.track?.coverUrl,
+                            coverData = playlist.coverData,
                             badge = t("本地歌单"),
                             trackCount = playlist.trackCount.toLong(),
                             showDivider = index != localPlaylists.lastIndex ||
@@ -1558,6 +2014,8 @@ fun LibraryPage(
                             platform = playlist.platform,
                             trackCount = playlist.trackCount,
                             showDivider = index != createdPlaylists.lastIndex,
+                            likedCoverKey = LibLikedCoverStore
+                                .coverKeyFor(playlist, ownPlaylist = true),
                         ) { openPlaylist(playlist) }
                     }
                 }
@@ -1574,6 +2032,9 @@ fun LibraryPage(
                             platform = playlist.platform,
                             trackCount = playlist.trackCount,
                             showDivider = index != subscribedPlaylists.lastIndex,
+                            // 收藏的歌单是别人的: 不套我喜欢本机封面。
+                            likedCoverKey = LibLikedCoverStore
+                                .coverKeyFor(playlist, ownPlaylist = false),
                         ) { openPlaylist(playlist) }
                     }
                 }
@@ -1639,6 +2100,10 @@ data class LibCoverFlowItem(
     val platform: MusicPlatform?,
     val badge: String?,
     val onOpen: () -> Unit,
+    /** 我喜欢/抖音收藏本机封面 key (LibLikedCoverStore); null = 平台封面。 */
+    val likedCoverKey: String? = null,
+    /** 本地歌单自带封面字节; 有则优先于首曲封面 (iOS coverData)。 */
+    val coverData: ByteArray? = null,
 )
 
 /** iOS CoverFlowMath, ported 1:1. */
@@ -1911,8 +2376,10 @@ private fun LibCoverFlowCover(
             .padding(bottom = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        RemoteCover(
-            url = item.coverUrl,
+        LibLikedCoverArtwork(
+            likedCoverKey = item.likedCoverKey,
+            fallbackUrl = item.coverUrl,
+            coverData = item.coverData,
             modifier = Modifier.size(coverSize),
             cornerRadius = 14.dp,
             shadowElevation = 10.dp,
@@ -1940,8 +2407,10 @@ private fun LibCoverFlowCover(
                     )
                 },
         ) {
-            RemoteCover(
-                url = item.coverUrl,
+            LibLikedCoverArtwork(
+                likedCoverKey = item.likedCoverKey,
+                fallbackUrl = item.coverUrl,
+                coverData = item.coverData,
                 modifier = Modifier
                     // requiredSize: the reflection box is only 0.32×
                     // tall and must clip, not squash, the flipped cover.
@@ -2219,6 +2688,8 @@ private fun LibPlaylistRow(
     platform: MusicPlatform? = null,
     trackCount: Long,
     showDivider: Boolean = true,
+    likedCoverKey: String? = null,
+    coverData: ByteArray? = null,
     onClick: () -> Unit,
 ) {
     Column {
@@ -2229,8 +2700,10 @@ private fun LibPlaylistRow(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RemoteCover(
-                url = coverUrl,
+            LibLikedCoverArtwork(
+                likedCoverKey = likedCoverKey,
+                fallbackUrl = coverUrl,
+                coverData = coverData,
                 modifier = Modifier.size(40.dp),
                 cornerRadius = 8.dp,
                 shadowElevation = 2.dp,
@@ -2642,37 +3115,20 @@ private fun LibFavoritesPage(
                 Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(14.dp))
                     Row(verticalAlignment = Alignment.Top) {
-                        if (coverUrl != null) {
-                            RemoteCover(
-                                url = coverUrl,
-                                modifier = Modifier.size(104.dp),
-                                cornerRadius = 12.dp,
-                                shadowElevation = 8.dp,
-                            )
-                        } else {
-                            // No server cover: red tile + white heart,
-                            // the liked-list artwork shape.
-                            Box(
-                                modifier = Modifier
-                                    .size(104.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(
-                                                PinelyColors.FavoriteRed,
-                                                Color(0xFFB3122E),
-                                            ),
-                                        ),
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                PinelyIcon(
-                                    glyph = PinelyGlyph.Heart,
-                                    color = Color.White,
-                                    size = 42.dp,
-                                )
-                            }
-                        }
+                        // 我喜欢头封面: 长按换本机封面 (三平台各一
+                        // 份, 只存本机), 恢复默认回平台封面; 无平
+                        // 台封面时红底白心。列表/封面流同步同一份。
+                        LibLikedCoverArtwork(
+                            likedCoverKey = LibLikedCoverStore
+                                .keyForPlatform(platform),
+                            fallbackUrl = coverUrl,
+                            modifier = Modifier.size(104.dp),
+                            cornerRadius = 12.dp,
+                            shadowElevation = 8.dp,
+                            editable = true,
+                            likedPlaceholder = true,
+                            message = message,
+                        )
                         Spacer(Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -4369,8 +4825,8 @@ private fun LibPlaylistCover(playlist: LocalAggregatePlaylist, size: Int = 52) {
 }
 
 /**
- * 我的歌单 (iOS LocalPlaylistsView): 常用音乐软件's platform section
- * first, then 本地歌单， then the other platforms. Platform playlists
+ * 我的歌单 (iOS LocalPlaylistsView): 本地歌单常驻置顶，then
+ * 常用音乐软件's platform section, then the other platforms. Platform playlists
  * are read-only sync (view / play / 导入到本地歌单）; only local
  * playlists are deletable or multi-selectable, and the platform
  * sections hide while selecting, exactly like iOS.
@@ -4416,7 +4872,10 @@ fun LocalPlaylistsPage(
         )
     }
     var importingId by remember { mutableStateOf<String?>(null) }
-    var openPlatform by remember { mutableStateOf<Playlist?>(null) }
+    // (歌单, 是否自己创建的): 收藏的歌单详情不套我喜欢本机封面。
+    var openPlatform by remember {
+        mutableStateOf<Pair<Playlist, Boolean>?>(null)
+    }
 
     fun loadPlatform(platform: MusicPlatform) {
         platformResults = platformResults + (platform to null)
@@ -4437,9 +4896,13 @@ fun LocalPlaylistsPage(
             }
     }
 
-    fun openSyncedPlaylist(playlist: Playlist) {
+    fun openSyncedPlaylist(playlist: Playlist, ownPlaylist: Boolean) {
         val opener = openPlatformPlaylist
-        if (opener != null) opener(playlist) else openPlatform = playlist
+        if (opener != null) {
+            opener(playlist)
+        } else {
+            openPlatform = playlist to ownPlaylist
+        }
     }
 
     // iOS context-menu 导入到本地歌单： copy into a new local
@@ -4582,14 +5045,21 @@ fun LocalPlaylistsPage(
         }
     }
 
+    // 我的歌单横屏封面流接管整页时通知父层删底栏+迷你条；
+    // 离开本页兜底恢复（详情页封面流有自己的通知）。
+    DisposableEffect(Unit) {
+        onDispose { onCoverFlowActiveChanged(false) }
+    }
     val openPlaylist = playlists.firstOrNull { it.id == openId }
     val detailPlatform = openPlatform
     if (detailPlatform != null) {
         LibSyncedPlaylistDetail(
-            playlist = detailPlatform,
+            playlist = detailPlatform.first,
+            ownPlaylist = detailPlatform.second,
             clients = clients,
             onBack = { openPlatform = null },
             play = play,
+            message = message,
             onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     } else if (openPlaylist != null) {
@@ -4606,6 +5076,78 @@ fun LocalPlaylistsPage(
             onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     } else {
+        // 我的歌单横屏封面流 (iOS LocalPlaylistsView.showsCoverFlow):
+        // 横屏 + 设置「横屏封面流」开 + 非多选 + 有歌单时整页换
+        // 封面墙，本地置顶、常用平台其次、其他平台最后，照竖屏
+        // 列表顺序；点居中封面进对应歌单。竖屏/开关关/多选/全空
+        // （未登录且无本地歌单）保留列表的创建/导入/同步提示。
+        val coverFlowEnabled = rememberCoverFlowEnabled()
+        val isLandscape = LocalConfiguration.current.orientation ==
+            Configuration.ORIENTATION_LANDSCAPE
+        if (coverFlowEnabled && isLandscape && !isSelecting) {
+            val coverFlowItems = buildList {
+                playlists.forEach { playlist ->
+                    add(
+                        LibCoverFlowItem(
+                            id = "local:${playlist.id}",
+                            title = playlist.name,
+                            subtitle = "${playlist.trackCount} 首",
+                            coverUrl = playlist.entries.firstOrNull()
+                                ?.track?.coverUrl,
+                            platform = null,
+                            badge = t("本地歌单"),
+                            onOpen = { openId = playlist.id },
+                            coverData = playlist.coverData,
+                        ),
+                    )
+                }
+                orderedPlatforms.forEach { platform ->
+                    val result = platformResults[platform]
+                        ?: return@forEach
+                    val rows = result.created.map { it to "创建的歌单" } +
+                        result.subscribed.map { it to "收藏的歌单" }
+                    rows.forEach { (playlist, kind) ->
+                        add(
+                            LibCoverFlowItem(
+                                id = "${platform.name}:${playlist.id}:$kind",
+                                title = playlist.name,
+                                subtitle = if (platform == MusicPlatform.SODA) {
+                                    "${playlist.trackCount} 首"
+                                } else {
+                                    "${playlist.trackCount} 首 · ${t(kind)}"
+                                },
+                                coverUrl = playlist.coverUrl,
+                                platform = platform,
+                                badge = null,
+                                onOpen = {
+                                    openSyncedPlaylist(
+                                        playlist,
+                                        ownPlaylist =
+                                            kind == "创建的歌单",
+                                    )
+                                },
+                                likedCoverKey = LibLikedCoverStore
+                                    .coverKeyFor(
+                                        playlist,
+                                        ownPlaylist =
+                                            kind == "创建的歌单",
+                                    ),
+                            ),
+                        )
+                    }
+                }
+            }
+            if (coverFlowItems.isNotEmpty()) {
+                SideEffect { onCoverFlowActiveChanged(true) }
+                LibCoverFlowPage(
+                    items = coverFlowItems,
+                    onBack = onBack,
+                    title = t("我的歌单"),
+                )
+                return
+            }
+        }
+        SideEffect { onCoverFlowActiveChanged(false) }
         PageScaffold(
             title = t("我的歌单"),
             onBack = onBack,
@@ -4633,19 +5175,8 @@ fun LocalPlaylistsPage(
                 }
             },
         ) {
-            // iOS order: 常用音乐软件 section, 本地歌单, then the
+            // 本地歌单常驻置顶，then 常用音乐软件 section and the
             // other platforms; platform sections hide while selecting.
-            if (!isSelecting) {
-                libPlatformPlaylistsSection(
-                    platform = orderedPlatforms.first(),
-                    result = platformResults[orderedPlatforms.first()],
-                    importingId = importingId,
-                    onOpen = ::openSyncedPlaylist,
-                    onImport = ::importSyncedPlaylist,
-                    onRetry = { loadPlatform(orderedPlatforms.first()) },
-                    onSodaShareImport = { showSodaImport = true },
-                )
-            }
             item { PageSectionHeader(t("本地歌单")) }
             // iOS hides 创建/导入 while selecting.
             if (!isSelecting) item {
@@ -4751,7 +5282,7 @@ fun LocalPlaylistsPage(
                 }
             }
             if (!isSelecting) {
-                orderedPlatforms.drop(1).forEach { platform ->
+                orderedPlatforms.forEach { platform ->
                     libPlatformPlaylistsSection(
                         platform = platform,
                         result = platformResults[platform],
@@ -4842,7 +5373,7 @@ private fun LazyListScope.libPlatformPlaylistsSection(
     platform: MusicPlatform,
     result: PlatformPlaylistsResult?,
     importingId: String?,
-    onOpen: (Playlist) -> Unit,
+    onOpen: (Playlist, Boolean) -> Unit,
     onImport: (Playlist) -> Unit,
     onRetry: () -> Unit,
     onSodaShareImport: () -> Unit,
@@ -4920,7 +5451,21 @@ private fun LazyListScope.libPlatformPlaylistsSection(
                             importEnabled = importingId == null,
                             showDivider = index != rows.lastIndex ||
                                 sodaRowFollows,
-                            onClick = { onOpen(playlist) },
+                            likedCoverKey = LibLikedCoverStore
+                                .coverKeyFor(
+                                    playlist,
+                                    // 汽水无创建/收藏分栏, 同步到的
+                                    // 都是自有歌单 (含抖音收藏)。
+                                    ownPlaylist = kind == "创建的歌单" ||
+                                        platform == MusicPlatform.SODA,
+                                ),
+                            onClick = {
+                                onOpen(
+                                    playlist,
+                                    kind == "创建的歌单" ||
+                                        platform == MusicPlatform.SODA,
+                                )
+                            },
                             onImport = { onImport(playlist) },
                         )
                     }
@@ -5002,6 +5547,7 @@ private fun LibSyncedPlaylistRow(
     importing: Boolean,
     importEnabled: Boolean,
     showDivider: Boolean,
+    likedCoverKey: String? = null,
     onClick: () -> Unit,
     onImport: () -> Unit,
 ) {
@@ -5017,8 +5563,10 @@ private fun LibSyncedPlaylistRow(
                 .padding(horizontal = 16.dp, vertical = 1.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RemoteCover(
-                url = playlist.coverUrl,
+            // 列表行只同步显示本机封面, 不挂长按编辑 (iOS)。
+            LibLikedCoverArtwork(
+                likedCoverKey = likedCoverKey,
+                fallbackUrl = playlist.coverUrl,
                 modifier = Modifier.size(42.dp),
                 cornerRadius = 8.dp,
                 shadowElevation = 2.dp,
@@ -5093,6 +5641,8 @@ private fun LibSyncedPlaylistDetail(
     clients: Map<MusicPlatform, PlatformClient>,
     onBack: () -> Unit,
     play: (List<Track>, Int) -> Unit,
+    ownPlaylist: Boolean = false,
+    message: ((String) -> Unit)? = null,
     onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -5131,11 +5681,22 @@ private fun LibSyncedPlaylistDetail(
                 ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                RemoteCover(
-                    url = playlist.coverUrl,
+                // 自己的我喜欢/抖音收藏: 长按换本机封面, 与
+                // 列表/封面流同步; 收藏的公开歌单 key 为 null,
+                // 只显示平台封面、不可编辑。
+                val likedCoverKey = LibLikedCoverStore
+                    .coverKeyFor(playlist, ownPlaylist = ownPlaylist)
+                LibLikedCoverArtwork(
+                    likedCoverKey = likedCoverKey,
+                    fallbackUrl = playlist.coverUrl
+                        ?: tracks?.firstOrNull()?.coverUrl,
                     modifier = Modifier.size(42.dp),
                     cornerRadius = 8.dp,
                     shadowElevation = 2.dp,
+                    editable = likedCoverKey != null,
+                    likedPlaceholder = likedCoverKey != null &&
+                        likedCoverKey != LibLikedCoverStore.KEY_DOUYIN,
+                    message = message,
                 )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -5562,7 +6123,15 @@ private fun LibLocalPlaylistDetail(
     val playlistStore = remember { LibraryData.localPlaylists(context) }
     var adding by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    // 歌单内搜索 (iOS 2026-12-27): 原文 + 拼音首字母/全拼
+    // (孤独患者 gdhz / g / guduhuanzhe), 见 TrackSearchMatcher。
+    var showSearch by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf("") }
     BackHandler(enabled = adding) { adding = false }
+    BackHandler(enabled = !adding && showSearch) {
+        filter = ""
+        showSearch = false
+    }
 
     if (adding) {
         LibAddTracksPage(
@@ -5575,7 +6144,34 @@ private fun LibLocalPlaylistDetail(
     }
 
     val tracks = playlist.tracks
-    if (LandscapeTrackCoverFlow(playlist.name.ifBlank { t("本地歌单") }, tracks, play, onBack, onCoverFlowActiveChanged)) return
+    val isFiltering = showSearch && filter.isNotBlank()
+    val shownEntries = remember(playlist.entries, showSearch, filter) {
+        if (!showSearch || filter.isBlank()) {
+            playlist.entries
+        } else {
+            playlist.entries.filter { entry ->
+                TrackSearchMatcher.matches(
+                    filter,
+                    entry.track.title,
+                    entry.track.artists,
+                    entry.track.album,
+                )
+            }
+        }
+    }
+    val shownTracks = remember(shownEntries) {
+        shownEntries.map { it.track }
+    }
+    // 搜索时退出横屏封面流回列表 (iOS !showSearch); 传空列表
+    // 让它不接管, 调用点保持无条件。
+    if (LandscapeTrackCoverFlow(
+            playlist.name.ifBlank { t("本地歌单") },
+            if (showSearch) emptyList() else tracks,
+            play,
+            onBack,
+            onCoverFlowActiveChanged,
+        )
+    ) return
     PageScaffold(
         title = playlist.name.ifBlank { t("本地歌单") },
         onBack = onBack,
@@ -5586,6 +6182,13 @@ private fun LibLocalPlaylistDetail(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                 ) {
+                    DropdownMenuItem(
+                        text = { Text(t("在歌单内查找")) },
+                        onClick = {
+                            menuOpen = false
+                            showSearch = true
+                        },
+                    )
                     DropdownMenuItem(
                         text = { Text(t("编辑歌单")) },
                         onClick = {
@@ -5618,6 +6221,36 @@ private fun LibLocalPlaylistDetail(
             }
         },
     ) {
+        if (showSearch) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = filter,
+                        onValueChange = { filter = it },
+                        placeholder = { Text(t("搜索歌单内歌曲")) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = {
+                            filter = ""
+                            showSearch = false
+                        },
+                    ) {
+                        Text(
+                            t("取消"),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        }
         item {
             Column(
                 modifier = Modifier
@@ -5658,59 +6291,106 @@ private fun LibLocalPlaylistDetail(
                 Spacer(Modifier.height(8.dp))
             }
         }
-        if (tracks.isEmpty()) {
+        if (isFiltering) {
             item {
+                PageCaption(
+                    t("找到 %lld 首匹配歌曲", shownEntries.size),
+                )
+            }
+        }
+        when {
+            tracks.isEmpty() -> item {
                 LibEmpty(title = t("歌单里还没有歌曲，去搜索或歌单里长按歌曲添加到这里"))
             }
-        } else {
-            item {
+            shownEntries.isEmpty() -> item {
+                LibEmpty(
+                    title = t("没有匹配的歌曲"),
+                    subtitle = t("试试其他歌名、歌手或专辑"),
+                )
+            }
+            else -> item {
                 PageCard {
-                    playlist.entries.forEachIndexed { index, entry ->
-                        LibTrackRow(
-                            track = entry.track,
-                            subtitle = listOf(
-                                entry.track.artists,
-                                entry.track.platform.displayName,
-                            ).filter { it.isNotBlank() }.joinToString(" · "),
-                            showDivider = index != playlist.entries.lastIndex,
-                            onClick = { play(tracks, index) },
-                            trailing = {
-                                LibIconButton(
-                                    glyph = PinelyGlyph.ArrowUp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    size = 17,
-                                ) {
-                                    if (index > 0) {
-                                        playlistStore.moveEntry(
-                                            playlist.id,
-                                            index,
-                                            index - 1,
-                                        )
-                                    }
-                                }
-                                LibIconButton(
-                                    glyph = PinelyGlyph.ArrowDown,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    size = 17,
-                                ) {
-                                    if (index < playlist.entries.lastIndex) {
-                                        playlistStore.moveEntry(
-                                            playlist.id,
-                                            index,
-                                            index + 1,
-                                        )
-                                    }
-                                }
-                                LibIconButton(
-                                    glyph = PinelyGlyph.Trash,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    size = 18,
-                                ) {
-                                    playlistStore.removeEntry(entry.id, playlist.id)
+                    shownEntries.forEachIndexed { index, entry ->
+                        // 左滑删除按 entry.id 删: 搜索过滤后 index
+                        // 是显示列表下标, 拿去索引原 entries 会
+                        // 删错歌 (iOS 2026-12-28 同款修复)。
+                        key(entry.id) {
+                            LibSwipeToDeleteRow(
+                                onDelete = {
+                                    playlistStore.removeEntry(
+                                        entry.id,
+                                        playlist.id,
+                                    )
                                     message(t("已从歌单移除"))
-                                }
-                            },
-                        )
+                                },
+                            ) {
+                                LibTrackRow(
+                                    track = entry.track,
+                                    subtitle = listOf(
+                                        entry.track.artists,
+                                        entry.track.platform.displayName,
+                                    ).filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    showDivider =
+                                        index != shownEntries.lastIndex,
+                                    // 搜索结果点播: 队列是过滤后列表
+                                    // (iOS 同款), 不是整张歌单。
+                                    onClick = { play(shownTracks, index) },
+                                    trailing = {
+                                        // 搜索时排序禁用 (iOS
+                                        // moveDisabled): 过滤后下标
+                                        // 对不上原顺序, 上/下移按钮
+                                        // 直接不出现; 左滑删除照常。
+                                        if (!isFiltering) {
+                                            LibIconButton(
+                                                glyph = PinelyGlyph.ArrowUp,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                size = 17,
+                                            ) {
+                                                if (index > 0) {
+                                                    playlistStore.moveEntry(
+                                                        playlist.id,
+                                                        index,
+                                                        index - 1,
+                                                    )
+                                                }
+                                            }
+                                            LibIconButton(
+                                                glyph = PinelyGlyph.ArrowDown,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                size = 17,
+                                            ) {
+                                                if (index <
+                                                    playlist.entries.lastIndex
+                                                ) {
+                                                    playlistStore.moveEntry(
+                                                        playlist.id,
+                                                        index,
+                                                        index + 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        LibIconButton(
+                                            glyph = PinelyGlyph.Trash,
+                                            color = MaterialTheme
+                                                .colorScheme.onSurfaceVariant,
+                                            size = 18,
+                                        ) {
+                                            playlistStore.removeEntry(
+                                                entry.id,
+                                                playlist.id,
+                                            )
+                                            message(t("已从歌单移除"))
+                                        }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -2,9 +2,6 @@ package dev.yuxinqiao.kumone.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
-import android.graphics.BitmapFactory
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -111,6 +108,7 @@ import dev.yuxinqiao.kumone.data.netease.NeteaseWebClient
 import dev.yuxinqiao.kumone.data.netease.RoamingBatchProvider
 import dev.yuxinqiao.kumone.data.netease.RoamingEngine
 import dev.yuxinqiao.kumone.data.netease.RoamingMode
+import dev.yuxinqiao.kumone.data.netease.RoamingPlaybackState
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceScheduler
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceStore
 import dev.yuxinqiao.kumone.data.plugins.LambdaGreySource
@@ -135,6 +133,8 @@ import dev.yuxinqiao.kumone.ui.pages.DownloadedPage
 import dev.yuxinqiao.kumone.ui.pages.ImmersivePlayerScreen
 import dev.yuxinqiao.kumone.ui.pages.LibraryData
 import dev.yuxinqiao.kumone.ui.pages.LibCoverFlowItem
+import dev.yuxinqiao.kumone.ui.pages.LibLikedCoverArtwork
+import dev.yuxinqiao.kumone.ui.pages.LibLikedCoverStore
 import dev.yuxinqiao.kumone.ui.pages.LibCoverFlowPage
 import dev.yuxinqiao.kumone.ui.pages.LandscapeTrackCoverFlow
 import dev.yuxinqiao.kumone.ui.pages.LibraryPage
@@ -157,6 +157,7 @@ import dev.yuxinqiao.kumone.ui.pages.loadExploreCategories
 import dev.yuxinqiao.kumone.ui.pages.loadExplorePlaylists
 import dev.yuxinqiao.kumone.playback.RepeatMode
 import java.util.Calendar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -229,6 +230,7 @@ private val PlaylistSaver = listSaver<Playlist?, Any>(
             listOf(
                 it.id, it.platform.name, it.name, it.coverUrl ?: "",
                 it.trackCount, it.playCount, it.description ?: "",
+                it.ownPlaylist,
             )
         } ?: emptyList()
     },
@@ -242,6 +244,8 @@ private val PlaylistSaver = listSaver<Playlist?, Any>(
             trackCount = (saved[4] as Number).toLong(),
             playCount = (saved[5] as Number).toLong(),
             description = (saved[6] as String).ifEmpty { null },
+            // 旧存档没有这一位: 按公开歌单 (false) 恢复, 不误套封面。
+            ownPlaylist = saved.getOrNull(7) as? Boolean ?: false,
         )
     },
 )
@@ -314,6 +318,11 @@ private class PinelyEnv(
     val setRoamPlatform: (MusicPlatform) -> Unit,
     val setRoamMode: (String) -> Unit,
     val play: (List<Track>, Int) -> Unit,
+    /** 开始漫游专用：队列打上漫游标记，普通 [play] 一律清掉。 */
+    val playRoaming: (List<Track>, Int) -> Unit,
+    /** Fetch the next roaming batch and play it (queue tail / exhausted). */
+    val refillRoaming: () -> Unit,
+    val playFromSearch: (Track) -> Unit,
     val toggleFavorite: (Track) -> Unit,
     val openPlaylist: (Playlist) -> Unit,
     val openTrackList: (TrackListRoute) -> Unit,
@@ -762,6 +771,10 @@ fun PinelyApp(settings: AppSettings) {
                         if (lyricsKey != track.key) return@launch
                         lines = runCatching { client.lyrics(track) }
                             .onFailure {
+                                // Composition left / track switched:
+                                // cancellation is not a lyrics failure
+                                // and must not be retried or logged.
+                                if (it is kotlinx.coroutines.CancellationException) throw it
                                 RunLog.warn(
                                     "lyrics",
                                     "歌词加载失败（${track.platform.displayName}，" +
@@ -864,7 +877,10 @@ fun PinelyApp(settings: AppSettings) {
                         RunLog.warn("netease", "网易云我的歌单加载失败", it)
                     }
                     .getOrDefault(emptyList())
-                    .map { it.toPlaylist() }
+                    .map {
+                        it.toPlaylist()
+                            .copy(ownPlaylist = !it.subscribed)
+                    }
             } else {
                 emptyList()
             }
@@ -891,12 +907,23 @@ fun PinelyApp(settings: AppSettings) {
         )
     }
 
-    fun playTracks(tracks: List<Track>, index: Int) {
+    var roamingRefilling by remember { mutableStateOf(false) }
+
+    fun playTracks(
+        tracks: List<Track>,
+        index: Int,
+        isRoamingMode: Boolean = false,
+    ) {
         if (tracks.isEmpty() || index !in tracks.indices) return
+        // Playing anything ordinary ends the roaming session, so its
+        // engine state cannot keep claiming active behind a normal song.
+        if (!isRoamingMode && roamingEngine.state.value.isActive) {
+            roamingEngine.stop()
+        }
         loadingKey = tracks[index].key
         scope.launch {
             try {
-                engine.playQueue(tracks, index)
+                engine.playQueue(tracks, index, isRoamingMode)
             } catch (error: Exception) {
                 if (error is NotConnectedException) {
                     RunLog.warn("player", "播放失败：${error.message}", error)
@@ -911,6 +938,55 @@ fun PinelyApp(settings: AppSettings) {
             } finally {
                 loadingKey = null
             }
+        }
+    }
+
+    /**
+     * Roaming queue tail: fetch the next batch and play it. Shared by
+     * the roaming page's 下一首/不喜欢 at the last track and by the
+     * player reaching the end of a roaming batch on its own, so roaming
+     * does not just stop when the finite batch runs out. Guarded so a
+     * manual next and the exhausted callback cannot fetch twice.
+     */
+    fun refillRoaming() {
+        if (roamingRefilling || !engine.isRoamingMode) return
+        roamingRefilling = true
+        scope.launch {
+            try {
+                // The roaming engine only remembers the batch head, so
+                // filter out everything already in the player queue here;
+                // one retry covers a batch that was all repeats.
+                var batch = emptyList<Track>()
+                repeat(2) {
+                    if (batch.isEmpty()) {
+                        val queued = engine.queue.map { it.key }.toSet()
+                        batch = roamingEngine.nextBatch()
+                            .distinctBy { it.key }
+                            .filter { it.key !in queued }
+                    }
+                }
+                if (roamingEngine.state.value.playback ==
+                    RoamingPlaybackState.IDLE || !engine.isRoamingMode
+                ) {
+                    // Ordinary playback took over while fetching.
+                } else if (batch.isEmpty()) {
+                    showMessage(t("漫游暂时取不到歌，先登录对应平台再试"))
+                } else {
+                    playTracks(batch, 0, isRoamingMode = true)
+                }
+            } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                RunLog.error("roaming", "漫游续批失败", error)
+                showMessage(t("漫游暂时取不到歌，先登录对应平台再试"))
+            } finally {
+                roamingRefilling = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        engine.onQueueExhausted = {
+            if (engine.isRoamingMode) refillRoaming()
         }
     }
 
@@ -1034,6 +1110,7 @@ fun PinelyApp(settings: AppSettings) {
             if (lyricsKey != track.key) return@LaunchedEffect
             lines = runCatching { client.lyrics(track) }
                 .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
                     RunLog.warn(
                         "lyrics",
                         "歌词加载失败（${track.platform.displayName}，" +
@@ -1072,6 +1149,7 @@ fun PinelyApp(settings: AppSettings) {
         for (attempt in 1..2) {
             lines = runCatching { client.lyrics(track) }
                 .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
                     RunLog.warn(
                         "lyrics",
                         "歌词重拉失败（${track.platform.displayName}，" +
@@ -1126,7 +1204,24 @@ fun PinelyApp(settings: AppSettings) {
             roamMode = mode
             uiPrefs.edit().putString("roam_mode_${roamPlatform.name}", mode).apply()
         },
-        play = ::playTracks,
+        play = { tracks, index -> playTracks(tracks, index) },
+        playRoaming = { tracks, index ->
+            playTracks(tracks, index, isRoamingMode = true)
+        },
+        refillRoaming = ::refillRoaming,
+        playFromSearch = { track ->
+            if (roamingEngine.state.value.isActive) roamingEngine.stop()
+            loadingKey = track.key
+            scope.launch {
+                try {
+                    engine.playInsertedIntoCurrentQueue(track)
+                } catch (error: Exception) {
+                    showMessage(humanError(t("播放失败，请稍后重试"), error))
+                } finally {
+                    loadingKey = null
+                }
+            }
+        },
         toggleFavorite = { track ->
             val nowFavorite = store.toggleFavorite(track)
             favoritesVersion += 1
@@ -2242,7 +2337,11 @@ private fun RoamScreen(env: PinelyEnv) {
     var starting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val modes = roamModes(env.roamPlatform)
-    val currentTrack = env.engine.currentTrack
+    // Only a queue started from 开始漫游 counts as roaming. Keying this
+    // off "a track is playing" made any ordinary song show as 正在漫游
+    // with its cover/title and a 暂停漫游 button (iOS gates on isFMMode).
+    val isRoamingMode = env.engine.isRoamingMode
+    val currentTrack = if (isRoamingMode) env.engine.currentTrack else null
     val roaming = currentTrack != null && env.engine.isPlaying
 
     fun startRoaming() {
@@ -2267,13 +2366,19 @@ private fun RoamScreen(env: PinelyEnv) {
                     if (first != null) add(first)
                     addAll(env.roamingEngine.nextBatch())
                 }.distinctBy { it.key }
-                if (queue.isEmpty()) {
+                if (env.roamingEngine.state.value.playback ==
+                    RoamingPlaybackState.IDLE
+                ) {
+                    // The user played something ordinary while the batch
+                    // was fetching; that stopped roaming, so do not
+                    // stomp their song with this stale queue.
+                } else if (queue.isEmpty()) {
                     // RoamingEngine already logged the fetch failure
                     // (per attempt + final ERROR); only prompt here.
                     env.message(t("漫游暂时取不到歌，先登录对应平台再试"))
                 } else {
                     env.message(t("已按%@ · %@开始漫游", t(env.roamPlatform.displayName), t(env.roamMode)))
-                    env.play(queue, 0)
+                    env.playRoaming(queue, 0)
                 }
             } catch (error: Exception) {
                 env.message(t("漫游启动失败，请稍后重试"))
@@ -2404,7 +2509,49 @@ private fun RoamScreen(env: PinelyEnv) {
             currentTrack = currentTrack,
             roaming = roaming,
             starting = starting,
-            onAction = { if (roaming) env.engine.toggle() else startRoaming() },
+            isFavorite = currentTrack?.let { it.key in env.favoriteKeys } == true,
+            onTrash = {
+                // 不喜欢： drop the current track from the queue and move
+                // on (fetching the next batch at the tail), then report
+                // trash — NetEase only, Soda just skips (iOS fmTrash).
+                val track = currentTrack
+                if (track != null) {
+                    val remaining = env.engine.queue
+                        .drop(env.engine.currentIndex + 1)
+                    if (remaining.isNotEmpty()) {
+                        env.playRoaming(remaining, 0)
+                    } else {
+                        if (env.engine.isPlaying) env.engine.toggle()
+                        env.refillRoaming()
+                    }
+                    scope.launch { env.roamingEngine.trash(track) }
+                }
+            },
+            onNext = {
+                if (env.engine.currentIndex < env.engine.queue.lastIndex) {
+                    env.engine.next()
+                } else {
+                    env.refillRoaming()
+                }
+            },
+            onToggleFavorite = {
+                currentTrack?.let { env.toggleFavorite(it) }
+            },
+            onAction = {
+                // Paused roaming resumes in place; only a non-roaming
+                // page starts a fresh batch. (Keying this off `roaming`
+                // alone restarted roaming from 继续漫游.)
+                if (currentTrack != null) {
+                    env.engine.toggle()
+                    if (env.engine.isPlaying) {
+                        env.roamingEngine.resume()
+                    } else {
+                        env.roamingEngine.pause()
+                    }
+                } else {
+                    startRoaming()
+                }
+            },
             modifier = Modifier.weight(1f),
         )
         Spacer(Modifier.height(if (landscape) 8.dp else BottomBarSpace - 24.dp))
@@ -2420,6 +2567,10 @@ private fun RoamCenter(
     currentTrack: Track?,
     roaming: Boolean,
     starting: Boolean,
+    isFavorite: Boolean,
+    onTrash: () -> Unit,
+    onNext: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onAction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2457,7 +2608,7 @@ private fun RoamCenter(
     val info: @Composable () -> Unit = {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = currentTrack?.title?.takeIf { roaming } ?: t("私人漫游"),
+                text = currentTrack?.title ?: t("私人漫游"),
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -2467,8 +2618,8 @@ private fun RoamCenter(
             )
             Spacer(Modifier.height(5.dp))
             Text(
-                text = if (roaming) {
-                    currentTrack?.artists?.ifBlank { t("正在漫游") } ?: t("正在漫游")
+                text = if (currentTrack != null) {
+                    currentTrack.artists.ifBlank { t("正在漫游") }
                 } else {
                     t("根据你的口味漫游好音乐")
                 },
@@ -2478,36 +2629,81 @@ private fun RoamCenter(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(12.dp))
-            // 蓝色例外：漫游开始/暂停按钮。
-            Button(
-                onClick = onAction,
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = PinelyColors.SpecifiedBlue,
-                    contentColor = Color.White,
-                ),
-                modifier = Modifier
-                    .width(156.dp)
-                    .height(42.dp)
-                    .shadow(elevation = 12.dp, shape = RoundedCornerShape(50), clip = false),
-            ) {
-                PinelyIcon(
-                    glyph = if (roaming) PinelyGlyph.Pause else PinelyGlyph.Wave,
-                    color = Color.White,
-                    size = 18.dp,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = when {
-                        starting -> t("正在准备…")
-                        roaming -> t("暂停漫游")
-                        currentTrack != null -> t("继续漫游")
-                        else -> t("开始漫游")
-                    },
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            Spacer(Modifier.height(16.dp))
+            if (currentTrack == null) {
+                // 蓝色例外：漫游开始按钮（iOS 未漫游时同款胶囊）。
+                Button(
+                    onClick = onAction,
+                    enabled = !starting,
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PinelyColors.SpecifiedBlue,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .width(156.dp)
+                        .height(42.dp)
+                        .shadow(elevation = 12.dp, shape = RoundedCornerShape(50), clip = false),
+                ) {
+                    PinelyIcon(
+                        glyph = PinelyGlyph.Wave,
+                        color = Color.White,
+                        size = 18.dp,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (starting) t("正在准备…") else t("开始漫游"),
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            } else {
+                // iOS FM controls: 不喜欢 / 暂停·继续（蓝圆）/ 下一首 / 喜欢。
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(26.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RoamCircleButton(
+                        glyph = PinelyGlyph.Trash,
+                        onClick = onTrash,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .shadow(
+                                elevation = 12.dp,
+                                shape = CircleShape,
+                                clip = false,
+                            )
+                            .clip(CircleShape)
+                            .background(PinelyColors.SpecifiedBlue)
+                            .clickable(onClick = onAction),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PinelyIcon(
+                            glyph = if (roaming) {
+                                PinelyGlyph.Pause
+                            } else {
+                                PinelyGlyph.Play
+                            },
+                            color = Color.White,
+                            size = 26.dp,
+                        )
+                    }
+                    RoamCircleButton(
+                        glyph = PinelyGlyph.Next,
+                        onClick = onNext,
+                    )
+                    RoamCircleButton(
+                        glyph = PinelyGlyph.Heart,
+                        glyphColor = if (isFavorite) {
+                            PinelyColors.FavoriteRed
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        onClick = onToggleFavorite,
+                    )
+                }
             }
         }
     }
@@ -2534,6 +2730,32 @@ private fun RoamCenter(
     }
 }
 
+/** 漫游四圆钮的侧钮（iOS 48pt 浅底圆）：不喜欢 / 下一首 / 喜欢。 */
+@Composable
+private fun RoamCircleButton(
+    glyph: PinelyGlyph,
+    glyphColor: Color? = null,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        PinelyIcon(
+            glyph = glyph,
+            color = glyphColor
+                ?: MaterialTheme.colorScheme.onSurfaceVariant,
+            size = 20.dp,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 搜索（圆钮进入，不是 tab）
 // ---------------------------------------------------------------------------
@@ -2551,6 +2773,10 @@ private data class SearchArtist(
     val id: String,
     val name: String,
     val avatarUrl: String? = null,
+    /** Platform-reported counts (iOS PlatformArtistRef); the artist
+     * page's full-song fetch uses trackCount as its stop target. */
+    val trackCount: Long? = null,
+    val albumCount: Long? = null,
 )
 
 private data class CategorizedSearchResults(
@@ -2605,7 +2831,11 @@ private suspend fun fetchCategorizedSearch(
             CategorizedSearchResults(
                 tracks = result.tracks,
                 artists = result.artists.map {
-                    SearchArtist(id = it.mid, name = it.name, avatarUrl = it.avatarUrl)
+                    SearchArtist(
+                        id = it.mid, name = it.name, avatarUrl = it.avatarUrl,
+                        trackCount = it.trackCount?.toLong(),
+                        albumCount = it.albumCount?.toLong(),
+                    )
                 },
                 albums = result.albums,
                 playlists = result.playlists,
@@ -2627,7 +2857,10 @@ private suspend fun fetchCategorizedSearch(
             CategorizedSearchResults(
                 tracks = result.tracks,
                 artists = result.artists.map {
-                    SearchArtist(id = it.id, name = it.name, avatarUrl = it.avatarUrl)
+                    SearchArtist(
+                        id = it.id, name = it.name, avatarUrl = it.avatarUrl,
+                        trackCount = it.trackCount, albumCount = it.albumCount,
+                    )
                 },
                 albums = result.albums,
                 playlists = result.playlists,
@@ -2733,6 +2966,10 @@ private fun parseNeteaseSearchArtists(result: JSONObject): List<SearchArtist> {
                     name = name,
                     avatarUrl = item.optString("picUrl").takeIf { it.isNotBlank() }
                         ?: item.optString("img1v1Url").takeIf { it.isNotBlank() },
+                    trackCount = item.optLong("musicSize", 0L)
+                        .takeIf { it > 0L },
+                    albumCount = item.optLong("albumSize", 0L)
+                        .takeIf { it > 0L },
                 ),
             )
         }
@@ -2790,9 +3027,17 @@ private fun parseNeteaseSearchPlaylists(result: JSONObject): List<Playlist> {
     }
 }
 
-/** Artist tap: that artist's tracks on the same platform (iOS artist page). */
+/**
+ * Artist tap: that artist's full song list on the same platform, in
+ * server order (iOS artist page). 网易云 pages /v1/artist/songs,
+ * QQ pages the name search to exhaustion, 汽水 takes the search
+ * head plus per-album expansion — the paging lives in each data
+ * client; this only routes and carries the reported track count
+ * over as the stop target.
+ */
 private suspend fun fetchArtistTracks(
     env: PinelyEnv,
+    neteaseWeb: NeteaseWebClient,
     platform: MusicPlatform,
     artist: SearchArtist,
 ): List<Track> {
@@ -2803,24 +3048,149 @@ private suspend fun fetchArtistTracks(
             val qq = client as? QQPlatformClientImpl
                 ?: throw NotConnectedException(t("%@搜索暂未接通", t(platform.displayName)))
             qq.artistTracks(
-                QQArtist(mid = artist.id, name = artist.name, avatarUrl = artist.avatarUrl),
+                QQArtist(
+                    mid = artist.id, name = artist.name,
+                    avatarUrl = artist.avatarUrl,
+                    trackCount = artist.trackCount?.toInt(),
+                    albumCount = artist.albumCount?.toInt(),
+                ),
             )
         }
         MusicPlatform.SODA -> {
             val soda = client as? SodaPlatformClientImpl
                 ?: throw NotConnectedException(t("%@搜索暂未接通", t(platform.displayName)))
             soda.artistTracks(
-                SodaArtist(id = artist.id, name = artist.name, avatarUrl = artist.avatarUrl),
+                SodaArtist(
+                    id = artist.id, name = artist.name,
+                    avatarUrl = artist.avatarUrl,
+                    trackCount = artist.trackCount,
+                    albumCount = artist.albumCount,
+                ),
             )
         }
         MusicPlatform.NETEASE -> {
-            val tracks = client.search(artist.name)
-            val mine = tracks.filter {
-                it.artists.contains(artist.name, ignoreCase = true)
+            val artistId = artist.id.toLongOrNull()
+            if (artistId == null) {
+                // No numeric id to page by (shouldn't happen from
+                // search rows): name search, own rows only.
+                val tracks = client.search(artist.name)
+                val mine = tracks.filter {
+                    it.artists.contains(artist.name, ignoreCase = true)
+                }
+                mine.ifEmpty { tracks }
+            } else {
+                neteaseArtistTracks(neteaseWeb, artistId)
             }
-            mine.ifEmpty { tracks }
         }
     }
+}
+
+/**
+ * 网易云 artist page (iOS ArtistDetailView.load): the /v1/artist
+ * hotSongs head and the full paged list race; the full list wins
+ * when it is longer, the head stands when paging fails — a failed
+ * full fetch never blanks a page the head could fill. Both dead
+ * is a real error, never a fake empty.
+ */
+private suspend fun neteaseArtistTracks(
+    web: NeteaseWebClient,
+    artistId: Long,
+): List<Track> = coroutineScope {
+    val head = async {
+        runCatching {
+            NeteaseTrackJson.parseArray(
+                web.weapi("/v1/artist/$artistId")
+                    .optJSONArray("hotSongs"),
+            )
+        }
+    }
+    val all = async {
+        runCatching { neteaseArtistAllSongs(web, artistId) }
+    }
+    val headResult = head.await()
+    val allResult = all.await()
+    // runCatching also catches cancellation; never let a cancelled
+    // page load masquerade as a fetched list.
+    headResult.exceptionOrNull()?.let {
+        if (it is CancellationException) throw it
+    }
+    allResult.exceptionOrNull()?.let {
+        if (it is CancellationException) throw it
+    }
+    val headTracks = headResult.getOrNull()
+    val allTracks = allResult.getOrNull()
+    when {
+        allTracks != null && allTracks.size > (headTracks?.size ?: 0) ->
+            allTracks
+        headTracks != null -> headTracks
+        allTracks != null -> allTracks
+        else -> {
+            RunLog.warn(
+                "search",
+                "网易云歌手歌曲加载失败：id=$artistId",
+                allResult.exceptionOrNull(),
+            )
+            throw allResult.exceptionOrNull()
+                ?: headResult.exceptionOrNull()
+                ?: IllegalStateException("网易云歌手歌曲加载失败")
+        }
+    }
+}
+
+/**
+ * Every song by the artist (iOS NeteaseAPI.artistAllSongs): server
+ * hot order preserved page by page (never re-sorted locally),
+ * deduped by id keeping first occurrence. A later page failing
+ * keeps the pages already fetched; only the first page failing
+ * throws.
+ */
+private suspend fun neteaseArtistAllSongs(
+    web: NeteaseWebClient,
+    artistId: Long,
+): List<Track> {
+    val songs = mutableListOf<Track>()
+    val seen = HashSet<String>()
+    var offset = 0
+    for (page in 0 until 100) {
+        val response = try {
+            web.weapi(
+                "/v1/artist/songs",
+                mapOf(
+                    "id" to artistId,
+                    "private_cloud" to true,
+                    "work_type" to 1,
+                    "order" to "hot",
+                    "offset" to offset,
+                    "limit" to 50,
+                    "total" to true,
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (page == 0) throw e
+            RunLog.warn(
+                "search",
+                "网易云歌手歌曲第${page + 1}页失败，已保留前${songs.size}首",
+                e,
+            )
+            break
+        }
+        val rawSongs = response.optJSONArray("songs")
+        if (rawSongs == null || rawSongs.length() == 0) break
+        for (song in NeteaseTrackJson.parseArray(rawSongs)) {
+            if (seen.add(song.id)) songs += song
+        }
+        // Offset walks server rows, not parsed rows (iOS), so a
+        // row the parser drops cannot re-fetch the same page.
+        offset += rawSongs.length()
+        if (response.has("more") && !response.optBoolean("more", true)) {
+            break
+        }
+        val total = response.optLong("total", 0L)
+        if (total > 0L && offset >= total) break
+    }
+    return songs
 }
 
 /** 紧凑分区标题：标题+右箭头整行可点（iOS SectionHeader），18sp→16sp。 */
@@ -2982,7 +3352,9 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
             "歌手歌曲加载开始（${artistPlatform.displayName}）：${artist.name}",
         )
         scope.launch {
-            runCatching { fetchArtistTracks(env, artistPlatform, artist) }
+            runCatching {
+                fetchArtistTracks(env, neteaseWeb, artistPlatform, artist)
+            }
                 .onSuccess { tracks ->
                     if (ticket != artistGeneration) return@onSuccess
                     RunLog.info(
@@ -3088,86 +3460,91 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
                 }
             }
         }
-        Spacer(Modifier.height(14.dp))
-        // 平台分段选择：选中白胶囊。切平台立刻用当前关键词重搜，
-        // 不再清空成空屏让用户误判搜索坏了。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(50))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(4.dp),
-        ) {
-            MusicPlatform.entries.forEach { item ->
-                val isSelected = item == platform
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (isSelected) {
-                                MaterialTheme.colorScheme.surface
-                            } else {
-                                Color.Transparent
-                            },
-                        )
-                        .clickable {
-                            if (item != platform) {
-                                platform = item
-                                runSearch(targetPlatform = item)
+        // 未输入搜索词时不显示平台选择条和分类条（iOS 2026-12-28）：
+        // 空搜索页只留搜索框和提示；platform/category 状态保留，
+        // 输入后两条带着原选择重新出现。
+        if (query.isNotBlank()) {
+            Spacer(Modifier.height(14.dp))
+            // 平台分段选择：选中白胶囊。切平台立刻用当前关键词重搜，
+            // 不再清空成空屏让用户误判搜索坏了。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(4.dp),
+            ) {
+                MusicPlatform.entries.forEach { item ->
+                    val isSelected = item == platform
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.surface
+                                } else {
+                                    Color.Transparent
+                                },
+                            )
+                            .clickable {
+                                if (item != platform) {
+                                    platform = item
+                                    runSearch(targetPlatform = item)
+                                }
                             }
-                        }
-                        .padding(vertical = 9.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = t(item.displayName),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = t(item.displayName),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
-        }
-        Spacer(Modifier.height(10.dp))
-        // 分类分段：综合/单曲/歌手/专辑/歌单（iOS 五档），紧凑一号。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(50))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(4.dp),
-        ) {
-            SearchCategory.entries.forEach { item ->
-                val isSelected = item == category
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(50))
-                        .background(
-                            if (isSelected) {
-                                MaterialTheme.colorScheme.surface
-                            } else {
-                                Color.Transparent
-                            },
-                        )
-                        .clickable {
-                            if (item != category) {
-                                category = item
-                                runSearch(targetCategory = item)
+            Spacer(Modifier.height(10.dp))
+            // 分类分段：综合/单曲/歌手/专辑/歌单（iOS 五档），紧凑一号。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(4.dp),
+            ) {
+                SearchCategory.entries.forEach { item ->
+                    val isSelected = item == category
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.surface
+                                } else {
+                                    Color.Transparent
+                                },
+                            )
+                            .clickable {
+                                if (item != category) {
+                                    category = item
+                                    runSearch(targetCategory = item)
+                                }
                             }
-                        }
-                        .padding(vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = t(item.label),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = t(item.label),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
         }
@@ -3296,14 +3673,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
                                                     isCurrent = env.currentKey == track.key,
                                                     isFavorite = track.key in env.favoriteKeys,
                                                     loading = env.loadingKey == track.key,
-                                                    onClick = {
-                                                        env.play(
-                                                            currentResults.tracks,
-                                                            rowIndex *
-                                                                (if (landscape) 2 else 1) +
-                                                                colIndex,
-                                                        )
-                                                    },
+                                                    onClick = { env.playFromSearch(track) },
                                                     onFavorite = {
                                                         env.toggleFavorite(track)
                                                     },
@@ -3420,14 +3790,7 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
                                                 isCurrent = env.currentKey == track.key,
                                                 isFavorite = track.key in env.favoriteKeys,
                                                 loading = env.loadingKey == track.key,
-                                                onClick = {
-                                                    env.play(
-                                                        currentResults.tracks,
-                                                        rowIndex *
-                                                            (if (landscape) 2 else 1) +
-                                                            colIndex,
-                                                    )
-                                                },
+                                                onClick = { env.playFromSearch(track) },
                                                 onFavorite = { env.toggleFavorite(track) },
                                             )
                                         }
@@ -3643,6 +4006,7 @@ private fun MineScreen(
                         platform = null,
                         badge = t("本地歌单"),
                         onOpen = { env.openSubPage(SubPage.LocalPlaylists) },
+                        coverData = local.coverData,
                     ),
                 )
             }
@@ -3656,6 +4020,12 @@ private fun MineScreen(
                         platform = playlist.platform,
                         badge = null,
                         onOpen = { env.openPlaylist(playlist) },
+                        // 自有我喜欢/抖音收藏套本机封面; 收藏的
+                        // 歌单 ownPlaylist=false, 同名也不套。
+                        likedCoverKey = LibLikedCoverStore.coverKeyFor(
+                            playlist,
+                            ownPlaylist = playlist.ownPlaylist,
+                        ),
                     ),
                 )
             }
@@ -3856,31 +4226,16 @@ private fun MineScreen(
                     .padding(horizontal = 16.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val localCoverBitmap = remember(local.id, local.coverData?.size) {
-                    local.coverData?.let { bytes ->
-                        runCatching {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                ?.asImageBitmap()
-                        }.getOrNull()
-                    }
-                }
-                if (localCoverBitmap != null) {
-                    Image(
-                        bitmap = localCoverBitmap,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(9.dp)),
-                    )
-                } else {
-                    RemoteCover(
-                        url = local.tracks.firstOrNull()?.coverUrl,
-                        modifier = Modifier.size(42.dp),
-                        cornerRadius = 9.dp,
-                        shadowElevation = 3.dp,
-                    )
-                }
+                // 本地歌单自带封面优先, 没有才用首曲封面 (与
+                // 资料库/我的歌单行同一组件, 改封面全处同步)。
+                LibLikedCoverArtwork(
+                    likedCoverKey = null,
+                    fallbackUrl = local.tracks.firstOrNull()?.coverUrl,
+                    modifier = Modifier.size(42.dp),
+                    cornerRadius = 9.dp,
+                    shadowElevation = 3.dp,
+                    coverData = local.coverData,
+                )
                 Spacer(Modifier.width(11.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -3929,8 +4284,13 @@ private fun MineScreen(
                         .padding(horizontal = 16.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    RemoteCover(
-                        url = playlist.coverUrl,
+                    // 列表行只同步显示本机封面, 不挂长按编辑。
+                    LibLikedCoverArtwork(
+                        likedCoverKey = LibLikedCoverStore.coverKeyFor(
+                            playlist,
+                            ownPlaylist = playlist.ownPlaylist,
+                        ),
+                        fallbackUrl = playlist.coverUrl,
                         modifier = Modifier.size(42.dp),
                         cornerRadius = 9.dp,
                         shadowElevation = 3.dp,
@@ -4088,14 +4448,15 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
     var loading by remember(playlist.id) { mutableStateOf(false) }
     var error by remember(playlist.id) { mutableStateOf<String?>(null) }
     var playlistQuery by remember(playlist.id) { mutableStateOf("") }
+    // 歌单/专辑内搜索：原文 + 拼音首字母/全拼（iOS
+    // TrackSearchMatcher，「孤独患者」打 gdhz/g/guduhuanzhe）。
     val shownTracks = if (playlistQuery.isBlank()) {
         tracks
     } else {
-        val keyword = playlistQuery.trim()
         tracks.filter {
-            it.title.contains(keyword, ignoreCase = true) ||
-                it.artists.contains(keyword, ignoreCase = true) ||
-                it.album.contains(keyword, ignoreCase = true)
+            TrackSearchMatcher.matches(
+                playlistQuery, it.title, it.artists, it.album,
+            )
         }
     }
 
@@ -4192,11 +4553,30 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
                 ) {
                     Spacer(Modifier.height(12.dp))
                     Box {
-                        RemoteCover(
-                            url = detailCover,
+                        // 平台歌单详情头: 自有我喜欢/抖音收藏显示
+                        // 本机封面且长按可编辑/恢复默认; 公开/搜索/
+                        // 推荐/收藏歌单 ownPlaylist=false, key 为
+                        // null, 只显示平台封面。入口名与详情返回名
+                        // 任一认出即算 (iOS PlatformViews 同款)。
+                        val likedCoverKey = LibLikedCoverStore
+                            .coverKeyFor(
+                                playlist,
+                                ownPlaylist = playlist.ownPlaylist,
+                            ) ?: LibLikedCoverStore.coverKeyFor(
+                                playlist.copy(name = detailName),
+                                ownPlaylist = playlist.ownPlaylist,
+                            )
+                        LibLikedCoverArtwork(
+                            likedCoverKey = likedCoverKey,
+                            fallbackUrl = detailCover,
                             modifier = Modifier.size(192.dp),
                             cornerRadius = 16.dp,
                             shadowElevation = 12.dp,
+                            editable = likedCoverKey != null,
+                            likedPlaceholder = likedCoverKey != null &&
+                                likedCoverKey !=
+                                LibLikedCoverStore.KEY_DOUYIN,
+                            message = env.message,
                         )
                         PlayCountBadge(
                             playCount = playlist.playCount,

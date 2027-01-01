@@ -216,7 +216,7 @@ data class InstalledPlugin(
      *  Bundled sources are the exception (default on, iOS Beta28 rule). */
     val isEnabled: Boolean,
     val installedAtMs: Long,
-    /** True for the six sources shipped in `assets/plugins/`. Bundled
+    /** True for the bundled sources shipped in `assets/plugins/`. Bundled
      *  scripts are refreshed from assets on launch; user imports are not. */
     val isBundled: Boolean = false,
 ) {
@@ -279,16 +279,23 @@ enum class PluginQuality(val key: String) {
     }
 }
 
-/** Pinely quality → lx-music quality keys, ported from iOS `LXQuality`. */
+/** Pinely quality → lx-music quality keys, ported from iOS `LXQuality`.
+ *  The ladder runs past flac24bit: Dialen declares `hires`, 星海 declares
+ *  `hires`/`spatial`, and stopping at flac24bit filtered those tiers out
+ *  so a Hi-Res request only ever got flac (iOS fixed this 2026-12-28).
+ *  Multichannel tiers rank below hires so Hi-Res picks hires, not spatial. */
 object LXQuality {
-    val ordered = listOf("128k", "192k", "320k", "flac", "flac24bit")
+    val ordered = listOf(
+        "128k", "192k", "320k", "flac", "flac24bit",
+        "spatial", "atmos", "atmos_plus", "hires", "master",
+    )
 
     fun lxQuality(quality: PluginQuality): String = when (quality) {
         PluginQuality.STANDARD -> "128k"
         PluginQuality.HIGHER -> "192k"
         PluginQuality.EXHIGH -> "320k"
         PluginQuality.LOSSLESS -> "flac"
-        PluginQuality.HIRES -> "flac24bit"
+        PluginQuality.HIRES -> "hires"
     }
 
     /** Best declared quality that does not exceed what the user asked for. */

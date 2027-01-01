@@ -292,6 +292,10 @@ internal object SodaParsers {
                     name = name,
                     coverUrl = coverUrl(inner),
                     trackCount = intValue(inner, "count_tracks", "track_count") ?: 0L,
+                    // iOS artistName rides in description (same slot
+                    // 网易云 albums use): search shelf subtitle and
+                    // the artist page's album-owner filter read it.
+                    description = artistNames(inner).joinToString(" / "),
                 )
             }
             true
@@ -319,6 +323,24 @@ internal object SodaParsers {
         val root = parseRoot(data) as? JSONObject ?: return null
         if (root.optBoolean("has_more", false) != true) return null
         return root.optString("next_cursor").ifEmpty { null }
+    }
+
+    /**
+     * Next-page cursor of one search group (iOS searchNextCursor);
+     * null when the group reports has_more=false or an empty cursor
+     * (search/all's tracks group always does — verified live
+     * 2026-12-28 — while search/album pages by 20).
+     */
+    fun searchNextCursor(data: ByteArray, groupId: String): String? {
+        val root = parseRoot(data) as? JSONObject ?: return null
+        val groups = root.optJSONArray("result_groups") ?: return null
+        for (i in 0 until groups.length()) {
+            val group = groups.optJSONObject(i) ?: continue
+            if (group.optString("id") != groupId) continue
+            if (group.optBoolean("has_more", false) != true) return null
+            return group.optString("next_cursor").ifEmpty { null }
+        }
+        return null
     }
 
     // ---- account profile / user id ----

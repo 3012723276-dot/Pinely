@@ -23,8 +23,10 @@ import dev.yuxinqiao.kumone.data.Track
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -65,6 +67,11 @@ class PlayerEngine(context: Context) {
     private var repeatModeState by mutableStateOf(RepeatMode.OFF)
     private var shuffleState by mutableStateOf(false)
 
+    // 漫游队列标记 (iOS isFMMode): true only while the current queue came
+    // from 开始漫游. The roaming page must key off this, never off "some
+    // track is playing" — a normal song used to make it claim 正在漫游.
+    private var isRoamingModeState by mutableStateOf(false)
+
     // 音源匹配中： true while a track is being resolved (original platform
     // first, then the grey-track source walk / a manual plugin switch).
     // The player page shows its matching capsule off this state.
@@ -80,6 +87,9 @@ class PlayerEngine(context: Context) {
     val durationMs: Long get() = durationMsState
     val repeatMode: RepeatMode get() = repeatModeState
     val shuffle: Boolean get() = shuffleState
+
+    /** True only while the current queue is a roaming （漫游） queue. */
+    val isRoamingMode: Boolean get() = isRoamingModeState
 
     /** True while the current track's stream is being matched/resolved. */
     val isResolving: Boolean get() = resolvingState
@@ -113,6 +123,14 @@ class PlayerEngine(context: Context) {
      * and QQ counts/duration never moved.
      */
     var onTrackFinished: ((Track, Int) -> Unit)? = null
+
+    /**
+     * Called on the main thread when playback reaches the end of the
+     * queue with nowhere to advance (last track ended or failed).
+     * Roaming uses it to fetch and play the next batch; ordinary queues
+     * just stop. Check [isRoamingMode] before refilling.
+     */
+    var onQueueExhausted: (() -> Unit)? = null
 
     // Listened-time accounting for the current session: accumulate
     // wall-clock only while actually playing (poll ticks), so pauses
@@ -166,6 +184,14 @@ class PlayerEngine(context: Context) {
     // the user already skipped past is discarded instead of hijacking playback.
     private var playGeneration = 0
 
+    // The one foreground playAt job. A new play request cancels the
+    // previous job instead of only discarding its result via the
+    // generation counter: generation alone left every superseded
+    // resolve chain running to completion in the background
+    // (2026-12-27 log: 《你在 不在》 resolved 9 times concurrently,
+    // each walking all five grey sources and hammering Soda/QQ).
+    private var playJob: Job? = null
+
     // True only while playAt is awaiting a foreground resolve. STATE_READY
     // clears any stuck matching state, but not while a manual source switch
     // is still resolving over the currently-playing stream.
@@ -177,6 +203,18 @@ class PlayerEngine(context: Context) {
      *  valid 10 minutes (stream URLs expire). */
     private val prefetchedUrls =
         java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    // Prefetch failure cooldown + in-flight set. Without these, a
+    // next track whose resolve chain is dead (e.g. Soda track_v2
+    // signing gate) was re-resolved in full on every track start,
+    // and overlapping prefetchNext calls launched duplicate chains
+    // for the same track. Foreground play still retries at once;
+    // only the background prefetch backs off.
+    private val prefetchFailedAtMs =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val prefetchInFlightKeys =
+        java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<String, Boolean>(),
+        )
     @Volatile
     var isPrefetching: Boolean = false
         private set
@@ -273,16 +311,55 @@ class PlayerEngine(context: Context) {
      * failure). If the MediaController has not connected yet, waits for the
      * connection instead of crashing; gives up with [onError] on timeout.
      */
-    suspend fun playQueue(tracks: List<Track>, index: Int) {
+    suspend fun playQueue(
+        tracks: List<Track>,
+        index: Int,
+        isRoamingMode: Boolean = false,
+    ) {
         if (tracks.isEmpty()) {
             RunLog.warn("player", "播放队列为空，无法播放")
             onError?.invoke("播放队列为空")
             return
         }
         withContext(Dispatchers.Main) {
+            // Any ordinary queue ends roaming (iOS play() clears
+            // isFMMode); only 开始漫游 passes isRoamingMode = true.
+            isRoamingModeState = isRoamingMode
+            if (isRoamingMode) {
+                // iOS startFM: roaming never shuffles or repeats.
+                shuffleState = false
+                repeatModeState = RepeatMode.OFF
+            }
             queueState = tracks
             consecutiveFailures = 0
             playAt(index.coerceIn(tracks.indices))
+        }
+    }
+
+    /**
+     * Search tap: insert into the current queue (right after the
+     * current track) and play now, instead of replacing the queue
+     * with the search result list. Already-queued tracks jump.
+     */
+    suspend fun playInsertedIntoCurrentQueue(track: Track) {
+        withContext(Dispatchers.Main) {
+            // A search pick is not a roaming track, even when it lands
+            // inside a roaming queue (iOS clears isFMMode here too).
+            isRoamingModeState = false
+            consecutiveFailures = 0
+            if (queueState.isEmpty() || currentIndexState !in queueState.indices) {
+                queueState = listOf(track)
+                playAt(0)
+                return@withContext
+            }
+            val existing = queueState.indexOfFirst { it.key == track.key }
+            if (existing >= 0) {
+                playAt(existing)
+                return@withContext
+            }
+            val insertAt = (currentIndexState + 1).coerceAtMost(queueState.size)
+            queueState = queueState.toMutableList().apply { add(insertAt, track) }
+            playAt(insertAt)
         }
     }
 
@@ -457,7 +534,32 @@ class PlayerEngine(context: Context) {
 
     // ---- internals (all called on the main thread) ----
 
+    /**
+     * Single-flight entry: cancels the previous foreground resolve
+     * chain before starting this one. Callers still suspend until
+     * this request settles (or is superseded, in which case join
+     * returns and the newer request owns playback). The failure
+     * skip inside [playAtInternal] recurses through here on the
+     * same job and must not cancel itself.
+     */
     private suspend fun playAt(
+        index: Int,
+        forcedSourceName: String? = null,
+        forcedResolver: (suspend (Track) -> String)? = null,
+    ) {
+        if (currentCoroutineContext()[Job] === playJob) {
+            playAtInternal(index, forcedSourceName, forcedResolver)
+            return
+        }
+        playJob?.cancel()
+        val job = scope.launch {
+            playAtInternal(index, forcedSourceName, forcedResolver)
+        }
+        playJob = job
+        job.join()
+    }
+
+    private suspend fun playAtInternal(
         index: Int,
         forcedSourceName: String? = null,
         forcedResolver: (suspend (Track) -> String)? = null,
@@ -604,13 +706,20 @@ class PlayerEngine(context: Context) {
         if (next == currentIndex) return
         val track = queueState.getOrNull(next) ?: return
         if (prefetchedUrls.containsKey(track.key)) return
+        val failedAt = prefetchFailedAtMs[track.key] ?: 0L
+        if (System.currentTimeMillis() - failedAt < PREFETCH_FAILURE_COOLDOWN_MS) {
+            return
+        }
+        if (!prefetchInFlightKeys.add(track.key)) return
         scope.launch {
             isPrefetching = true
             try {
                 // null generation = background prefetch: no matching UI.
                 val url = withContext(Dispatchers.IO) { resolve(track, null) }
                 prefetchedUrls[track.key] = System.currentTimeMillis() to url
+                prefetchFailedAtMs.remove(track.key)
             } catch (e: Exception) {
+                prefetchFailedAtMs[track.key] = System.currentTimeMillis()
                 // Prefetch failure stays off-screen (the real play
                 // retries and logs then), but it belongs in the log:
                 // it is often the first sign a source chain is dead.
@@ -619,7 +728,8 @@ class PlayerEngine(context: Context) {
                     "下一首预取解析失败：《${track.title}》，切歌时重试", e,
                 )
             } finally {
-                isPrefetching = false
+                prefetchInFlightKeys.remove(track.key)
+                isPrefetching = prefetchInFlightKeys.isNotEmpty()
             }
         }
     }
@@ -756,10 +866,12 @@ class PlayerEngine(context: Context) {
         val target = nextIndex()
         if (target == null) {
             // End of queue with repeat off: stop on the last track.
+            // Roaming refills from onQueueExhausted instead of ending.
             RunLog.info("player", "队列播放完毕")
             settleSession()
             isPlayingState = false
             positionMsState = durationMsState
+            onQueueExhausted?.invoke()
             return
         }
         scope.launch { playAt(target) }
@@ -826,6 +938,7 @@ class PlayerEngine(context: Context) {
                     "（连续失败 $consecutiveFailures/$MAX_CONSECUTIVE_FAILURES）",
             )
             isPlayingState = false
+            onQueueExhausted?.invoke()
             return
         }
         RunLog.error(
@@ -910,6 +1023,7 @@ class PlayerEngine(context: Context) {
             private set
 
         private const val POSITION_POLL_MS = 250L
+        private const val PREFETCH_FAILURE_COOLDOWN_MS = 120_000L
         private const val CONNECT_POLL_MS = 50L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val MAX_CONSECUTIVE_FAILURES = 5

@@ -14,9 +14,9 @@ import org.json.JSONArray
  *
  * Scripts live as `<id>.js` under `filesDir/Plugins` with an `index.json`
  * describing them. Plugins are account-independent and user imports start
- * disabled; the bundled Pinely aggregate lx source ships in
- * `assets/plugins/pinely.js` and defaults ON (one-time migration
- * flips it on, a
+ * disabled; the bundled Dialen + 星海 lx sources ship in
+ * `assets/plugins/` and default ON (one-time migration
+ * flips them on, a
  * later manual off sticks and is never overridden).
  *
  * Wiring (coordinator): construct once, pass [scriptSource] into
@@ -68,6 +68,16 @@ class PluginManager private constructor(
             notifyChanged()
         }
     }
+
+    /** Plugins shown on the 插件 page / 账号页插件平台区. Bundled
+     *  sources (Dialen + 星海） are direct built-in audio sources, not
+     *  plugins the user manages there: they only appear in 设置 →
+     *  查看音源 for switch/order (iOS rule, 2026-12-28; Android
+     *  2027-01-01). Playback, seeding and 查看音源 sync keep using the
+     *  full [plugins] list. A user-imported copy of the same script is
+     *  not bundled and still shows. */
+    val visiblePlugins: List<InstalledPlugin>
+        get() = _plugins.value.filter { !it.isBundled }
 
     val enabledPlugins: List<InstalledPlugin>
         get() = _plugins.value.filter { it.isEnabled }
@@ -194,15 +204,20 @@ class PluginManager private constructor(
 
     /** Retired bundled sources are deleted, not just unseeded, if an
      *  old install still has them: Beta32 (iOS) 洛雪独家音源 /
-     *  独家音源V5 threw on load, and the six former bundled lx sources
-     *  （全豆要/星澜/星海/念心/墨澜/长青） were replaced by the single
-     *  Pinely aggregate plugin. Removing the plugins also drops their
-     *  查看音源 rows via [PluginAudioSources.reconcile]. */
+     *  独家音源V5 threw on load, the six former bundled lx sources
+     *  （全豆要/星澜/星海/念心/墨澜/长青） were replaced first by the
+     *  single Pinely aggregate plugin, and that aggregate (`pinely`)
+     *  was in turn replaced by Dialen + 星海 (2027-01-01, same pair as
+     *  iOS v0.1.9). Removing the plugins also drops their
+     *  查看音源 rows via [PluginAudioSources.reconcile]. The new 星海
+     *  uses id `bundled-xinghai-qs`, distinct from the retired
+     *  six-era `xinghai`, so cleanup never deletes it. */
     private fun removeRetiredBundledAudioSources() {
         for (id in listOf(
             "bundled-luoxue-dujia", "bundled-dujia-v5",
             "quandouyao", "xinglan", "xinghai",
             "nianxin", "molan", "changqing",
+            "pinely",
         )) {
             if (plugin(id) != null) remove(id)
         }
@@ -316,16 +331,21 @@ class PluginManager private constructor(
         /** Hard cap on script size; anything bigger is not a music plugin. */
         const val MAXIMUM_SCRIPT_BYTES = 2 * 1024 * 1024
 
-        private const val KEY_BUNDLED_SEEDED = "bundledAudioSourcesSeededPinely"
-        private const val KEY_BUNDLED_DEFAULT_ON = "bundledAudioSourcesDefaultOnPinely"
+        // Fresh keys for the Dialen + 星海 pair: upgrades already have
+        // the old Pinely-era keys set, and reusing them would skip
+        // seeding/default-on for the new bundled sources entirely.
+        private const val KEY_BUNDLED_SEEDED = "bundledAudioSourcesSeededDialenXinghai20270101"
+        private const val KEY_BUNDLED_DEFAULT_ON = "bundledAudioSourcesDefaultOnDialenXinghai20270101"
     }
 }
 
 /**
- * The bundled lx source: Pinely, an aggregate of the MusicFree plugin
- * hub sources, replacing the former six bundled sources. The script
- * lives in `assets/plugins/pinely.js`; its 查看音源 row (`plugin:pinely`)
- * slots in before 酷狗/酷我 via [PluginAudioSources.reconcile].
+ * The bundled lx sources: Dialen （网易云/QQ/酷我/酷狗/咪咕， no 汽水）
+ * followed by 星海音乐源 (all six platforms incl. 汽水 qs), the same
+ * pair iOS v0.1.9 ships. Scripts live verbatim in
+ * `assets/plugins/bundled-dialen.js` /
+ * `assets/plugins/bundled-xinghai-qs.js`; their 查看音源 rows slot in
+ * before 酷狗/酷我 in install order via [PluginAudioSources.reconcile].
  */
 object BundledAudioSources {
     data class Entry(val id: String, val name: String) {
@@ -333,6 +353,7 @@ object BundledAudioSources {
     }
 
     val all: List<Entry> = listOf(
-        Entry("pinely", "Pinely"),
+        Entry("bundled-dialen", "Dialen音源"),
+        Entry("bundled-xinghai-qs", "星海音乐源"),
     )
 }

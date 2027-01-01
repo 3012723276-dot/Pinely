@@ -93,10 +93,12 @@ object MyPlaylists {
         }
         // The subscribed flag splits 创建 / 收藏 (iOS AccountStore).
         val summaries = repository.userPlaylists(uid, limit = 1000)
+        // ownPlaylist 只在这种已知自有来源打标: 创建=true,
+        // 收藏=false (同名公开歌单不套我喜欢本机封面)。
         val created = summaries.filter { !it.subscribed }
-            .map { it.toPlaylist() }
+            .map { it.toPlaylist().copy(ownPlaylist = true) }
         val subscribed = summaries.filter { it.subscribed }
-            .map { it.toPlaylist() }
+            .map { it.toPlaylist().copy(ownPlaylist = false) }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.NETEASE,
             created = dedupe(created),
@@ -122,10 +124,14 @@ object MyPlaylists {
         // Created / collected split already classified by the QQ
         // client (上一轮接的收藏接口）; reuse it read-only.
         val playlists = qq.userPlaylists()
+        val created = playlists.created.map { it.copy(ownPlaylist = true) }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.QQ,
-            created = dedupe(playlists.created),
-            subscribed = dedupe(playlists.subscribed, exclude = playlists.created),
+            created = dedupe(created),
+            subscribed = dedupe(
+                playlists.subscribed.map { it.copy(ownPlaylist = false) },
+                exclude = created,
+            ),
         )
     }
 
@@ -149,7 +155,10 @@ object MyPlaylists {
         // as FAILED, not as the signed-out hint.
         return PlatformPlaylistsResult(
             platform = MusicPlatform.SODA,
-            created = dedupe(soda.userPlaylists()),
+            // 汽水同步到的都是自有歌单 (含抖音收藏)。
+            created = dedupe(
+                soda.userPlaylists().map { it.copy(ownPlaylist = true) },
+            ),
         )
     }
 
@@ -178,7 +187,10 @@ object MyPlaylists {
         val netease = async {
             runCatching {
                 NeteaseRepository(context).allAccountPlaylists()
-                    .map { it.toPlaylist() }
+                    .map {
+                        it.toPlaylist()
+                            .copy(ownPlaylist = !it.subscribed)
+                    }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 RunLog.warn("my-playlists", "网易云全部账号歌单加载失败", error)
@@ -192,7 +204,10 @@ object MyPlaylists {
                 client.store.slots().flatMap { slot ->
                     runCatching {
                         val result = client.api.userPlaylists(slot.id, slot.cookie)
-                        result.created + result.subscribed
+                        result.created.map { it.copy(ownPlaylist = true) } +
+                            result.subscribed.map {
+                                it.copy(ownPlaylist = false)
+                            }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
                         RunLog.warn(
@@ -212,6 +227,7 @@ object MyPlaylists {
                 client.sessionStore.accounts().flatMap { account ->
                     runCatching {
                         client.userPlaylists(account.cookie)
+                            .map { it.copy(ownPlaylist = true) }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
                         RunLog.warn(

@@ -357,7 +357,8 @@ fun AccountsPage(
         // 插件平台 (iOS PlatformAccountsView last section).
         item { PageSectionHeader(t("插件平台")) }
         item {
-            val plugins = pluginManager?.plugins?.value.orEmpty()
+            // Bundled sources are direct built-ins, not plugin platforms.
+            val plugins = pluginManager?.visiblePlugins.orEmpty()
             PageCard {
                 if (plugins.isEmpty()) {
                     Column(

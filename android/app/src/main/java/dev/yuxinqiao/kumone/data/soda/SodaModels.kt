@@ -183,10 +183,41 @@ object SodaTrackMeta {
     private const val MAX_ENTRIES = 4096
     private val byTrackId = ConcurrentHashMap<String, Meta>()
 
+    /**
+     * Merge, never overwrite (QQMusicApi.remember 同款）: a later
+     * parse that lacks album/artist ids (e.g. the roaming car
+     * shape registers media type only) must not wipe the ids an
+     * earlier richer parse already recorded — 查看专辑 / 查看歌手
+     * and the album-page exact-id filter read them back. A
+     * default "track" media type likewise never replaces a real
+     * non-track type (Douyin originals/clips); an explicit
+     * non-track type still wins.
+     */
     fun register(trackId: String, meta: Meta) {
         if (trackId.isEmpty()) return
-        if (byTrackId.size >= MAX_ENTRIES) byTrackId.clear()
-        byTrackId[trackId] = meta
+        if (byTrackId.size >= MAX_ENTRIES &&
+            !byTrackId.containsKey(trackId)
+        ) {
+            byTrackId.clear()
+        }
+        byTrackId.compute(trackId) { _, old ->
+            if (old == null) {
+                meta
+            } else {
+                Meta(
+                    mediaType = if (meta.mediaType == "track" &&
+                        old.mediaType != "track"
+                    ) {
+                        old.mediaType
+                    } else {
+                        meta.mediaType
+                    },
+                    albumId = meta.albumId?.takeIf { it.isNotBlank() }
+                        ?: old.albumId,
+                    artistIds = meta.artistIds.ifEmpty { old.artistIds },
+                )
+            }
+        }
     }
 
     fun of(trackId: String): Meta = byTrackId[trackId] ?: Meta()

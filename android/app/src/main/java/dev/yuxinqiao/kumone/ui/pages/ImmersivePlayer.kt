@@ -2,6 +2,7 @@ package dev.yuxinqiao.kumone.ui.pages
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
@@ -44,6 +45,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -66,6 +69,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -78,10 +82,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.yuxinqiao.kumone.data.AppSettings
@@ -92,19 +98,22 @@ import dev.yuxinqiao.kumone.data.userFacingMessage
 import dev.yuxinqiao.kumone.ui.t
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.NowPlayingMode
-import dev.yuxinqiao.kumone.data.Playlist
 import dev.yuxinqiao.kumone.data.Track
 import dev.yuxinqiao.kumone.data.netease.NeteaseTrackJson
 import dev.yuxinqiao.kumone.data.netease.NeteaseWebClient
+import dev.yuxinqiao.kumone.data.qq.QQArtist
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.qq.QQSearchCategory
+import dev.yuxinqiao.kumone.data.soda.SodaArtist
 import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
+import dev.yuxinqiao.kumone.data.soda.SodaSearchCategory
 import dev.yuxinqiao.kumone.data.soda.SodaTrackMeta
 import dev.yuxinqiao.kumone.playback.PlayerEngine
 import dev.yuxinqiao.kumone.ui.PinelyColors
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
+import dev.yuxinqiao.kumone.ui.TrackSearchMatcher
 import dev.yuxinqiao.kumone.ui.normalizeCoverUrl
 import dev.yuxinqiao.kumone.ui.formatDuration
 import java.net.HttpURLConnection
@@ -163,7 +172,12 @@ import kotlinx.coroutines.withContext
  * 点击封面打开专辑（[AppSettings.openAlbumOnArtworkClick]）：开时四种
  * 模式点封面/唱片都进专辑页（[onOpenAlbum] 给了走外部导航，没给走页内
  * 专辑浮层，无专辑信息时人话提示），关时恢复各模式原封面行为（沉浸/黑胶/
- * 简洁切歌词、经典无动作）。音源匹配中状态读 [PlayerEngine]（切源/灰歌
+ * 简洁切歌词、经典无动作）。歌名下的歌手/专辑名是真入口（iOS
+ * NowPlayingTrackDestinationLinks「歌手 — 专辑」）：专辑名不受封面
+ * 开关管、点开同一专辑页；歌手名逐个可点（[onOpenArtist] 给了走外部
+ * 导航，没给走页内歌手浮层，三平台全歌按服务端顺序）。专辑浮层内
+ * 可搜歌（原文/拼音首字母/全拼，iOS TrackSearchMatcher 口径）。
+ * 音源匹配中状态读 [PlayerEngine]（切源/灰歌
  * 试音源），顶部胶囊 + 播放键转圈；本页歌词同步喂给引擎做锁屏歌词。
  */
 @Composable
@@ -187,6 +201,8 @@ fun ImmersivePlayerScreen(
     onOpenRoam: () -> Unit,
     onVolume: () -> Unit,
     onOpenAlbum: ((Track) -> Unit)? = null,
+    // 歌手入口：(当前曲, 第几个歌手, 歌手名)。没给走页内歌手浮层。
+    onOpenArtist: ((Track, Int, String) -> Unit)? = null,
     message: ((String) -> Unit)? = null,
     isResolving: Boolean? = null,
     resolvingSourceName: String? = null,
@@ -206,6 +222,14 @@ fun ImmersivePlayerScreen(
     var albumData by remember { mutableStateOf<AlbumPageData?>(null) }
     var albumLoading by remember { mutableStateOf(false) }
     var albumError by remember { mutableStateOf<String?>(null) }
+    // 歌手浮层 (artist name tap)；target = (第几个歌手, 歌手名)，
+    // 连同打开时的曲目一起记，切歌不串页。
+    var artistTarget by remember {
+        mutableStateOf<Triple<Track, Int, String>?>(null)
+    }
+    var artistData by remember { mutableStateOf<ArtistPageData?>(null) }
+    var artistLoading by remember { mutableStateOf(false) }
+    var artistError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -240,6 +264,33 @@ fun ImmersivePlayerScreen(
         }
         albumLoading = false
     }
+    LaunchedEffect(artistTarget) {
+        val target = artistTarget ?: return@LaunchedEffect
+        artistLoading = true
+        artistError = null
+        artistData = null
+        try {
+            artistData = loadArtistPage(
+                context, target.first, target.second, target.third,
+            )
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            artistLoading = false
+            throw error
+        } catch (error: Exception) {
+            artistError = userFacingMessage(
+                error, t("歌手暂时打不开，请稍后再试"),
+            )
+        }
+        artistLoading = false
+    }
+    // 浮层开着时返回键先关浮层，不关播放页。
+    BackHandler(enabled = showAlbum || artistTarget != null) {
+        if (artistTarget != null) {
+            artistTarget = null
+        } else {
+            showAlbum = false
+        }
+    }
 
     fun showPrompt(text: String) {
         if (message != null) message(text) else prompt = text
@@ -260,6 +311,27 @@ fun ImmersivePlayerScreen(
             albumError = null
         }
         showAlbum = true
+    }
+
+    fun openArtist(index: Int, name: String) {
+        if (name.isBlank()) {
+            showPrompt(t("这首歌没有歌手信息"))
+            return
+        }
+        if (onOpenArtist != null) {
+            onOpenArtist(track, index, name)
+            return
+        }
+        artistTarget = Triple(track, index, name)
+    }
+
+    fun playOverlayTracks(tracks: List<Track>, index: Int) {
+        val active = PlayerEngine.activeInstance
+        if (active == null) {
+            showPrompt(t("播放服务连接中，请稍后再试"))
+        } else {
+            scope.launch { active.playQueue(tracks, index) }
+        }
     }
 
     // Cover click: 设置 → 点击封面打开专辑 on = album page in all four
@@ -322,6 +394,9 @@ fun ImmersivePlayerScreen(
             onVolume()
         },
         onArtworkClick = artworkClick,
+        onOpenArtist = ::openArtist,
+        // 专辑名入口不受「点击封面打开专辑」开关管（iOS 同）。
+        onOpenAlbumName = ::openAlbum,
     )
     val state = PlayerUiState(
         track = track,
@@ -464,7 +539,7 @@ fun ImmersivePlayerScreen(
             }
         }
 
-        // 专辑页浮层（点击封面打开专辑）。
+        // 专辑页浮层（点击封面/专辑名打开专辑）。
         if (showAlbum) {
             AlbumOverlay(
                 albumTrack = albumTrack ?: track,
@@ -473,14 +548,20 @@ fun ImmersivePlayerScreen(
                 error = albumError,
                 currentKey = track.key,
                 onClose = { showAlbum = false },
-                onPlayTrack = { tracks, index ->
-                    val active = PlayerEngine.activeInstance
-                    if (active == null) {
-                        showPrompt(t("播放服务连接中，请稍后再试"))
-                    } else {
-                        scope.launch { active.playQueue(tracks, index) }
-                    }
-                },
+                onPlayTrack = ::playOverlayTracks,
+            )
+        }
+
+        // 歌手页浮层（点歌手名；协调者给了 onOpenArtist 时不走这里）。
+        artistTarget?.let { target ->
+            ArtistOverlay(
+                artistName = target.third,
+                data = artistData,
+                loading = artistLoading,
+                error = artistError,
+                currentKey = track.key,
+                onClose = { artistTarget = null },
+                onPlayTrack = ::playOverlayTracks,
             )
         }
     }
@@ -498,6 +579,8 @@ private class PlayerCallbacks(
     val onOpenRoam: () -> Unit,
     val onVolume: () -> Unit,
     val onArtworkClick: () -> Unit,
+    val onOpenArtist: (Int, String) -> Unit,
+    val onOpenAlbumName: () -> Unit,
 )
 
 private class PlayerUiState(
@@ -758,15 +841,12 @@ private fun ClassicLayout(
                             modifier = Modifier.padding(horizontal = 24.dp),
                         )
                         Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = state.track.artists.ifBlank {
-                                state.track.platform.displayName
-                            },
+                        TrackDestinationLinks(
+                            state = state,
+                            callbacks = callbacks,
                             fontSize = 13.5.sp,
                             color = Color.White.copy(alpha = 0.65f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
+                            centered = true,
                             modifier = Modifier.padding(horizontal = 24.dp),
                         )
                         MiniLyrics(
@@ -879,15 +959,12 @@ private fun MinimalLayout(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = state.track.artists.ifBlank {
-                                state.track.platform.displayName
-                            },
+                        TrackDestinationLinks(
+                            state = state,
+                            callbacks = callbacks,
                             fontSize = 13.sp,
                             color = Color.White.copy(alpha = 0.62f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
+                            centered = true,
                         )
                     }
                 }
@@ -942,14 +1019,12 @@ private fun MinimalLayout(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = state.track.artists.ifBlank {
-                                state.track.platform.displayName
-                            },
+                        TrackDestinationLinks(
+                            state = state,
+                            callbacks = callbacks,
                             fontSize = 13.sp,
                             color = Color.White.copy(alpha = 0.62f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            centered = false,
                         )
                     }
                     HeartButton(state = state, callbacks = callbacks)
@@ -1163,15 +1238,12 @@ private fun LandscapeLayout(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = state.track.artists.ifBlank {
-                                state.track.platform.displayName
-                            },
+                        TrackDestinationLinks(
+                            state = state,
+                            callbacks = callbacks,
                             fontSize = 13.5.sp,
                             color = Color.White.copy(alpha = 0.65f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
+                            centered = true,
                         )
                     }
                     Spacer(Modifier.height(14.dp))
@@ -1444,16 +1516,117 @@ private fun CompactTrackHeader(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            Text(
-                text = state.track.artists.ifBlank { state.track.platform.displayName },
+            TrackDestinationLinks(
+                state = state,
+                callbacks = callbacks,
                 fontSize = 15.sp,
                 color = Color.White.copy(alpha = 0.62f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                centered = false,
             )
         }
         HeartButton(state = state, callbacks = callbacks)
         MoreButton(callbacks = callbacks)
+    }
+}
+
+/**
+ * 歌手 — 专辑入口行（iOS NowPlayingTrackDestinationLinks）：歌手逐个
+ * 可点进对应平台歌手主页，专辑名可点进对应平台这张专辑（不受
+ * 「点击封面打开专辑」开关管）。共享 [Track] 只带拼好的歌手串，
+ * 按 " / " 拆，序号与各平台 meta 里的歌手 id 列表对齐（QQ
+ * artistMids / 汽水 artistIds / 网易云歌曲详情 ar 数组）。
+ * 没歌手名时退回平台名纯文本；没专辑名就不显示专辑段，不造假入口。
+ */
+@Composable
+private fun TrackDestinationLinks(
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    fontSize: TextUnit,
+    color: Color,
+    centered: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val artists = state.track.artists.split(" / ")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+    val album = state.track.album.trim()
+    Row(
+        modifier = modifier,
+        horizontalArrangement = if (centered) {
+            Arrangement.Center
+        } else {
+            Arrangement.Start
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (artists.isEmpty()) {
+            Text(
+                text = state.track.platform.displayName,
+                fontSize = fontSize,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            artists.forEachIndexed { index, name ->
+                if (index > 0) {
+                    Text(
+                        text = " / ",
+                        fontSize = fontSize,
+                        color = color,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = name,
+                    fontSize = fontSize,
+                    color = color,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .clickable(
+                            interactionSource = remember {
+                                MutableInteractionSource()
+                            },
+                            indication = null,
+                        ) { callbacks.onOpenArtist(index, name) }
+                        .padding(vertical = 3.dp)
+                        .semantics {
+                            contentDescription = "打开歌手：$name"
+                        },
+                )
+            }
+        }
+        if (album.isNotEmpty()) {
+            if (artists.isNotEmpty()) {
+                Text(
+                    text = " — ",
+                    fontSize = fontSize,
+                    color = color,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = album,
+                fontSize = fontSize,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clickable(
+                        interactionSource = remember {
+                            MutableInteractionSource()
+                        },
+                        indication = null,
+                    ) { callbacks.onOpenAlbumName() }
+                    .padding(vertical = 3.dp)
+                    .semantics {
+                        contentDescription = "打开专辑：$album"
+                    },
+            )
+        }
     }
 }
 
@@ -2681,12 +2854,19 @@ private data class AlbumPageData(
 )
 
 /**
- * Album tracks from the track's own platform. NetEase needs the album id
- * first (the shared [Track] model carries only the album name): song
- * detail → `al.id` → `/v1/album/<id>` (iOS `NeteaseAPI.album`). QQ uses
- * the cached albumMid (completed via song detail, then album search).
- * Soda has no unsigned album-detail endpoint; its client searches the
- * album title and keeps rows actually on it. Throws with a plain
+ * Album tracks from the track's own platform (iOS
+ * `nowPlayingAlbumDestination` / `albumPlaylistRef`): the album page
+ * is this artist's album on the track's own platform, never a
+ * same-name album by someone else. NetEase needs the album id first
+ * (the shared [Track] model carries only the album name): song
+ * detail → `al.id` → `/v1/album/<id>` (iOS `NeteaseAPI.album`). QQ
+ * needs the album mid (cached, completed via song detail); with no
+ * mid there is no album entry at all — never guess by album-name
+ * search. Soda has no unsigned album-detail endpoint, so the page
+ * is assembled from album-title search preferring the exact
+ * albumID, then album name + this artist, then album name alone
+ * (iOS `AggregatePlatformService.playlistDetail`); unrelated search
+ * rows are never passed off as the album. Throws with a plain
  * sentence when the album cannot be opened.
  */
 private suspend fun loadAlbumPage(
@@ -2729,15 +2909,11 @@ private suspend fun loadAlbumPage(
             val client = QQPlatformClientImpl(context)
             var albumMid = client.api.meta(track.id)?.albumMid
             if (albumMid.isNullOrBlank()) {
+                // 补齐真 albumMid（进程重建后 meta 缓存是空的）；
+                // 补不到就明说没有专辑信息，不按专辑名搜一张同名
+                // 专辑冒充（可能是别的歌手的）。
                 runCatching { client.api.songDetail(track.id) }
                 albumMid = client.api.meta(track.id)?.albumMid
-            }
-            if (albumMid.isNullOrBlank() && track.album.isNotBlank()) {
-                albumMid = runCatching {
-                    client.searchCategory(track.album, QQSearchCategory.ALBUMS).albums
-                        .firstOrNull { it.name == track.album }
-                        ?.id?.removePrefix("album:")
-                }.getOrNull()
             }
             val mid = albumMid?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("这首歌没有专辑信息")
@@ -2754,19 +2930,45 @@ private suspend fun loadAlbumPage(
         MusicPlatform.SODA -> {
             val client = SodaPlatformClientImpl(context)
             val albumId = SodaTrackMeta.of(track.id).albumId
-            val playlist = Playlist(
-                id = albumId?.let { "album:$it" } ?: "album:search",
-                platform = MusicPlatform.SODA,
-                name = track.album,
-                coverUrl = track.coverUrl,
-            )
-            val (summary, tracks) = client.playlistDetail(playlist)
+                ?.takeIf { it.isNotBlank() }
+            // 汽水无未签名专辑详情接口：搜专辑名拼页，优先
+            // albumID 精确命中，其次专辑名+本歌手，再其次专辑名
+            // （iOS 同口径）；三档都空就明说打不开，不拿搜索结果
+            // 整包冒充专辑。数据层 playlistDetail/albumTracks 只按
+            // 专辑名过滤还会回退整包搜索结果，故这里不走它。
+            val rows = client.searchAll(track.album).tracks
+            val byId = if (albumId == null) {
+                emptyList()
+            } else {
+                rows.filter {
+                    SodaTrackMeta.of(it.id).albumId == albumId
+                }
+            }
+            val wantedArtists = track.artists.split(" / ")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val byAlbumAndArtist = rows.filter { row ->
+                row.album == track.album && wantedArtists.isNotEmpty() &&
+                    row.artists.split(" / ")
+                        .map { it.trim().lowercase() }
+                        .any { it in wantedArtists }
+            }
+            val byAlbum = rows.filter { it.album == track.album }
+            val picked = byId.ifEmpty { byAlbumAndArtist }
+                .ifEmpty { byAlbum }
+            val seen = HashSet<String>()
+            val tracks = picked.filter { row ->
+                seen.add(
+                    row.id + "|" + SodaTrackMeta.mediaTypeOf(row.id),
+                )
+            }
             if (tracks.isEmpty()) {
                 throw IllegalStateException("专辑暂时打不开，请稍后再试")
             }
             AlbumPageData(
-                name = summary.name.ifBlank { track.album },
-                coverUrl = summary.coverUrl ?: track.coverUrl,
+                name = track.album,
+                coverUrl = track.coverUrl,
                 tracks = tracks,
             )
         }
@@ -2783,8 +2985,31 @@ private fun AlbumOverlay(
     onClose: () -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
 ) {
+    // 专辑内搜索（iOS AlbumDetailView 在专辑内查找）：原文 +
+    // 拼音首字母 + 全拼；搜索开着时不进横屏封面流（iOS 同），
+    // 专辑头收起，点歌按过滤后的列表播（序号仍是专辑内原序）。
+    var showSearch by remember(albumTrack.key) { mutableStateOf(false) }
+    var filter by remember(albumTrack.key) { mutableStateOf("") }
+    val isFiltering = showSearch && filter.isNotBlank()
+    val shownTracks: List<Pair<Int, Track>> = when {
+        data == null -> emptyList()
+        !isFiltering -> data.tracks.withIndex()
+            .map { it.index to it.value }
+        else -> data.tracks.withIndex()
+            .filter { (_, item) ->
+                TrackSearchMatcher.matches(
+                    query = filter,
+                    fields = listOf(
+                        item.title,
+                        item.artists,
+                        item.album.ifBlank { data.name },
+                    ),
+                )
+            }
+            .map { it.index to it.value }
+    }
     // 专辑里横屏封面流（播放页本就无底栏/迷你条）。
-    if (data != null && LandscapeTrackCoverFlow(
+    if (data != null && !showSearch && LandscapeTrackCoverFlow(
             data.name, data.tracks, onPlayTrack, onClose,
         )
     ) return
@@ -2816,7 +3041,11 @@ private fun AlbumOverlay(
                 )
             }
             Text(
-                text = data?.name ?: albumTrack.album,
+                text = if (showSearch) {
+                    t("搜索专辑内歌曲")
+                } else {
+                    data?.name ?: albumTrack.album
+                },
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
@@ -2824,6 +3053,24 @@ private fun AlbumOverlay(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (data != null && data.tracks.isNotEmpty() && !showSearch) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable { showSearch = true }
+                        .semantics {
+                            contentDescription = t("在专辑内查找")
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PinelyIcon(
+                        glyph = PinelyGlyph.Search,
+                        color = Color.White.copy(alpha = 0.9f),
+                        size = 20.dp,
+                    )
+                }
+            }
         }
         when {
             loading -> Box(
@@ -2858,7 +3105,90 @@ private fun AlbumOverlay(
                     .weight(1f),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                item {
+                if (showSearch) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AlbumSearchField(
+                                    value = filter,
+                                    onValueChange = { filter = it },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = t("取消"),
+                                    fontSize = 15.sp,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clickable {
+                                            filter = ""
+                                            showSearch = false
+                                        }
+                                        .padding(
+                                            horizontal = 10.dp,
+                                            vertical = 8.dp,
+                                        )
+                                        .semantics {
+                                            contentDescription = t("取消")
+                                        },
+                                )
+                            }
+                            if (isFiltering) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = t(
+                                        "找到 %lld 首匹配歌曲",
+                                        shownTracks.size,
+                                    ),
+                                    fontSize = 13.sp,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    modifier = Modifier.padding(
+                                        horizontal = 4.dp,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    if (isFiltering && shownTracks.isEmpty()) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        horizontal = 32.dp,
+                                        vertical = 48.dp,
+                                    ),
+                                horizontalAlignment =
+                                    Alignment.CenterHorizontally,
+                            ) {
+                                PinelyIcon(
+                                    glyph = PinelyGlyph.Search,
+                                    color = Color.White.copy(alpha = 0.4f),
+                                    size = 34.dp,
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    text = t("没有匹配的歌曲"),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = t("试试其他歌名、歌手或专辑"),
+                                    fontSize = 13.sp,
+                                    color = Color.White.copy(alpha = 0.5f),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2894,16 +3224,25 @@ private fun AlbumOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    }
                 }
                 itemsIndexed(
-                    data.tracks,
-                    key = { index, item -> "album-$index-${item.key}" },
-                ) { index, item ->
+                    shownTracks,
+                    key = { _, pair ->
+                        "album-${pair.first}-${pair.second.key}"
+                    },
+                ) { shownIndex, pair ->
+                    val (index, item) = pair
                     val isCurrent = item.key == currentKey
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onPlayTrack(data.tracks, index) }
+                            .clickable {
+                                onPlayTrack(
+                                    shownTracks.map { it.second },
+                                    shownIndex,
+                                )
+                            }
                             .padding(horizontal = 24.dp, vertical = 11.dp)
                             .semantics {
                                 contentDescription =
@@ -2955,6 +3294,506 @@ private fun AlbumOverlay(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                        if (item.durationMs > 0) {
+                            Text(
+                                text = formatDuration(item.durationMs),
+                                fontSize = 12.5.sp,
+                                color = Color.White.copy(alpha = 0.45f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 专辑内搜索框（样式照歌单内搜索的胶囊框，浮层深底版）。 */
+@Composable
+private fun AlbumSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.White.copy(alpha = 0.09f))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PinelyIcon(
+            glyph = PinelyGlyph.Search,
+            color = Color.White.copy(alpha = 0.55f),
+            size = 16.dp,
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(modifier = Modifier.weight(1f)) {
+            if (value.isEmpty()) {
+                Text(
+                    text = t("搜索专辑内歌曲"),
+                    fontSize = 15.sp,
+                    color = Color.White.copy(alpha = 0.45f),
+                    maxLines = 1,
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(
+                    color = Color.White,
+                    fontSize = 15.sp,
+                ),
+                cursorBrush = SolidColor(Color.White),
+                keyboardOptions = KeyboardOptions(
+                    imeAction = ImeAction.Search,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { onValueChange("") }
+                    .padding(4.dp)
+                    .semantics { contentDescription = t("清空搜索") },
+            ) {
+                PinelyIcon(
+                    glyph = PinelyGlyph.Close,
+                    color = Color.White.copy(alpha = 0.55f),
+                    size = 14.dp,
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 歌手页浮层（点歌手名；协调者给了 onOpenArtist 时走外部导航，
+// 没给时播放页内打开这一页。样式照 iOS 歌手主页：QQ/汽水改网易云
+// 样式——100 圆头像 + 名字 + 首歌曲/张专辑 + 播放热门 + 热门单曲）
+// ---------------------------------------------------------------------------
+
+private data class ArtistPageData(
+    val name: String,
+    val avatarUrl: String?,
+    val subtitle: String,
+    val tracks: List<Track>,
+)
+
+/**
+ * Artist tracks from the track's own platform, all of them in the
+ * server's order (never re-sorted locally, dedupe keeps first
+ * occurrence) — iOS `ArtistDetailView.load` /
+ * `AggregatePlatformService.artistTracks`:
+ * - 网易云：歌曲详情 ar[序号] 拿歌手 id → `/v1/artist/<id>` 头部
+ *   与热门头，再 `/v1/artist/songs` order=hot 分页拿全（后页失败
+ *   保留已拿到的）。
+ * - QQ：meta artistMids[序号]（缺了先歌曲详情补齐），全歌走
+ *   数据层 artistTracks（按歌手名搜索分页到枯竭、mid 精确匹配）。
+ * - 汽水：meta artistIds[序号]，全歌走数据层 artistTracks
+ *   （搜索头热门序 + 逐张专辑展开，只留真属该歌手的行）。
+ * 身份 id 拿不到就明说没有歌手信息，不按名字猜一个同名歌手。
+ */
+private suspend fun loadArtistPage(
+    context: android.content.Context,
+    track: Track,
+    artistIndex: Int,
+    artistName: String,
+): ArtistPageData = withContext(Dispatchers.IO) {
+    when (track.platform) {
+        MusicPlatform.NETEASE -> {
+            val songId = track.id.toLongOrNull()
+                ?: throw IllegalStateException("这首歌没有歌手信息")
+            val web = NeteaseWebClient(context)
+            val detail = web.weapi(
+                "/v3/song/detail",
+                mapOf("c" to "[{\"id\":$songId}]"),
+            )
+            val song = detail.optJSONArray("songs")?.optJSONObject(0)
+            val artists = song?.optJSONArray("ar")
+                ?: song?.optJSONArray("artists")
+            val artistObj = artists?.optJSONObject(artistIndex)
+            val artistId = artistObj?.optLong("id", 0L) ?: 0L
+            if (artistId <= 0L) {
+                throw IllegalStateException("这首歌没有歌手信息")
+            }
+            val response = web.weapi("/v1/artist/$artistId")
+            val artist = response.optJSONObject("artist")
+            val hot = NeteaseTrackJson.parseArray(
+                response.optJSONArray("hotSongs"),
+            )
+            // 全歌：hot 序分页续拿，后页失败保留已拿到的（iOS 同）。
+            val all = mutableListOf<Track>()
+            val seen = HashSet<String>()
+            var offset = 0
+            for (page in 0 until 100) {
+                val pageResponse = try {
+                    web.weapi(
+                        "/v1/artist/songs",
+                        mapOf(
+                            "id" to artistId,
+                            "private_cloud" to true,
+                            "work_type" to 1,
+                            "order" to "hot",
+                            "offset" to offset,
+                            "limit" to 50,
+                            "total" to true,
+                        ),
+                    )
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (page == 0 && hot.isEmpty()) throw error
+                    break
+                }
+                val songs = NeteaseTrackJson.parseArray(
+                    pageResponse.optJSONArray("songs"),
+                )
+                if (songs.isEmpty()) break
+                for (item in songs) {
+                    if (seen.add(item.id)) all += item
+                }
+                offset += songs.size
+                if (!pageResponse.optBoolean("more", true)) break
+                val total = pageResponse.optLong("total", 0L)
+                if (total > 0 && offset >= total) break
+            }
+            val tracks = if (all.size > hot.size) all else hot
+            if (tracks.isEmpty()) {
+                throw IllegalStateException("没有找到这个歌手的歌曲")
+            }
+            val alias = artist?.optJSONArray("alias")
+                ?.let { array ->
+                    (0 until array.length())
+                        .map { array.optString(it) }
+                        .filter { it.isNotBlank() }
+                }
+                .orEmpty()
+            val counts = listOfNotNull(
+                artist?.optLong("musicSize", 0L)
+                    ?.takeIf { it > 0 }?.let { "$it 首歌曲" },
+                artist?.optLong("albumSize", 0L)
+                    ?.takeIf { it > 0 }?.let { "$it 张专辑" },
+            )
+            ArtistPageData(
+                name = artist?.optString("name")
+                    ?.takeIf { it.isNotBlank() } ?: artistName,
+                avatarUrl = artist?.optString("picUrl")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: artist?.optString("img1v1Url")
+                        ?.takeIf { it.isNotBlank() },
+                subtitle = (alias + counts).joinToString(" · ")
+                    .ifBlank { track.platform.displayName },
+                tracks = tracks,
+            )
+        }
+        MusicPlatform.QQ -> {
+            val client = QQPlatformClientImpl(context)
+            var artistMid = client.api.meta(track.id)
+                ?.artistMids?.getOrNull(artistIndex)
+            if (artistMid.isNullOrBlank()) {
+                runCatching { client.api.songDetail(track.id) }
+                artistMid = client.api.meta(track.id)
+                    ?.artistMids?.getOrNull(artistIndex)
+            }
+            val mid = artistMid?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("这首歌没有歌手信息")
+            // 头部计数/头像尽力而为（歌手搜索按 mid 对上才用）。
+            val info = runCatching {
+                client.searchCategory(
+                    artistName, QQSearchCategory.ARTISTS,
+                ).artists.firstOrNull { it.mid == mid }
+            }.getOrNull()
+            // 全歌分页在数据层 (QQMusicApi.artistTracks: 50/页
+            // 搜到枯竭、mid 精确匹配、服务端序去重)。
+            val tracks = client.artistTracks(
+                QQArtist(
+                    mid = mid,
+                    name = artistName,
+                    avatarUrl = info?.avatarUrl,
+                    trackCount = info?.trackCount,
+                    albumCount = info?.albumCount,
+                ),
+            )
+            if (tracks.isEmpty()) {
+                throw IllegalStateException("没有找到这个歌手的歌曲")
+            }
+            val counts = listOfNotNull(
+                info?.trackCount?.takeIf { it > 0 }
+                    ?.let { "$it 首歌曲" },
+                info?.albumCount?.takeIf { it > 0 }
+                    ?.let { "$it 张专辑" },
+            )
+            ArtistPageData(
+                name = artistName,
+                avatarUrl = info?.avatarUrl
+                    ?: "https://y.gtimg.cn/music/photo_new/" +
+                    "T001R300x300M000$mid.jpg",
+                subtitle = counts.joinToString(" · ")
+                    .ifBlank { track.platform.displayName },
+                tracks = tracks,
+            )
+        }
+        MusicPlatform.SODA -> {
+            val client = SodaPlatformClientImpl(context)
+            val artistId = SodaTrackMeta.of(track.id).artistIds
+                .getOrNull(artistIndex)?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("这首歌没有歌手信息")
+            // 头部计数/头像尽力而为（歌手搜索按 id 对上才用）。
+            val info = runCatching {
+                client.searchCategory(
+                    artistName, SodaSearchCategory.ARTISTS,
+                ).artists.firstOrNull { it.id == artistId }
+            }.getOrNull()
+            // 全歌在数据层 (SodaPlatformClientImpl.artistTracks:
+            // 搜索头热门序 + 逐张专辑展开、只留真属该歌手的行)。
+            val tracks = client.artistTracks(
+                SodaArtist(
+                    id = artistId,
+                    name = artistName,
+                    avatarUrl = info?.avatarUrl,
+                    trackCount = info?.trackCount,
+                    albumCount = info?.albumCount,
+                ),
+            )
+            if (tracks.isEmpty()) {
+                throw IllegalStateException("没有找到这个歌手的歌曲")
+            }
+            val counts = listOfNotNull(
+                info?.trackCount?.takeIf { it > 0 }
+                    ?.let { "$it 首歌曲" },
+                info?.albumCount?.takeIf { it > 0 }
+                    ?.let { "$it 张专辑" },
+            )
+            ArtistPageData(
+                name = artistName,
+                avatarUrl = info?.avatarUrl,
+                subtitle = counts.joinToString(" · ")
+                    .ifBlank { track.platform.displayName },
+                tracks = tracks,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArtistOverlay(
+    artistName: String,
+    data: ArtistPageData?,
+    loading: Boolean,
+    error: String?,
+    currentKey: String,
+    onClose: () -> Unit,
+    onPlayTrack: (List<Track>, Int) -> Unit,
+) {
+    // 歌手里横屏封面流（iOS 歌手主页横屏同；播放页本就无底栏）。
+    if (data != null && LandscapeTrackCoverFlow(
+            data.name, data.tracks, onPlayTrack, onClose,
+        )
+    ) return
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF101014))
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose)
+                    .semantics { contentDescription = t("返回播放页") },
+                contentAlignment = Alignment.Center,
+            ) {
+                PinelyIcon(
+                    glyph = PinelyGlyph.ChevronLeft,
+                    color = Color.White.copy(alpha = 0.9f),
+                    size = 22.dp,
+                )
+            }
+            // iOS 歌手页导航栏不重复大标题，名字只在头部出现。
+            Spacer(Modifier.weight(1f))
+        }
+        when {
+            loading && data == null -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(30.dp),
+                    strokeWidth = 3.dp,
+                    color = Color.White.copy(alpha = 0.85f),
+                )
+            }
+            error != null || data == null -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = error ?: t("歌手暂时打不开，请稍后再试"),
+                    fontSize = 15.sp,
+                    color = Color.White.copy(alpha = 0.7f),
+                    textAlign = TextAlign.Center,
+                )
+            }
+            else -> LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RemoteCover(
+                                url = data.avatarUrl,
+                                modifier = Modifier.size(100.dp),
+                                cornerRadius = 50.dp,
+                                shadowElevation = 10.dp,
+                            )
+                            Spacer(Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = data.name.ifBlank { artistName },
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    text = data.subtitle,
+                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White)
+                                .clickable {
+                                    if (data.tracks.isNotEmpty()) {
+                                        onPlayTrack(data.tracks, 0)
+                                    }
+                                }
+                                .padding(vertical = 9.dp)
+                                .semantics {
+                                    contentDescription = t("播放热门")
+                                },
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.Play,
+                                color = Color.Black,
+                                size = 13.dp,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = t("播放热门"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.Black,
+                            )
+                        }
+                    }
+                }
+                if (data.tracks.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = t("热门单曲"),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = 8.dp,
+                            ),
+                        )
+                    }
+                }
+                itemsIndexed(
+                    data.tracks,
+                    key = { index, item -> "artist-$index-${item.key}" },
+                ) { index, item ->
+                    val isCurrent = item.key == currentKey
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPlayTrack(data.tracks, index) }
+                            .padding(horizontal = 16.dp, vertical = 7.dp)
+                            .semantics {
+                                contentDescription =
+                                    "播放${item.title.ifBlank { "未知歌曲" }}"
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RemoteCover(
+                            url = item.coverUrl,
+                            modifier = Modifier.size(44.dp),
+                            cornerRadius = 8.dp,
+                            shadowElevation = 0.dp,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title.ifBlank { t("未知歌曲") },
+                                fontSize = 15.sp,
+                                fontWeight = if (isCurrent) {
+                                    FontWeight.Bold
+                                } else {
+                                    FontWeight.Medium
+                                },
+                                color = Color.White.copy(
+                                    alpha = if (item.grey) 0.5f else 1f,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.artists.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = item.artists,
+                                    fontSize = 12.5.sp,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (isCurrent) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.MusicNote,
+                                color = Color.White,
+                                size = 16.dp,
+                            )
+                            Spacer(Modifier.width(8.dp))
                         }
                         if (item.durationMs > 0) {
                             Text(
