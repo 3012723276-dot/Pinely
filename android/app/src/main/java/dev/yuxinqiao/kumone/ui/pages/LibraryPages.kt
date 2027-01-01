@@ -150,6 +150,7 @@ import dev.yuxinqiao.kumone.ui.PinelyColors
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
+import dev.yuxinqiao.kumone.ui.snowLandingSurface
 import dev.yuxinqiao.kumone.ui.SourceBadge
 import dev.yuxinqiao.kumone.ui.TrackSearchMatcher
 import dev.yuxinqiao.kumone.ui.formatDuration
@@ -2446,7 +2447,13 @@ private fun LibCoverFlowCover(
             likedCoverKey = item.likedCoverKey,
             fallbackUrl = item.coverUrl,
             coverData = item.coverData,
-            modifier = Modifier.size(coverSize),
+            // 封面顶边积雪，只居中那张接 (iOS CoverFlowView
+            // snowLandingSurface(enabled: abs(distance) < 0.5)).
+            modifier = Modifier
+                .size(coverSize)
+                .snowLandingSurface(
+                    enabled = kotlin.math.abs(distance) < 0.5f,
+                ),
             cornerRadius = 14.dp,
             shadowElevation = 10.dp,
         )

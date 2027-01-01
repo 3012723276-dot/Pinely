@@ -61,7 +61,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -269,6 +271,122 @@ private fun systemDefaultLanguage(): AppLanguage {
 // Main settings list (iOS SettingsView order)
 // ---------------------------------------------------------------------------
 
+/**
+ * iOS PercentSliderRow (SettingsView): title + percent value on one
+ * line (long-press either to edit the number in a dialog, clamped to
+ * the range), slider 50%–200% in 1% steps, range ends underneath.
+ * Used by all four winter snowfall sliders, same as iOS.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SnowfallPercentSliderRow(
+    title: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+) {
+    var editing by remember { mutableStateOf(false) }
+    var editText by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.padding(
+            start = 14.dp, end = 14.dp, top = 6.dp, bottom = 9.dp,
+        ),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = {
+                        editText = "${Math.round(value * 100)}"
+                        editing = true
+                    },
+                ),
+        ) {
+            Text(
+                text = title,
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "${Math.round(value * 100)}%",
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = { onValueChange(it) },
+            valueRange = AppSettings.SNOWFALL_MIN..AppSettings.SNOWFALL_MAX,
+            // 50%–200% in 1% steps (149 intermediate ticks, iOS step 0.01).
+            steps = 149,
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.onSurface,
+                activeTrackColor = MaterialTheme.colorScheme.onSurface,
+                inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+            ),
+        )
+        Row {
+            Text(
+                text = "50%",
+                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "200%",
+                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (editing) {
+        AlertDialog(
+            onDismissRequest = { editing = false },
+            title = { Text(title) },
+            text = {
+                Column {
+                    Text(t("输入百分比数值"))
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        placeholder = { Text("50–200") },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                        ),
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        // iOS commitEdit: strip %/spaces, clamp to the
+                        // range, round to whole percent.
+                        val percent = editText.trim()
+                            .replace("%", "")
+                            .toDoubleOrNull()
+                        if (percent != null) {
+                            val clamped = percent.coerceIn(50.0, 200.0)
+                            onValueChange(
+                                (Math.round(clamped) / 100f),
+                            )
+                        }
+                        editing = false
+                    },
+                ) { Text(t("保存")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editing = false }) { Text(t("取消")) }
+            },
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SettingsMainPage(
@@ -339,6 +457,74 @@ private fun SettingsMainPage(
         title = t("设置"),
         onBack = onBack,
     ) {
+        // ---- 冬季下雪 (iOS SettingsView first section, verbatim
+        // captions/order): master switch default on; off collapses
+        // the whole section to just the master switch (cover-flow
+        // switch is forced off in AppSettings), on expands it and
+        // re-enables cover-flow snow by default.
+        item { PageSectionHeader(t("冬季下雪")) }
+        item {
+            PageCard {
+                PageSwitchRow(
+                    title = t("冬季下雪"),
+                    checked = settings.winterSnowfall,
+                    showDivider = settings.winterSnowfall,
+                    onCheckedChange = { settings.updateWinterSnowfall(it) },
+                )
+                if (settings.winterSnowfall) {
+                    InCardCaption(t("冬季特别版：界面持续满屏下雪，营造冬季氛围"))
+                    PageDivider()
+                    PageSwitchRow(
+                        title = t("横屏封面流下雪"),
+                        checked = settings.winterSnowfallCoverFlow,
+                        showDivider = false,
+                        onCheckedChange = {
+                            settings.updateWinterSnowfallCoverFlow(it)
+                        },
+                    )
+                    InCardCaption(t("横屏封面流状态下是否下雪"))
+                    PageDivider()
+                    PageSwitchRow(
+                        title = t("雪花随手机倾斜"),
+                        checked = settings.winterSnowfallTilt,
+                        showDivider = false,
+                        onCheckedChange = { settings.updateWinterSnowfallTilt(it) },
+                    )
+                    InCardCaption(t("手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动"))
+                    // Gravity intensity only while tilt is on (iOS).
+                    if (settings.winterSnowfallTilt) {
+                        PageDivider()
+                        SnowfallPercentSliderRow(
+                            title = t("重力感应强度"),
+                            value = settings.winterSnowfallTiltIntensity,
+                            onValueChange = {
+                                settings.updateWinterSnowfallTiltIntensity(it)
+                            },
+                        )
+                    }
+                    PageDivider()
+                    SnowfallPercentSliderRow(
+                        title = t("雪花大小"),
+                        value = settings.winterSnowfallSize,
+                        onValueChange = { settings.updateWinterSnowfallSize(it) },
+                    )
+                    PageDivider()
+                    SnowfallPercentSliderRow(
+                        title = t("雪花数量"),
+                        value = settings.winterSnowfallCount,
+                        onValueChange = { settings.updateWinterSnowfallCount(it) },
+                    )
+                    PageDivider()
+                    SnowfallPercentSliderRow(
+                        title = t("雪花速度"),
+                        value = settings.winterSnowfallSpeed,
+                        onValueChange = { settings.updateWinterSnowfallSpeed(it) },
+                    )
+                    InCardCaption(t("长按数值可手动编辑"))
+                }
+            }
+        }
+
         // ---- 播放 ----
         item { PageSectionHeader(t("播放")) }
         item {

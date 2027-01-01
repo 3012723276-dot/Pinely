@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
+import dev.yuxinqiao.kumone.ui.snowLandingSurface
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 
 /**
@@ -158,11 +159,17 @@ fun PageCaption(text: String) {
 }
 
 @Composable
-fun PageCard(content: @Composable () -> Unit) {
+fun PageCard(
+    // 冬季积雪：卡片顶边接雪 (iOS snowLandingSurface on grouped
+    // cards). 查看音源首卡关掉——首行拖动排序只飘不积 (iOS).
+    snowLanding: Boolean = true,
+    content: @Composable () -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp)
+            .snowLandingSurface(enabled = snowLanding, fullWidthCard = true)
             .clip(RoundedCornerShape(13.dp))
             .background(MaterialTheme.colorScheme.surface),
     ) {

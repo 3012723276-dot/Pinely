@@ -118,6 +118,68 @@ object I18n {
                     if (sep > 0) map[entry.substring(0, sep)] = entry.substring(sep + 1)
                 }
             }
+            // 冬季下雪 strings (iOS Localizable.strings, verbatim;
+            // added after the generated blobs were packed).
+            map.putAll(
+                when (language) {
+                    AppLanguage.TRADITIONAL_CHINESE -> mapOf(
+                        "冬季下雪" to "冬季下雪",
+                        "横屏封面流下雪" to "橫屏封面流下雪",
+                        "雪花随手机倾斜" to "雪花隨手機傾斜",
+                        "手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动" to
+                            "手機往左偏雪往左飄，往右偏雪往右飄，積雪也會跟著動",
+                        "重力感应强度" to "重力感應強度",
+                        "雪花大小" to "雪花大小",
+                        "雪花数量" to "雪花數量",
+                        "雪花速度" to "雪花速度",
+                        "长按数值可手动编辑" to "長按數值可手動編輯",
+                        "输入百分比数值" to "輸入百分比數值",
+                    )
+                    AppLanguage.ENGLISH -> mapOf(
+                        "冬季下雪" to "Winter Snowfall",
+                        "横屏封面流下雪" to "Snowfall in Landscape Cover Flow",
+                        "雪花随手机倾斜" to "Snow Follows Phone Tilt",
+                        "手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动" to
+                            "Tilt the phone left and snow drifts left, right and it drifts right; settled snow moves too",
+                        "重力感应强度" to "Gravity Sensitivity",
+                        "雪花大小" to "Snowflake Size",
+                        "雪花数量" to "Snowflake Count",
+                        "雪花速度" to "Snowflake Speed",
+                        "长按数值可手动编辑" to
+                            "Long-press the value to edit it manually",
+                        "输入百分比数值" to "Enter a percentage value",
+                    )
+                    AppLanguage.JAPANESE -> mapOf(
+                        "冬季下雪" to "冬の雪",
+                        "横屏封面流下雪" to "横画面カバーフローの雪",
+                        "雪花随手机倾斜" to "雪が端末の傾きに追従",
+                        "手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动" to
+                            "端末を左に傾けると雪も左へ、右に傾けると右へ流れ、積もった雪も動きます",
+                        "重力感应强度" to "重力感応の強さ",
+                        "雪花大小" to "雪の大きさ",
+                        "雪花数量" to "雪の量",
+                        "雪花速度" to "雪の速さ",
+                        "长按数值可手动编辑" to
+                            "数値を長押しすると手動で編集できます",
+                        "输入百分比数值" to "パーセント値を入力してください",
+                    )
+                    AppLanguage.KOREAN -> mapOf(
+                        "冬季下雪" to "겨울 눈",
+                        "横屏封面流下雪" to "가로 커버플로 눈",
+                        "雪花随手机倾斜" to "눈이 휴대폰 기울기를 따라감",
+                        "手机往左偏雪往左飘，往右偏雪往右飘，积雪也会跟着动" to
+                            "휴대폰을 왼쪽으로 기울이면 눈도 왼쪽으로, 오른쪽으로 기울이면 오른쪽으로 날리고 쌓인 눈도 움직입니다",
+                        "重力感应强度" to "중력 감지 강도",
+                        "雪花大小" to "눈송이 크기",
+                        "雪花数量" to "눈송이 수",
+                        "雪花速度" to "눈송이 속도",
+                        "长按数值可手动编辑" to
+                            "값을 길게 누르면 직접 편집할 수 있습니다",
+                        "输入百分比数值" to "퍼센트 값을 입력하세요",
+                    )
+                    AppLanguage.SIMPLIFIED_CHINESE -> emptyMap()
+                },
+            )
             map
         }
 

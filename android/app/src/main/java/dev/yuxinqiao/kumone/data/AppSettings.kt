@@ -162,6 +162,112 @@ class AppSettings(context: Context) {
     var enableAudioCache: Boolean by boolState(KEY_AUDIO_CACHE, true); private set
     var audioCacheAutomatic: Boolean by boolState(KEY_AUDIO_CACHE_AUTO, true); private set
 
+    // 冬季特别版 (iOS SettingsManager winterSnowfall*, verbatim
+    // semantics): master switch default ON; turning it off also turns
+    // the cover-flow switch off and collapses the settings section to
+    // just the master switch; turning it back on re-enables the
+    // cover-flow switch by default (still manually switchable after).
+    var winterSnowfall: Boolean by mutableStateOf(
+        prefs.getBoolean(KEY_WINTER_SNOWFALL, true),
+    ); private set
+    var winterSnowfallCoverFlow: Boolean by mutableStateOf(
+        prefs.getBoolean(KEY_WINTER_SNOWFALL, true) &&
+            prefs.getBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true),
+    ); private set
+    var winterSnowfallTilt: Boolean by boolState(KEY_WINTER_SNOWFALL_TILT, true); private set
+    var winterSnowfallTiltIntensity: Float by mutableStateOf(
+        normalizedSnowfallValue(
+            prefs.getFloat(KEY_WINTER_SNOWFALL_TILT_INTENSITY, 1f),
+        ),
+    ); private set
+    var winterSnowfallSize: Float by mutableStateOf(
+        rebasedSnowfallValue(KEY_WINTER_SNOWFALL_SIZE),
+    ); private set
+    var winterSnowfallCount: Float by mutableStateOf(
+        rebasedSnowfallValue(KEY_WINTER_SNOWFALL_COUNT),
+    ); private set
+    var winterSnowfallSpeed: Float by mutableStateOf(
+        normalizedSnowfallValue(prefs.getFloat(KEY_WINTER_SNOWFALL_SPEED, 1f)),
+    ); private set
+
+    init {
+        // Master off must not leave cover-flow snow stored on (iOS
+        // init correction, written back).
+        if (!winterSnowfall &&
+            prefs.getBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true)
+        ) {
+            putBool(KEY_WINTER_SNOWFALL_COVER_FLOW, false)
+        }
+        // Size/count base rebased (old 50% effect = new 100%): one-time
+        // x2 conversion of any stored value, then mark rebased (iOS
+        // settings.winterSnowfallRebased20261227, same key/logic).
+        if (!prefs.getBoolean(KEY_WINTER_SNOWFALL_REBASED, false)) {
+            prefs.edit()
+                .putFloat(KEY_WINTER_SNOWFALL_SIZE, winterSnowfallSize)
+                .putFloat(KEY_WINTER_SNOWFALL_COUNT, winterSnowfallCount)
+                .putBoolean(KEY_WINTER_SNOWFALL_REBASED, true)
+                .apply()
+        }
+    }
+
+    fun updateWinterSnowfall(value: Boolean) {
+        val wasOn = winterSnowfall
+        winterSnowfall = value
+        putBool(KEY_WINTER_SNOWFALL, value)
+        if (value) {
+            if (!wasOn && !winterSnowfallCoverFlow) {
+                winterSnowfallCoverFlow = true
+                putBool(KEY_WINTER_SNOWFALL_COVER_FLOW, true)
+            }
+        } else if (winterSnowfallCoverFlow) {
+            winterSnowfallCoverFlow = false
+            putBool(KEY_WINTER_SNOWFALL_COVER_FLOW, false)
+        }
+    }
+
+    fun updateWinterSnowfallCoverFlow(value: Boolean) {
+        winterSnowfallCoverFlow = value
+        putBool(KEY_WINTER_SNOWFALL_COVER_FLOW, value)
+    }
+
+    fun updateWinterSnowfallTilt(value: Boolean) {
+        winterSnowfallTilt = value
+        putBool(KEY_WINTER_SNOWFALL_TILT, value)
+    }
+
+    fun updateWinterSnowfallTiltIntensity(value: Float) {
+        val bounded = normalizedSnowfallValue(value)
+        winterSnowfallTiltIntensity = bounded
+        prefs.edit().putFloat(KEY_WINTER_SNOWFALL_TILT_INTENSITY, bounded).apply()
+    }
+
+    fun updateWinterSnowfallSize(value: Float) {
+        val bounded = normalizedSnowfallValue(value)
+        winterSnowfallSize = bounded
+        prefs.edit().putFloat(KEY_WINTER_SNOWFALL_SIZE, bounded).apply()
+    }
+
+    fun updateWinterSnowfallCount(value: Float) {
+        val bounded = normalizedSnowfallValue(value)
+        winterSnowfallCount = bounded
+        prefs.edit().putFloat(KEY_WINTER_SNOWFALL_COUNT, bounded).apply()
+    }
+
+    fun updateWinterSnowfallSpeed(value: Float) {
+        val bounded = normalizedSnowfallValue(value)
+        winterSnowfallSpeed = bounded
+        prefs.edit().putFloat(KEY_WINTER_SNOWFALL_SPEED, bounded).apply()
+    }
+
+    /** Stored size/count before the rebase marker exists counts double
+     *  (iOS rebasedSnowfallValue); no stored value = default 100%. */
+    private fun rebasedSnowfallValue(key: String): Float {
+        if (!prefs.contains(key)) return 1f
+        val stored = prefs.getFloat(key, 1f)
+        val rebased = prefs.getBoolean(KEY_WINTER_SNOWFALL_REBASED, false)
+        return normalizedSnowfallValue(if (rebased) stored else stored * 2f)
+    }
+
     fun updateEnableUnblock(value: Boolean) { enableUnblock = value; putBool(KEY_UNBLOCK, value) }
     fun updateEnablePluginAudioSources(value: Boolean) {
         enablePluginAudioSources = value; putBool(KEY_PLUGIN_SOURCES, value)
@@ -335,6 +441,27 @@ class AppSettings(context: Context) {
         const val KEY_UI_SCALE = "settings.uiScale"
         // Android-only key (iOS has no custom-background setting).
         const val KEY_CUSTOM_BACKGROUND = "settings.customBackgroundPath"
+        // 冬季下雪 keys identical to iOS SettingsManager.Keys.
+        const val KEY_WINTER_SNOWFALL = "settings.winterSnowfall"
+        const val KEY_WINTER_SNOWFALL_COVER_FLOW =
+            "settings.winterSnowfallCoverFlow"
+        const val KEY_WINTER_SNOWFALL_TILT = "settings.winterSnowfallTilt"
+        const val KEY_WINTER_SNOWFALL_TILT_INTENSITY =
+            "settings.winterSnowfallTiltIntensity"
+        const val KEY_WINTER_SNOWFALL_SIZE = "settings.winterSnowfallSize"
+        const val KEY_WINTER_SNOWFALL_COUNT = "settings.winterSnowfallCount"
+        const val KEY_WINTER_SNOWFALL_SPEED = "settings.winterSnowfallSpeed"
+        const val KEY_WINTER_SNOWFALL_REBASED =
+            "settings.winterSnowfallRebased20261227"
+
+        // iOS winterSnowfall*Range: all four sliders 50%–200%.
+        const val SNOWFALL_MIN = 0.5f
+        const val SNOWFALL_MAX = 2f
+
+        /** Clamp to 50%–200% and snap to the 1% ladder (iOS step 0.01). */
+        fun normalizedSnowfallValue(value: Float): Float =
+            (Math.round(value.coerceIn(SNOWFALL_MIN, SNOWFALL_MAX) * 100f) / 100f)
+                .coerceIn(SNOWFALL_MIN, SNOWFALL_MAX)
 
         const val UI_SCALE_MIN = 0.5f
         const val UI_SCALE_MAX = 2f

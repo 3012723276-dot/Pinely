@@ -907,7 +907,7 @@ fun PlaylistCard(
     onClick: () -> Unit,
 ) {
     Column(modifier = modifier.clickable(onClick = onClick)) {
-        Box {
+        Box(modifier = Modifier.snowLandingSurface()) {
             RemoteCover(
                 url = playlist.coverUrl,
                 modifier = Modifier
@@ -959,6 +959,7 @@ fun ShelfCard(
 ) {
     Column(
         modifier = modifier
+            .snowLandingSurface()
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick)

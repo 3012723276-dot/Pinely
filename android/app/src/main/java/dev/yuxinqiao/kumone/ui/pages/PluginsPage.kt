@@ -799,7 +799,8 @@ fun AudioSourcesPage(
     PageScaffold(title = t("查看音源"), onBack = onBack) {
         item { PageSectionHeader(t("音源")) }
         item {
-            PageCard {
+            // 查看音源首行只飘不积 (iOS): drag-sort rows stay clean.
+            PageCard(snowLanding = false) {
                 rows.forEachIndexed { index, row ->
                     val plugin = PluginAudioSources.pluginIDFromToken(row.id)
                         ?.let { pluginId -> plugins.firstOrNull { it.id == pluginId } }

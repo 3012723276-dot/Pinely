@@ -1628,6 +1628,27 @@ fun PinelyApp(settings: AppSettings) {
             }
         }
 
+        // 冬季下雪主层 (iOS IOSMainWindow overlay): over content and
+        // the bottom bar. Master switch gates everything; landscape
+        // cover flow additionally needs its own switch, and gravity
+        // never applies in cover flow (snow falls straight there).
+        // Paused while a full-screen cover is up — those run their
+        // own sheet layer below, so nothing accumulates unseen.
+        if (settings.winterSnowfall &&
+            (!libraryCoverFlowActive || settings.winterSnowfallCoverFlow)
+        ) {
+            WinterSnowfall(
+                settings = settings,
+                layer = SnowLayer.MAIN,
+                tiltEnabled = settings.winterSnowfallTilt &&
+                    !libraryCoverFlowActive,
+                paused = playerExpanded || commentsTrack != null ||
+                    loginVisible || showOnboarding ||
+                    updateInfo != null || showChangelog,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         if (playerExpanded && currentTrack != null) {
           // 全屏吃触摸：下滑/点按不穿透到底下页面和底栏误触推荐。
           Box(
@@ -1646,6 +1667,15 @@ fun PinelyApp(settings: AppSettings) {
                 onSleepTimer = { minutes ->
                     sleepMinutes = minutes
                 },
+            )
+            // 播放页下雪 (iOS nowPlayingPresentation sheetSnowfall):
+            // own layer over the player, main layer paused beneath.
+            WinterSnowfall(
+                settings = settings,
+                layer = SnowLayer.SHEET,
+                tiltEnabled = settings.winterSnowfallTilt,
+                paused = commentsTrack != null,
+                modifier = Modifier.fillMaxSize(),
             )
           }
         }
@@ -1667,6 +1697,12 @@ fun PinelyApp(settings: AppSettings) {
                     clients = clients,
                     onBack = { commentsTrack = null },
                     message = ::showMessage,
+                )
+                WinterSnowfall(
+                    settings = settings,
+                    layer = SnowLayer.SHEET,
+                    tiltEnabled = settings.winterSnowfallTilt,
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
         }
@@ -1723,6 +1759,12 @@ fun PinelyApp(settings: AppSettings) {
                 dev.yuxinqiao.kumone.ui.pages.ChangelogPage(
                     onBack = { showChangelog = false },
                 )
+                WinterSnowfall(
+                    settings = settings,
+                    layer = SnowLayer.SHEET,
+                    tiltEnabled = settings.winterSnowfallTilt,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
 
@@ -1762,6 +1804,12 @@ fun PinelyApp(settings: AppSettings) {
                 OnboardingPage(settings = settings) {
                     showOnboarding = false
                 }
+                WinterSnowfall(
+                    settings = settings,
+                    layer = SnowLayer.SHEET,
+                    tiltEnabled = settings.winterSnowfallTilt,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -2009,7 +2057,7 @@ private fun CompactPlaylistCard(
     onClick: () -> Unit,
 ) {
     Column(modifier = modifier.clickable(onClick = onClick)) {
-        Box {
+        Box(modifier = Modifier.snowLandingSurface()) {
             RemoteCover(
                 url = playlist.coverUrl,
                 modifier = Modifier
@@ -5322,7 +5370,10 @@ private fun MiniPlayer(
     onToggle: () -> Unit,
     onNext: () -> Unit,
 ) {
-    GlassPill(modifier = Modifier.fillMaxWidth(), cornerRadius = 50.dp) {
+    GlassPill(
+        modifier = Modifier.fillMaxWidth().snowLandingSurface(),
+        cornerRadius = 50.dp,
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -5539,7 +5590,10 @@ private fun MinimizedMiniPlayer(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    GlassPill(modifier = modifier.height(54.dp), cornerRadius = 50.dp) {
+    GlassPill(
+        modifier = modifier.height(54.dp).snowLandingSurface(),
+        cornerRadius = 50.dp,
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
