@@ -264,6 +264,9 @@ object NeteaseTrackJson {
             subtitle = subtitle,
             grey = grey,
             vip = fee == 1,
+            // Plugin musicInfo albumId (iOS sends track.album.id);
+            // the parser used to drop it on the floor.
+            albumId = albumObj?.optLong("id")?.takeIf { it > 0 }?.toString(),
         )
     }
 
@@ -291,6 +294,8 @@ internal object TrackJson {
         .put("subtitle", track.subtitle ?: "")
         .put("grey", track.grey)
         .put("vip", track.vip)
+        .put("albumId", track.albumId ?: "")
+        .put("mediaMid", track.mediaMid ?: "")
 
     fun decode(obj: JSONObject): Track? = runCatching {
         Track(
@@ -304,6 +309,8 @@ internal object TrackJson {
             subtitle = obj.optString("subtitle").takeIf { it.isNotBlank() },
             grey = obj.optBoolean("grey"),
             vip = obj.optBoolean("vip"),
+            albumId = obj.optString("albumId").takeIf { it.isNotBlank() },
+            mediaMid = obj.optString("mediaMid").takeIf { it.isNotBlank() },
         )
     }.getOrNull()
 

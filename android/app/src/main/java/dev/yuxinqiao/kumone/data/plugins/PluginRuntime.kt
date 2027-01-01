@@ -68,6 +68,14 @@ class PluginRuntime(
          *  timeout on a queued call does not kill a healthy running one. */
         @Volatile var activeCall: Any? = null
 
+        /** Set when a call was cancelled / watchdog-abandoned while
+         *  active but the session was kept (see callWithWatchdog).
+         *  If the next call then dies with a raw engine exception
+         *  (not a script-level [RuntimeException]), the context really
+         *  is damaged and gets dropped then — instead of pre-emptively
+         *  cold-starting the script after every abandoned call. */
+        @Volatile var interrupted: Boolean = false
+
         fun close() {
             // Close on the session thread, behind any in-flight evaluate:
             // closing a QuickJS context from another thread while JS is
@@ -251,8 +259,19 @@ class PluginRuntime(
 
     /**
      * Serialises [block] on the plugin's session, loading the script on
-     * first use, under the watchdog. On timeout the session is dropped
-     * (context closed) so the next call starts fresh, mirroring iOS.
+     * first use, under the watchdog.
+     *
+     * Session survival mirrors iOS `scheduleTimeout`: abandoning a
+     * call (scheduler budget, a faster source won, user skipped) or a
+     * watchdog timeout does NOT drop the context unless the script is
+     * actually wedged. The old behaviour invalidated on every
+     * cancellation, so the slower plugin lost its session on nearly
+     * every grey track — script reload, 星海 token refetch, Dialen
+     * line-health/URL cache wiped — and the next track started cold
+     * and slow again. A merely slow async chain keeps its context:
+     * its promise settles, its caches stay warm. Only a session whose
+     * thread no longer runs work (JS loop wedged) is dropped, plus
+     * the [Session.interrupted] safety net below.
      */
     private suspend fun <T> callWithWatchdog(
         plugin: InstalledPlugin,
@@ -268,32 +287,66 @@ class PluginRuntime(
                     session.activeCall = token
                     try {
                         ensureLoaded(session)
-                        block(session)
+                        val value = block(session)
+                        session.interrupted = false
+                        value
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Script-level failures (our RuntimeException:
+                        // no handler, invalid result, load error) leave
+                        // a healthy context. A raw engine exception
+                        // right after an interrupted call means the
+                        // context did not survive the interrupt: drop
+                        // it so the next call starts fresh instead of
+                        // failing forever on a damaged session.
+                        if (session.interrupted && e !is RuntimeException) {
+                            session.interrupted = false
+                            invalidate(plugin.id)
+                        }
+                        throw e
                     } finally {
                         if (session.activeCall === token) session.activeCall = null
                     }
                 }
             }
         } catch (e: CancellationException) {
-            // Caller cancelled (e.g. user skipped the track) while this
-            // call was running: the context was interrupted mid-flight,
-            // so drop it rather than reuse a half-settled session. A
-            // call cancelled while merely queued leaves the session be.
-            if (session.activeCall === token) invalidate(plugin.id)
+            // Caller cancelled (scheduler abandoned this source, a
+            // faster source won, user skipped): keep the session.
+            // quickjs-kt interrupts the JS loop on cancel and host
+            // fetches settle on their own deadlines, so the context
+            // stays usable and warm for the next track.
+            if (session.activeCall === token) session.interrupted = true
             throw e
         }
         if (result == null) {
-            // Abandon the context: a wedged script never runs again.
-            // Cancelling the evaluate coroutine interrupts the JS loop
-            // (quickjs-kt guarantee), so close() is safe here. A call
-            // that merely queued behind a healthy one must not kill it.
+            // Watchdog: only a wedged script loses its context. A
+            // call that merely queued behind a healthy one (activeCall
+            // is someone else's token) must not kill it either.
             if (session.activeCall === token || session.activeCall == null) {
-                invalidate(plugin.id)
+                if (session.isWedged()) {
+                    invalidate(plugin.id)
+                } else {
+                    session.interrupted = true
+                }
             }
             logger(RunLog.Level.WARN, "插件响应超时（${plugin.manifest.name}）")
             throw RuntimeException("插件响应超时")
         }
         return result
+    }
+
+    /** True when the session thread no longer runs queued work
+     *  (script stuck in a JS loop), probed like iOS: enqueue a ping
+     *  and give it 500 ms. A slow async chain awaiting host fetches
+     *  leaves the thread free, so the ping runs at once. */
+    private fun Session.isWedged(): Boolean {
+        val ping = java.util.concurrent.CountDownLatch(1)
+        val queued = runCatching {
+            executor.execute { ping.countDown() }
+        }.isSuccess
+        if (!queued) return true
+        return !ping.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     private suspend fun ensureLoaded(session: Session) {
@@ -577,13 +630,55 @@ class PluginRuntime(
         }
     }
 
-    private fun trackPayload(track: Track): JSONObject = JSONObject()
-        .put("id", track.id)
-        .put("name", track.title)
-        .put("artist", track.artists)
-        .put("artists", track.artists.split(" / ", "、", ",").map { it.trim() })
-        .put("album", track.album)
-        .put("durationMS", track.durationMs)
+    private fun trackPayload(track: Track): JSONObject {
+        // Aligned with iOS trackPayload: native plugins key on
+        // albumId / platform / source too, and Android used to send
+        // none of them.
+        val payload = JSONObject()
+            .put("id", track.id)
+            .put("name", track.title)
+            .put("artist", track.artists)
+            .put("artists", track.artists.split(" / ", "、", ",").map { it.trim() })
+            .put("album", track.album)
+            .put("albumId", albumIdOf(track))
+            .put("durationMS", track.durationMs)
+            .put("duration", track.durationMs / 1000)
+            .put(
+                "platform",
+                when (track.platform) {
+                    MusicPlatform.NETEASE -> "netease"
+                    MusicPlatform.QQ -> "qqmusic"
+                    MusicPlatform.SODA -> "qishui"
+                },
+            )
+            .put(
+                "source",
+                when (track.platform) {
+                    MusicPlatform.NETEASE -> "wy"
+                    MusicPlatform.QQ -> "tx"
+                    MusicPlatform.SODA -> "qs"
+                },
+            )
+        track.coverUrl?.let {
+            payload.put("img", it)
+            payload.put("pic", it)
+        }
+        return payload
+    }
+
+    /** Real album id/mid for the track: carried on [Track] by the
+     *  platform parsers; 汽水 tracks restored without it fall back to
+     *  the parse-time registry. Empty string only when truly unknown
+     *  (the old code sent "" unconditionally, and Dialen/星海 forward
+     *  albumId to their backends). */
+    private fun albumIdOf(track: Track): String =
+        track.albumId?.takeIf { it.isNotBlank() }
+            ?: if (track.platform == MusicPlatform.SODA) {
+                dev.yuxinqiao.kumone.data.soda.SodaTrackMeta.of(track.id)
+                    .albumId.orEmpty()
+            } else {
+                ""
+            }
 
     private fun lxMusicInfo(
         track: Track,
@@ -591,16 +686,26 @@ class PluginRuntime(
         qualitys: List<String> = emptyList(),
     ): JSONObject {
         val seconds = track.durationMs / 1000
+        // Real platform ids, matching iOS lxMusicInfo. Android used
+        // to hard-code albumId/album_id/albumMid to "" and omit
+        // mediaMid entirely even though the QQ/汽水/网易云 parsers had
+        // them: Dialen forwards albumId to its lines and 星海 sends
+        // albumId + _types[quality].hash to its backend, so empty
+        // fields meant weaker/no matches on exactly the bundled
+        // sources. Track.id is already the real mid/id on Android
+        // (QQ mid, 汽水 id, 网易云 numeric id).
+        val albumId = albumIdOf(track)
         val info = JSONObject()
             .put("songmid", track.id)
+            .put("id", track.id)
             // 酷狗 scripts key on `hash`; lx-music fallback value.
             .put("hash", track.id)
             .put("name", track.title)
             .put("singer", track.artists)
             .put("albumName", track.album)
-            .put("albumId", "")
-            .put("album_id", "")
-            .put("albumMid", "")
+            .put("albumId", albumId)
+            .put("album_id", albumId)
+            .put("albumMid", if (track.platform == MusicPlatform.QQ) albumId else "")
             // lx convention: interval is "m:ss".
             .put("interval", "%d:%02d".format(seconds / 60, seconds % 60))
             .put("duration", seconds)
@@ -610,15 +715,27 @@ class PluginRuntime(
             info.put("img", it)
             info.put("pic", it)
         }
+        track.mediaMid?.takeIf { it.isNotBlank() }?.let {
+            info.put("mediaMid", it)
+            info.put("strMediaMid", it)
+        }
         if (qualitys.isNotEmpty()) {
             info.put(
                 "types",
-                org.json.JSONArray(qualitys.map { JSONObject().put("type", it) }),
+                org.json.JSONArray(
+                    qualitys.map {
+                        JSONObject().put("type", it).put("hash", track.id)
+                    },
+                ),
             )
+            // Per-quality entries carry the hash: 星海 kg reads
+            // `_types[quality].hash`; the old empty dicts dropped it.
             info.put(
                 "_types",
                 JSONObject().apply {
-                    qualitys.forEach { put(it, JSONObject()) }
+                    qualitys.forEach {
+                        put(it, JSONObject().put("hash", track.id))
+                    }
                 },
             )
         }

@@ -206,6 +206,9 @@ internal object SodaParsers {
             album = album?.let { str(it, "name", "title") } ?: "",
             coverUrl = coverUrl(album) ?: coverUrl(dict),
             durationMs = durationMs,
+            // Plugin musicInfo albumId (星海 qs forwards it); also
+            // registered in SodaTrackMeta above as a fallback.
+            albumId = album?.let { idStr(it, "id", "album_id") },
         )
     }
 

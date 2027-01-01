@@ -22,9 +22,11 @@ import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -224,6 +226,13 @@ class PlayerEngine(context: Context) {
         java.util.Collections.newSetFromMap(
             java.util.concurrent.ConcurrentHashMap<String, Boolean>(),
         )
+    // In-flight prefetch resolves by track key, so a foreground play
+    // of the same track JOINS the prefetch instead of starting a
+    // second full source walk that queues behind the first on each
+    // plugin's session mutex (both then timed out against the
+    // scheduler budget and the track was skipped as unmatchable).
+    private val prefetchJobs =
+        java.util.concurrent.ConcurrentHashMap<String, Deferred<String>>()
     @Volatile
     var isPrefetching: Boolean = false
         private set
@@ -659,7 +668,32 @@ class PlayerEngine(context: Context) {
                 ?.takeIf { System.currentTimeMillis() - it.first < 10 * 60_000L }
                 ?.second
             if (cached != null) fromPrefetch = true
-            cached ?: withContext(Dispatchers.IO) {
+            // A foreground resolve outranks background prefetches of
+            // OTHER tracks: cancel them so they stop holding plugin
+            // session mutexes this resolve is about to queue on.
+            if (!forced) {
+                prefetchJobs.entries
+                    .filter { it.key != track.key }
+                    .forEach { it.value.cancel() }
+            }
+            // Join an in-flight prefetch of this very track (single
+            // flight) instead of duplicating the whole source walk;
+            // only if it fails does the foreground walk its own.
+            val joined = if (cached == null && !forced) {
+                prefetchJobs[track.key]?.let { job ->
+                    try {
+                        job.await().also { fromPrefetch = true }
+                    } catch (e: CancellationException) {
+                        if (!currentCoroutineContext().isActive) throw e
+                        null
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
+            cached ?: joined ?: withContext(Dispatchers.IO) {
                 if (forcedResolver != null) forcedResolver(track)
                 else resolve!!(track, generation)
             }
@@ -757,13 +791,19 @@ class PlayerEngine(context: Context) {
             return
         }
         if (!prefetchInFlightKeys.add(track.key)) return
-        scope.launch {
-            isPrefetching = true
+        isPrefetching = true
+        val job = scope.async {
             try {
                 // null generation = background prefetch: no matching UI.
                 val url = withContext(Dispatchers.IO) { resolve(track, null) }
                 prefetchedUrls[track.key] = System.currentTimeMillis() to url
                 prefetchFailedAtMs.remove(track.key)
+                url
+            } catch (e: CancellationException) {
+                // Superseded by a foreground resolve of another track:
+                // not a failure, no cooldown — the next track start
+                // may prefetch this again.
+                throw e
             } catch (e: Exception) {
                 prefetchFailedAtMs[track.key] = System.currentTimeMillis()
                 // Prefetch failure stays off-screen (the real play
@@ -773,11 +813,17 @@ class PlayerEngine(context: Context) {
                     RunLog.Level.WARN, "player", "prefetch",
                     "下一首预取解析失败：《${track.title}》，切歌时重试", e,
                 )
+                throw e
             } finally {
+                // Jobs map first: a successor prefetch can only start
+                // after the in-flight key is released, and it must not
+                // have its registration removed by this finally.
+                prefetchJobs.remove(track.key)
                 prefetchInFlightKeys.remove(track.key)
                 isPrefetching = prefetchInFlightKeys.isNotEmpty()
             }
         }
+        prefetchJobs[track.key] = job
     }
 
     // ---- 锁屏歌词 metadata ----

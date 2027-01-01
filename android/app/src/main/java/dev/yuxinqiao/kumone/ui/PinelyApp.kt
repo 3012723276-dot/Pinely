@@ -1,5 +1,8 @@
 package dev.yuxinqiao.kumone.ui
 
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -524,6 +527,16 @@ fun PinelyApp(settings: AppSettings) {
     var loginVisible by rememberSaveable(key = "nav-login") { mutableStateOf(false) }
     // 横屏封面流全屏（我的/资料库）时整排底栏不组合（迷你条+菜单+搜索钮）。
     var libraryCoverFlowActive by remember { mutableStateOf(false) }
+    // 横屏规则照 iOS (IOSMainWindow.locksPortraitForCurrentPage)：
+    // 嵌套页把自己的锁状态报上来——搜索里打开歌手主页是推入页
+    // (放行横屏封面流)，资料库内部的最近播放/听歌报告/下载任务
+    // 要锁，已下载页切到下载任务 tab 要锁。
+    var searchArtistOpen by remember { mutableStateOf(false) }
+    var libraryNestedPortraitLock by remember { mutableStateOf(false) }
+    var downloadedTasksSelected by remember { mutableStateOf(false) }
+    // 设置里打开的账号/插件/查看音源照 iOS 设置 sheet 锁竖屏；
+    // 从我的页直接打开账号是推入页，放行。
+    var settingsChildPortraitLock by remember { mutableStateOf(false) }
     // 底栏收起（照 iOS 26 tabBarMinimizeBehavior(.onScrollDown)）：
     // 内容快速上滑（向下滚动）时四 tab 胶囊收成当前 tab 圆钮，
     // 迷你播放条落到同一排中间，搜索圆钮在右（截图形态）；
@@ -1268,7 +1281,7 @@ fun PinelyApp(settings: AppSettings) {
         },
         message = ::showMessage,
         openSettings = { subPage = SubPage.Settings },
-        openAccounts = { subPage = SubPage.Accounts },
+        openAccounts = { settingsChildPortraitLock = false; subPage = SubPage.Accounts },
         openSubPage = { page -> subPage = page },
         openComments = { track -> commentsTrack = track },
         switchSource = { track, platform ->
@@ -1298,6 +1311,45 @@ fun PinelyApp(settings: AppSettings) {
         commonPlatformChanged = { commonVersion += 1 },
         refresh = { refreshVersion += 1 },
     )
+
+    // 横屏规则照 iOS (2027-01-01 用户定，推翻此前安卓全页可横屏)：
+    // 推荐/精选/漫游/搜索根页、最近播放、听歌报告、下载任务、设置
+    // 锁竖屏，横过来不做任何反应、从横屏页进来立刻转回竖屏；我的、
+    // 歌单/专辑/歌手等推入页、每日推荐/云盘/收藏/本地/已下载等
+    // 封面流页、播放页放行横屏 (allButUpsideDown 对应 SENSOR，
+    // 竖+左右横不倒置)。大屏 (>=600dp，iPad 对应物) 不锁。
+    val locksPortrait = when {
+        subPage == SubPage.Settings -> true
+        playerExpanded && currentTrack != null -> false
+        commentsTrack != null -> false
+        detailPlaylist != null -> false
+        showSearch -> !searchArtistOpen
+        subPage != null -> when (subPage) {
+            SubPage.Settings, SubPage.Recent, SubPage.Report -> true
+            SubPage.Accounts, SubPage.Plugins, SubPage.AudioSources ->
+                settingsChildPortraitLock
+            SubPage.Downloaded -> downloadedTasksSelected
+            SubPage.Library -> libraryNestedPortraitLock
+            else -> false
+        }
+        trackListRoute != null -> trackListRoute!!.kind == TrackListKind.Recent
+        else -> tab != PinelyTab.Mine
+    }
+    val isLargeScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    SideEffect {
+        var ctx: android.content.Context? = context
+        while (ctx is ContextWrapper && ctx !is Activity) ctx = ctx.baseContext
+        (ctx as? Activity)?.let { activity ->
+            val wanted = if (locksPortrait && !isLargeScreen) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            }
+            if (activity.requestedOrientation != wanted) {
+                activity.requestedOrientation = wanted
+            }
+        }
+    }
 
     BackHandler(
         enabled = playerExpanded || detailPlaylist != null || trackListRoute != null ||
@@ -1389,7 +1441,7 @@ fun PinelyApp(settings: AppSettings) {
             // of a reset page (detail used to sit behind showSearch /
             // subPage in this when and never became visible at all).
             when {
-                showSearch -> SearchScreen(env = env, onBack = { showSearch = false }, onCoverFlowActiveChanged = { libraryCoverFlowActive = it })
+                showSearch -> SearchScreen(env = env, onBack = { showSearch = false }, onCoverFlowActiveChanged = { libraryCoverFlowActive = it }, onArtistOpenChanged = { searchArtistOpen = it })
                 subPage != null -> SubPageContent(
                     env = env,
                     page = subPage!!,
@@ -1397,6 +1449,15 @@ fun PinelyApp(settings: AppSettings) {
                     onCheckUpdate = { checkUpdate(manual = true) },
                     onLibraryCoverFlowActiveChanged = {
                         libraryCoverFlowActive = it
+                    },
+                    onLibraryPortraitLockChanged = {
+                        libraryNestedPortraitLock = it
+                    },
+                    onDownloadTasksSelectedChanged = {
+                        downloadedTasksSelected = it
+                    },
+                    onSettingsChildOpened = {
+                        settingsChildPortraitLock = true
                     },
                 )
                 route != null -> TrackListScreen(
@@ -3426,7 +3487,7 @@ private fun SearchArtistCard(
 }
 
 @Composable
-private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveChanged: (Boolean) -> Unit = {}) {
+private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveChanged: (Boolean) -> Unit = {}, onArtistOpenChanged: (Boolean) -> Unit = {}) {
     val landscape = isLandscape()
     val context = LocalContext.current
     val neteaseWeb = remember { NeteaseWebClient(context) }
@@ -3438,6 +3499,9 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
     var searchError by remember { mutableStateOf<String?>(null) }
     var searchedKeyword by remember { mutableStateOf<String?>(null) }
     var artistView by remember { mutableStateOf<SearchArtist?>(null) }
+    // 搜索根页锁竖屏，歌手主页是推入页放行横屏封面流 (照 iOS)。
+    SideEffect { onArtistOpenChanged(artistView != null) }
+    DisposableEffect(Unit) { onDispose { onArtistOpenChanged(false) } }
     var artistTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var artistLoading by remember { mutableStateOf(false) }
     var artistError by remember { mutableStateOf<String?>(null) }
@@ -4989,6 +5053,9 @@ private fun SubPageContent(
     onBack: () -> Unit,
     onCheckUpdate: () -> Unit,
     onLibraryCoverFlowActiveChanged: (Boolean) -> Unit = {},
+    onLibraryPortraitLockChanged: (Boolean) -> Unit = {},
+    onDownloadTasksSelectedChanged: (Boolean) -> Unit = {},
+    onSettingsChildOpened: () -> Unit = {},
 ) {
     when (page) {
         SubPage.Settings -> SettingsPage(
@@ -4997,9 +5064,9 @@ private fun SubPageContent(
             pluginManager = env.pluginManager,
             versionName = "0.1.1-Beta1",
             onBack = onBack,
-            onOpenAccounts = { env.openSubPage(SubPage.Accounts) },
-            onOpenPlugins = { env.openSubPage(SubPage.Plugins) },
-            onOpenAudioSources = { env.openSubPage(SubPage.AudioSources) },
+            onOpenAccounts = { onSettingsChildOpened(); env.openSubPage(SubPage.Accounts) },
+            onOpenPlugins = { onSettingsChildOpened(); env.openSubPage(SubPage.Plugins) },
+            onOpenAudioSources = { onSettingsChildOpened(); env.openSubPage(SubPage.AudioSources) },
             onCheckUpdate = onCheckUpdate,
             onCommonPlatformChanged = env.commonPlatformChanged,
             message = env.message,
@@ -5032,6 +5099,7 @@ private fun SubPageContent(
         SubPage.Downloaded -> DownloadedPage(
             onBack = onBack, play = env.play, message = env.message,
             onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
+            onDownloadTasksSelectedChanged = onDownloadTasksSelectedChanged,
         )
         SubPage.Library -> LibraryPage(
             store = env.store,
@@ -5040,6 +5108,7 @@ private fun SubPageContent(
             openPlaylist = env.openPlaylist,
             message = env.message,
             onCoverFlowActiveChanged = onLibraryCoverFlowActiveChanged,
+            onPortraitLockChanged = onLibraryPortraitLockChanged,
         )
         SubPage.LocalMusic -> LocalMusicPage(
             onBack = onBack, play = env.play, message = env.message,

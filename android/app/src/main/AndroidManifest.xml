@@ -31,10 +31,11 @@
              Without this, 横屏 rebuilt everything and navigation state
              (tab/sub-page/player) reset to 推荐. Compose recomposes
              with the new configuration (LocalConfiguration / constraints)
-             so landscape layouts still switch. screenOrientation=sensor:
-             unspecified followed the system rotation lock, so 推荐/精选/漫游
-             never rotated when auto-rotate was off; sensor rotates on
-             physical orientation (portrait + both landscapes, iOS-style). -->
+             so landscape layouts still switch. screenOrientation=sensor
+             is only the first-frame default: PinelyApp switches
+             requestedOrientation per visible page, iOS-style
+             (推荐/精选/漫游/搜索/最近播放/听歌报告/下载任务/设置
+             locked portrait, cover-flow/player pages sensor). -->
         <activity
             android:name=".MainActivity"
             android:screenOrientation="sensor"

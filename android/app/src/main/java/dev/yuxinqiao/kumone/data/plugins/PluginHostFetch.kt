@@ -48,6 +48,37 @@ internal object PluginHostFetch {
     private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
     private const val MAX_REDIRECTS = 5
     private const val RANGE_EARLY_BYTES = 256 * 1024
+    private const val RANGE_MIN_BYTES = 32 * 1024
+    private const val CONNECT_TIMEOUT_MS = 4_000
+
+    /** Early-delivery cap for a Range probe, from the requested
+     *  `bytes=start-end` length clamped to [32 KB, 256 KB]; null when
+     *  the request carries no Range header. */
+    private fun rangeCapBytes(headers: JSONObject?): Int? {
+        if (headers == null) return null
+        val keys = headers.keys()
+        var range: String? = null
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key.equals("Range", ignoreCase = true)) {
+                range = headers.optString(key)
+                break
+            }
+        }
+        if (range.isNullOrEmpty()) return null
+        val match = Regex("""bytes=(\d+)-(\d*)""").find(range)
+            ?: return RANGE_EARLY_BYTES
+        val start = match.groupValues[1].toLongOrNull() ?: 0L
+        val end = match.groupValues[2].toLongOrNull()
+        val length = if (end != null && end >= start) {
+            end - start + 1
+        } else {
+            RANGE_EARLY_BYTES.toLong()
+        }
+        return length.coerceIn(
+            RANGE_MIN_BYTES.toLong(), RANGE_EARLY_BYTES.toLong(),
+        ).toInt()
+    }
 
     /**
      * Runs one host fetch. [optionsJson] is the lx/kite options object
@@ -95,11 +126,17 @@ internal object PluginHostFetch {
         // speedup): each hop only gets the time still left.
         val deadlineMs = System.currentTimeMillis() + fetchTimeoutMs
         var redirectCount = 0
+        var reuseConnection = false
         while (true) {
             val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
             if (remainingMs <= 0) return errorJson("fetch timed out")
             val connection = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = remainingMs
+                // Cap the connect phase: a hung DNS/TCP/TLS handshake
+                // used to eat the script's whole request budget
+                // (9 s for Dialen) before failing over to its next
+                // line. 4 s is generous for a connect; the read phase
+                // keeps the remaining total deadline.
+                connectTimeout = minOf(remainingMs, CONNECT_TIMEOUT_MS)
                 readTimeout = remainingMs
                 instanceFollowRedirects = false
                 requestMethod = if (redirectCount == 0) method else "GET"
@@ -147,28 +184,52 @@ internal object PluginHostFetch {
                     continue
                 }
 
-                val stream = if (status >= 400) connection.errorStream
-                else connection.inputStream
+                // HEAD (Dialen's link verify) has no body; reading
+                // inputStream anyway risks an IOException on some
+                // servers and a pointless extra wait.
+                val isHead = redirectCount == 0 && method == "HEAD"
+                val stream = when {
+                    isHead -> null
+                    status >= 400 -> connection.errorStream
+                    else -> connection.inputStream
+                }
                 // Streaming cap (iOS v0.1.9): truncate at 2 MB and
-                // deliver what arrived instead of failing; a Range
-                // probe only needs the head, so 256 KB is enough.
-                val rangeProbe = headers?.keys()?.asSequence()
-                    ?.any { it.equals("Range", ignoreCase = true) } == true
+                // deliver what arrived instead of failing. A Range
+                // probe only needs status/headers (Dialen asks
+                // bytes=0-0): cap by the requested range length,
+                // clamped, instead of always pulling 256 KB of audio
+                // through a possibly slow CDN per verify.
+                val rangeCapBytes = rangeCapBytes(headers)
+                var fullyRead = isHead
                 val bodyBytes = stream?.use { input ->
                     val buffer = ByteArrayOutputStream()
                     val chunk = ByteArray(16 * 1024)
                     while (true) {
                         val read = input.read(chunk)
-                        if (read < 0) break
+                        if (read < 0) {
+                            fullyRead = true
+                            break
+                        }
                         val room = MAX_FETCH_BYTES - buffer.size()
                         if (room <= 0) break
                         buffer.write(chunk, 0, minOf(read, room))
                         if (buffer.size() >= MAX_FETCH_BYTES) break
-                        if (rangeProbe && buffer.size() >= RANGE_EARLY_BYTES) break
+                        if (rangeCapBytes != null &&
+                            buffer.size() >= rangeCapBytes
+                        ) {
+                            break
+                        }
                         if (System.currentTimeMillis() > deadlineMs) break
                     }
                     buffer.toByteArray()
                 } ?: ByteArray(0)
+                // Keep-alive: disconnect() after a fully-read body
+                // throws away the pooled connection, so every small
+                // request in a fallback chain paid a fresh TLS
+                // handshake (the exact thing iOS's shared session
+                // fixed). Only cut the connection when we stopped
+                // early; the finally below honours this flag.
+                if (fullyRead) reuseConnection = true
 
                 val responseHeaders = JSONObject()
                 for ((key, values) in connection.headerFields) {
@@ -181,7 +242,8 @@ internal object PluginHostFetch {
                     .put("body", String(bodyBytes, Charsets.UTF_8))
                     .toString()
             } finally {
-                connection.disconnect()
+                if (!reuseConnection) connection.disconnect()
+                reuseConnection = false
             }
         }
     }

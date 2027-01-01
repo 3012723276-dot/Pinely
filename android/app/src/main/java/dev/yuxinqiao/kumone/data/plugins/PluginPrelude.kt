@@ -300,6 +300,16 @@ internal object PluginPrelude {
       if (options && typeof options === 'object') {
         if (options.method) opts.method = String(options.method);
         if (options.headers) opts.headers = options.headers;
+        // Per-request timeout MUST cross to the host: dropping it here
+        // silently replaced every script budget (Dialen 请求 9s /
+        // 验真 5s, 星海 3-8s) with the host's flat 10s default, so
+        // verify probes hung twice as long as the script asked and
+        // serial fallback lines burned the whole scheduler budget.
+        // PluginHostFetch already honours/clamps it; it just never
+        // received it.
+        if (options.timeout !== undefined && options.timeout !== null) {
+          opts.timeout = Number(options.timeout);
+        }
         if (options.body !== undefined && options.body !== null) {
           opts.body = typeof options.body === 'string'
             ? options.body : JSON.stringify(options.body);

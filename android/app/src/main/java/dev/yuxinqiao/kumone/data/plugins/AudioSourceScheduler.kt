@@ -96,22 +96,34 @@ class PluginGreySource(
 }
 
 class AudioSourceScheduler(
-    /** Budget for one source's resolve step. Deliberately below
-     *  [PluginRuntime]'s 15 s watchdog: a plugin still running at 8 s
-     *  is abandoned (its session dropped) rather than allowed to hold
-     *  the walk; builtin legs are bounded by the same budget. */
-    private val perSourceTimeoutMs: Long = 6_000,
+    /** Budget for one source's resolve step. The old 6 s killed
+     *  healthy plugin chains outright: Dialen's own single-request
+     *  timeout is 9 s and its link verify another 5 s, walked
+     *  serially over fallback lines (星海: token fetch + 8 s
+     *  requests), so a slow-but-working source was abandoned before
+     *  its first line could even answer — iOS gives each plugin the
+     *  full 30 s watchdog. 20 s stays below that watchdog while
+     *  letting one slow line + verify + a fallback line finish.
+     *  Speed is protected by concurrency + [headGraceMs], not by
+     *  starving every source: a validated winner is never held up
+     *  by a pending slower source beyond the grace window. */
+    private val perSourceTimeoutMs: Long = 20_000,
     /** Budget for the whole walk; past it the best ready candidate (if
-     *  any) wins and the rest are abandoned. */
-    private val totalBudgetMs: Long = 9_000,
+     *  any) wins and the rest are abandoned. Must exceed
+     *  [perSourceTimeoutMs] + [probeTimeoutMs] or a candidate that
+     *  resolves inside its budget gets discarded while probing. */
+    private val totalBudgetMs: Long = 23_000,
     /** How long earlier pending sources may still beat an already
      *  validated later source before the later source wins anyway. */
     private val headGraceMs: Long = 700,
     /** How long to keep waiting for a validated source when only an
      *  unvalidated candidate is ready, before taking it as fallback. */
-    private val unvalidatedWaitMs: Long = 3_000,
-    /** Budget for one stream probe. */
-    private val probeTimeoutMs: Long = 1_800,
+    private val unvalidatedWaitMs: Long = 4_000,
+    /** Budget for one stream probe. 1.8 s was shorter than a cold
+     *  CDN connect + metadata read on mobile networks, demoting
+     *  perfectly good streams to unvalidated and then making the
+     *  walk sit out [unvalidatedWaitMs] anyway. */
+    private val probeTimeoutMs: Long = 2_500,
     /**
      * Optional duration probe (milliseconds) replacing the built-in
      * [StreamProbe]. A returned duration is checked like the built-in

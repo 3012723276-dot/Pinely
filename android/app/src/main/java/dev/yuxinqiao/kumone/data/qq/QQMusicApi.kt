@@ -1458,6 +1458,11 @@ class QQMusicApi(private val store: QQSessionStore) {
             },
             durationMs = (song.intOrNull("interval") ?: 0) * 1000L,
             grey = grey,
+            // Carry the ids on the Track itself, not only in the
+            // instance-private metaCache: plugin musicInfo needs
+            // albumMid/mediaMid and cannot reach that cache.
+            albumId = albumMid,
+            mediaMid = file.str("media_mid") ?: song.str("strMediaMid"),
         )
     }
 

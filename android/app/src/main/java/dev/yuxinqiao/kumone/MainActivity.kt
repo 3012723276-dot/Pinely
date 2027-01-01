@@ -17,8 +17,9 @@ import dev.yuxinqiao.kumone.ui.PinelyTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 推荐/精选/漫游横屏不旋转：unspecified 跟系统旋转锁走，
-        // 锁着就永远竖屏。sensor 按物理方向转（竖+左右横）。
+        // 横屏规则照 iOS (PinelyApp 按当前页动态切)：锁竖屏页
+        // PORTRAIT、放行页 SENSOR (竖+左右横)。这里只是首帧
+        // 默认，PinelyApp 组合后立刻按当前页覆盖。
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
         enableEdgeToEdge()
         // 播放状态栏（媒体通知）需要通知权限；只声明不请求的话

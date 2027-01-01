@@ -58,6 +58,20 @@ internal object StreamProbe {
         withContext(Dispatchers.IO) { probeBlocking(url, trackDurationMs) }
 
     private fun probeBlocking(url: String, trackDurationMs: Long): Result {
+        // Duration via MediaMetadataRetriever runs CONCURRENTLY with
+        // the ranged GET below. Serially (GET, then a second full
+        // connection for the retriever) the probe routinely blew its
+        // 1.8 s budget on mobile networks, demoting good streams to
+        // unvalidated and making the scheduler sit out its fallback
+        // wait on every match. The retriever thread is daemon and
+        // bounded by the latch wait; the scheduler's own abandonment
+        // timeout still caps the whole probe.
+        val retrieverLatch = java.util.concurrent.CountDownLatch(1)
+        val retrieverMs = java.util.concurrent.atomic.AtomicReference<Long?>(null)
+        kotlin.concurrent.thread(isDaemon = true, name = "pinely-probe-meta") {
+            retrieverMs.set(retrieverDurationMs(url))
+            retrieverLatch.countDown()
+        }
         var connection: HttpURLConnection? = null
         try {
             // Manual redirect hops: an http Location is upgraded to
@@ -85,7 +99,18 @@ internal object StreamProbe {
                 return Result(Verdict.UNVALIDATED, reason = "流探测 Range 不被接受")
             }
             if (status >= 400) {
-                return rejected("流探测 HTTP $status")
+                // 404/410: the object is gone, definite rejection.
+                // 401/403/429/5xx are often probe-specific (CDN
+                // anti-hotlink on this UA, rate limit, transient
+                // edge error) while the player — different UA, a
+                // second later — succeeds; iOS has no probe at all
+                // and just tries to load. Demote to last-resort
+                // instead of discarding a possibly-good full track.
+                return if (status == 404 || status == 410) {
+                    rejected("流探测 HTTP $status")
+                } else {
+                    Result(Verdict.UNVALIDATED, reason = "流探测 HTTP $status")
+                }
             }
             if (!conn.url.protocol.equals("https", ignoreCase = true)) {
                 return rejected("流最终地址非 https")
@@ -110,7 +135,11 @@ internal object StreamProbe {
             ) {
                 return rejected("流体积异常小（$totalBytes 字节）")
             }
-            val durationMs = retrieverDurationMs(url)
+            // Join the concurrent retriever (started above); cap the
+            // extra wait so a hung retriever cannot stretch the probe
+            // past usefulness — null demotes to unvalidated.
+            retrieverLatch.await(1_200, java.util.concurrent.TimeUnit.MILLISECONDS)
+            val durationMs = retrieverMs.get()
             if (durationMs == null && totalBytes != null &&
                 trackDurationMs >= 90_000 &&
                 totalBytes * 1_000 / trackDurationMs < MIN_BYTES_PER_SECOND
@@ -212,6 +241,12 @@ internal object StreamProbe {
             range.substringAfterLast('/', "")
                 .toLongOrNull()?.takeIf { it > 0 }?.let { return it }
         }
+        // A 206 without Content-Range: Content-Length is only the
+        // 64 KB slice we asked for, NOT the file size. Treating it
+        // as the total made bytes/second look like a preview
+        // fragment and rejected full tracks whenever the retriever
+        // also failed. Unknown is the honest answer here.
+        if (connection.responseCode == 206) return null
         return connection.contentLengthLong.takeIf { it > 0 }
     }
 

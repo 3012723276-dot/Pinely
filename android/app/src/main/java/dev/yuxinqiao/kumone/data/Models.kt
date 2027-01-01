@@ -26,6 +26,15 @@ data class Track(
     val grey: Boolean = false,
     /** VIP-only track (iOS fee == 1): drives the VIP标 on rows. */
     val vip: Boolean = false,
+    /** Real album id/mid (网易云 album id, QQ albumMid, 汽水 album id),
+     *  filled by the platform parsers. Plugin musicInfo forwards it
+     *  (Dialen/星海 send albumId to their backends); it used to live
+     *  only in side registries the plugin runtime could not reach,
+     *  so plugins always received "". Null when the source payload
+     *  did not carry one. */
+    val albumId: String? = null,
+    /** QQ file media_mid (strMediaMid), for plugin musicInfo. */
+    val mediaMid: String? = null,
 ) {
     val key: String get() = "${platform.name}:$id"
 }

@@ -1002,6 +1002,7 @@ fun DownloadedPage(
     play: (List<Track>, Int) -> Unit,
     message: (String) -> Unit,
     onCoverFlowActiveChanged: (Boolean) -> Unit = {},
+    onDownloadTasksSelectedChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val manager = remember { LibraryData.downloads(context) }
@@ -1010,6 +1011,11 @@ fun DownloadedPage(
     val tasks = records.filter { !it.isDownloaded }
         .sortedByDescending { it.status.isWorking }
     var tab by remember { mutableIntStateOf(0) }
+    // 横屏照 iOS：已下载放行封面流，下载任务 tab 锁竖屏。
+    SideEffect { onDownloadTasksSelectedChanged(tab == 1) }
+    DisposableEffect(Unit) {
+        onDispose { onDownloadTasksSelectedChanged(false) }
+    }
     var selecting by remember { mutableStateOf(false) }
     var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingRemoval by remember { mutableStateOf<List<DownloadRecord>?>(null) }
@@ -1692,6 +1698,7 @@ fun LibraryPage(
     openPlaylist: (Playlist) -> Unit,
     message: (String) -> Unit,
     onCoverFlowActiveChanged: (Boolean) -> Unit = {},
+    onPortraitLockChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val libraryClients = remember { LibraryData.clients(context) }
@@ -1700,10 +1707,23 @@ fun LibraryPage(
     // 横屏封面流全屏：通知父层隐藏迷你播放条+底部菜单；离开资料库
     // 或进子路由必须恢复，别把底栏永久吞了。
     DisposableEffect(Unit) {
-        onDispose { onCoverFlowActiveChanged(false) }
+        onDispose {
+            onCoverFlowActiveChanged(false)
+            onPortraitLockChanged(false)
+        }
     }
     SideEffect {
         if (route != LibRoute.MAIN) onCoverFlowActiveChanged(false)
+    }
+    // 横屏照 iOS：资料库内部最近播放/听歌报告锁竖屏，下载任务
+    // tab 由 DownloadedPage 回报；其余路由 (收藏/本地/云盘/每日
+    // 推荐/已下载/我的歌单/资料库主页) 放行横屏封面流。
+    var libraryDownloadTasksSelected by remember { mutableStateOf(false) }
+    SideEffect {
+        onPortraitLockChanged(
+            route == LibRoute.RECENT || route == LibRoute.REPORT ||
+                (route == LibRoute.DOWNLOADED && libraryDownloadTasksSelected),
+        )
     }
 
     when (route) {
@@ -1744,6 +1764,9 @@ fun LibraryPage(
                 play = play,
                 message = message,
                 onCoverFlowActiveChanged = onCoverFlowActiveChanged,
+                onDownloadTasksSelectedChanged = {
+                    libraryDownloadTasksSelected = it
+                },
             )
             return
         }
