@@ -74,6 +74,8 @@ class PlaybackService : MediaSessionService() {
             // Keep CPU/network awake while streaming in the background.
             // Requires android.permission.WAKE_LOCK (declared in the manifest).
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            // 拔耳机暂停，别外放（iOS 后台没声音修复的安卓对应）
+            .setHandleAudioBecomingNoisy(true)
             .build()
 
         // Tapping the media notification returns to the app.

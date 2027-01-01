@@ -1,5 +1,6 @@
 package dev.yuxinqiao.kumone.data.soda
 
+import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
 import org.json.JSONArray
 import org.json.JSONObject
@@ -36,22 +37,36 @@ internal class SodaReporter(
     )
 
     private val lock = Any()
+    private val flushing = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastReportTrackId: String? = null
     private var lastReportAtMs: Long = 0L
     private var cachedUserId: Pair<String, String>? = null // accountId -> userId
 
     fun reportPlayStart(track: Track) {
         if (track.id.isEmpty()) return
-        enqueue(track.id, seconds = 0)
-        sendApplog(
-            events = listOf(applogEvent("audio_play", track.id, JSONObject())),
-            isPlaying = true,
-        )
-        reportPlayAction(track.id)
+        // Three legs in parallel (iOS v0.1.9): a slow recently-played
+        // write must not delay audio_play / pc/action.
+        listOf<() -> Unit>(
+            { enqueue(track.id, seconds = 0) },
+            {
+                sendApplog(
+                    events = listOf(applogEvent("audio_play", track.id, JSONObject())),
+                    isPlaying = true,
+                )
+            },
+            { reportPlayAction(track.id) },
+        ).forEach { leg ->
+            Thread { runCatching { leg() } }.apply { isDaemon = true }.start()
+        }
     }
 
-    fun reportPlayFinish(track: Track, seconds: Int) {
-        if (seconds < 5 || track.id.isEmpty()) return
+    fun reportPlayFinish(track: Track, seconds: Int, finished: Boolean = true) {
+        if (track.id.isEmpty()) return
+        if (seconds < 5) {
+            // Still flush the start write so it does not strand.
+            flushOutbox()
+            return
+        }
         val playedMs = seconds * 1000L
         val totalSeconds = track.durationMs / 1000.0
         val pct = if (totalSeconds > 0) {
@@ -59,7 +74,22 @@ internal class SodaReporter(
         } else {
             0.0
         }
-        sendApplog(
+        if (!finished) {
+            // User skipped: only audio_over(next), never the finish
+            // trio (iOS v0.1.9 — skipping no longer counts as finishing).
+            sendApplog(
+                events = listOf(
+                    applogEvent(
+                        "audio_over", track.id,
+                        JSONObject()
+                            .put("duration", playedMs)
+                            .put("duration_pct", pct)
+                            .put("audio_over_status", "next"),
+                    ),
+                ),
+                isPlaying = false,
+            )
+        } else sendApplog(
             events = listOf(
                 applogEvent(
                     "audio_over", track.id,
@@ -168,7 +198,14 @@ internal class SodaReporter(
         if (store.activeCookie() == null) return
         try {
             val deviceId = store.storedPcDevice()?.id ?: store.applogFallbackDeviceId()
-            val body = applogBody(deviceId, sodaUserId(), isPlaying, events)
+            val userId = sodaUserId()
+            if (userId.isEmpty()) {
+                RunLog.logThrottled(
+                    RunLog.Level.WARN, "qishui", "applog-no-user-id",
+                    "汽水 applog 无 user_id，听歌时长可能不计入",
+                )
+            }
+            val body = applogBody(deviceId, userId, isPlaying, events)
             val payload = body.toString().toByteArray(Charsets.UTF_8)
             val stub = MessageDigest.getInstance("MD5").digest(payload)
                 .joinToString("") { "%02X".format(it) }
@@ -246,8 +283,6 @@ internal class SodaReporter(
     private fun enqueue(trackId: String, seconds: Int) {
         if (trackId.isEmpty() || store.activeCookie() == null) return
         synchronized(lock) {
-            lastReportTrackId = trackId
-            lastReportAtMs = System.currentTimeMillis()
             val entries = loadOutbox().filter { it.trackId != trackId }.toMutableList()
             entries += OutboxEntry(UUID.randomUUID().toString(), trackId, seconds)
             while (entries.size > 500) entries.removeAt(0)
@@ -263,6 +298,24 @@ internal class SodaReporter(
      */
     fun flushOutbox() {
         if (store.activeCookie() == null) return
+        // Single-flight: concurrent flushes used to double-write.
+        if (!flushing.compareAndSet(false, true)) return
+        try {
+            // Loop so entries enqueued during a flush are not
+            // stranded until the next report.
+            var rounds = 0
+            do {
+                val before = synchronized(lock) { loadOutbox().map { it.id }.toSet() }
+                flushOutboxLocked()
+                val after = synchronized(lock) { loadOutbox() }
+                rounds++
+            } while (rounds < 3 && after.any { it.id !in before && it.attempts == 0 })
+        } finally {
+            flushing.set(false)
+        }
+    }
+
+    private fun flushOutboxLocked() {
         val entries = synchronized(lock) { loadOutbox() }
         if (entries.isEmpty()) return
         val done = HashSet<String>()
@@ -286,6 +339,11 @@ internal class SodaReporter(
         }
         if (done.isEmpty() && bumped.isEmpty()) return
         synchronized(lock) {
+            // Only a readback-verified landing counts as reported.
+            entries.filter { it.id in done }.lastOrNull()?.let {
+                lastReportTrackId = it.trackId
+                lastReportAtMs = System.currentTimeMillis()
+            }
             val remaining = loadOutbox()
                 .filter { it.id !in done }
                 .map { entry ->

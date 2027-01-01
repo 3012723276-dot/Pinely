@@ -162,7 +162,7 @@ class AudioSourceScheduler(
         // Order is exactly the 设置 → 查看音源 list order; there is no
         // separate plugin/builtin priority setting.
         val rows = order
-            .filter { (it.enabled || it.locked) && providers[it.id] != null }
+            .filter { it.enabled && providers[it.id] != null }
         if (rows.isEmpty()) {
             logger(
                 RunLog.Level.WARN,
@@ -329,7 +329,7 @@ class AudioSourceScheduler(
         val url = when {
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.startsWith("http://", ignoreCase = true) ->
-                "https://" + trimmed.substring("http://".length)
+                upgradeHttpUrl(trimmed)
             else -> {
                 logger(
                     RunLog.Level.WARN,

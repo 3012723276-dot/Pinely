@@ -73,7 +73,8 @@ class LocalStore(context: Context) {
                 AudioSourceItem(
                     id = obj.getString("id"),
                     name = obj.getString("name"),
-                    locked = obj.optBoolean("locked"),
+                    // iOS v0.1.9: QQ/汽水/pyncmd unlocked; ignore saved locked.
+                    locked = false,
                     enabled = obj.optBoolean("enabled", true),
                     note = obj.optString("note").takeIf { it.isNotBlank() },
                 )
@@ -107,9 +108,8 @@ class LocalStore(context: Context) {
                 JSONObject()
                     .put("id", item.id)
                     .put("name", item.name)
-                    .put("locked", item.locked)
-                    // Locked rows can never be switched off.
-                    .put("enabled", if (item.locked) true else item.enabled)
+                    .put("locked", false)
+                    .put("enabled", item.enabled)
                     .put("note", item.note ?: ""),
             )
         }

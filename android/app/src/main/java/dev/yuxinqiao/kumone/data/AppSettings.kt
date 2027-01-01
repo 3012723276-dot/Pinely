@@ -148,7 +148,7 @@ class AppSettings(context: Context) {
 
     // Boolean switches, defaults copied from iOS SettingsManager.init.
     var enableUnblock: Boolean by boolState(KEY_UNBLOCK, true); private set
-    var enablePluginAudioSources: Boolean by boolState(KEY_PLUGIN_SOURCES, true); private set
+    var enablePluginAudioSources: Boolean by mutableStateOf(migratedEnablePluginAudioSources()); private set
     var openAlbumOnArtworkClick: Boolean by boolState(KEY_OPEN_ALBUM, true); private set
     var lockScreenLyrics: Boolean by boolState(KEY_LOCK_SCREEN_LYRICS, true); private set
     var showLyricsTranslation: Boolean by boolState(KEY_SHOW_TRANSLATION, true); private set
@@ -156,7 +156,7 @@ class AppSettings(context: Context) {
     var autoCheckUpdates: Boolean by boolState(KEY_AUTO_UPDATE, true); private set
     var fluidNowPlayingBackground: Boolean by boolState(KEY_FLUID_BG, true); private set
     var coverFlowEnabled: Boolean by boolState(KEY_COVER_FLOW, true); private set
-    var showMembershipBadge: Boolean by boolState(KEY_MEMBERSHIP_BADGE, false); private set
+    var showMembershipBadge: Boolean by mutableStateOf(migratedShowMembershipBadge()); private set
     var showMainWindowAmbientBackground: Boolean by boolState(KEY_AMBIENT_BG, true); private set
     var hasSeenOnboarding: Boolean by boolState(KEY_ONBOARDING, false); private set
     var enableAudioCache: Boolean by boolState(KEY_AUDIO_CACHE, true); private set
@@ -260,6 +260,36 @@ class AppSettings(context: Context) {
         prefs.edit().putInt(KEY_AUDIO_CACHE_SIZE, normalized).apply()
     }
 
+    /**
+     * 「显示会员标识」默认打开 (mirrors iOS v0.1.9): first run after the
+     * change forces it on once — including upgraders who had it stored off —
+     * and records the migration; afterwards the stored value wins, so a
+     * manual off never bounces back.
+     */
+    private fun migratedShowMembershipBadge(): Boolean {
+        if (prefs.getBoolean(KEY_MEMBERSHIP_BADGE_DEFAULT_ON, false)) {
+            return prefs.getBoolean(KEY_MEMBERSHIP_BADGE, true)
+        }
+        prefs.edit()
+            .putBoolean(KEY_MEMBERSHIP_BADGE, true)
+            .putBoolean(KEY_MEMBERSHIP_BADGE_DEFAULT_ON, true)
+            .apply()
+        return true
+    }
+
+    /** 「启用插件音源」默认开启 (iOS v0.1.9): one-time force-on for
+     *  upgraders who had it stored off; manual off afterwards stays off. */
+    private fun migratedEnablePluginAudioSources(): Boolean {
+        if (prefs.getBoolean(KEY_PLUGIN_SOURCES_DEFAULT_ON, false)) {
+            return prefs.getBoolean(KEY_PLUGIN_SOURCES, true)
+        }
+        prefs.edit()
+            .putBoolean(KEY_PLUGIN_SOURCES, true)
+            .putBoolean(KEY_PLUGIN_SOURCES_DEFAULT_ON, true)
+            .apply()
+        return true
+    }
+
     private fun boolState(key: String, default: Boolean) =
         mutableStateOf(prefs.getBoolean(key, default))
 
@@ -292,8 +322,13 @@ class AppSettings(context: Context) {
         const val KEY_FLUID_BG = "settings.fluidNowPlayingBackground"
         const val KEY_COVER_FLOW = "settings.coverFlowEnabled"
         const val KEY_MEMBERSHIP_BADGE = "settings.showMembershipBadge"
+        // One-time default-on migration marker, same key as iOS.
+        const val KEY_MEMBERSHIP_BADGE_DEFAULT_ON =
+            "settings.showMembershipBadgeDefaultOn20261228"
         const val KEY_AUDIO_CACHE = "settings.enableAudioCache"
         const val KEY_PLUGIN_SOURCES = "settings.enablePluginAudioSources"
+        const val KEY_PLUGIN_SOURCES_DEFAULT_ON =
+            "settings.enablePluginAudioSourcesDefaultOn20261228"
         const val KEY_AUDIO_CACHE_SIZE = "settings.audioCacheSizeMB"
         const val KEY_AUDIO_CACHE_AUTO = "settings.audioCacheAutomatic"
         // Android-only key (iOS has no UI-scale setting).

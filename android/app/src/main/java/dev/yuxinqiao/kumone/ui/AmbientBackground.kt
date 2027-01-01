@@ -161,8 +161,47 @@ fun rememberAmbientBackgroundColor(base: Color, darkTheme: Boolean): Color {
 
 private val ambientColorCache = ConcurrentHashMap<String, Color>()
 
+/**
+ * Detail-page background tinted by that playlist's own cover
+ * (local liked-cover bytes win over the platform URL, so a custom
+ * cover recolours the page too — iOS cover-sync parity).
+ */
+@Composable
+fun rememberCoverTintedBackground(
+    base: Color,
+    darkTheme: Boolean,
+    coverBytes: ByteArray?,
+    coverUrl: String?,
+): Color {
+    var primary by remember { mutableStateOf<Color?>(null) }
+    LaunchedEffect(coverBytes, coverUrl) {
+        primary = withContext(Dispatchers.IO) {
+            val bitmap = coverBytes?.let {
+                runCatching {
+                    BitmapFactory.decodeByteArray(it, 0, it.size)
+                }.getOrNull()
+            } ?: coverUrl?.takeIf { it.isNotBlank() }
+                ?.let { loadCoverBitmapForAmbient(it) }
+            bitmap?.let { extractArtworkPrimary(it) }
+        }
+    }
+    val target = primary?.let {
+        lerp(base, it, ambientGradientOpacity(darkTheme, 1f))
+    } ?: base
+    val animated by animateColorAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 600),
+        label = "coverTintedBackground",
+    )
+    return animated
+}
+
 private fun extractArtworkPrimary(url: String): Color? {
     val bitmap = loadCoverBitmapForAmbient(url) ?: return null
+    return extractArtworkPrimary(bitmap)
+}
+
+private fun extractArtworkPrimary(bitmap: Bitmap): Color? {
     val tiny = try {
         Bitmap.createScaledBitmap(bitmap, 10, 10, true)
     } catch (error: Exception) {

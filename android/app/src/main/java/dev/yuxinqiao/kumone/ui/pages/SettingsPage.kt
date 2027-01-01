@@ -98,7 +98,7 @@ import kotlinx.coroutines.withContext
  * [AppSettings]; the coordinator consumes them in the main UI.
  */
 
-private enum class SettingsSubPage { MAIN, STORAGE, ABOUT, RUN_LOG, ONBOARDING, BUG_REPORT, SUPPORT }
+private enum class SettingsSubPage { MAIN, STORAGE, ABOUT, RUN_LOG, CHANGELOG, ONBOARDING, BUG_REPORT, SUPPORT }
 
 @Composable
 fun SettingsPage(
@@ -142,6 +142,9 @@ fun SettingsPage(
             onBack = { subPage = SettingsSubPage.MAIN },
             onOpenRunLog = { subPage = SettingsSubPage.RUN_LOG },
             message = message,
+        )
+        SettingsSubPage.CHANGELOG -> ChangelogPage(
+            onBack = { subPage = SettingsSubPage.MAIN },
         )
         SettingsSubPage.RUN_LOG -> RunLogPage(
             onBack = { subPage = SettingsSubPage.MAIN },
@@ -335,20 +338,6 @@ private fun SettingsMainPage(
     PageScaffold(
         title = t("设置"),
         onBack = onBack,
-        trailing = {
-            // iOS settings sheet: 完成 capsule, top right.
-            Text(
-                text = t("完成"),
-                fontSize = 13.5.sp,
-                lineHeight = 17.sp,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .clickable { onBack() }
-                    .padding(horizontal = 14.dp, vertical = 5.dp),
-            )
-        },
     ) {
         // ---- 播放 ----
         item { PageSectionHeader(t("播放")) }
@@ -725,6 +714,11 @@ private fun SettingsMainPage(
                     title = t("运行日志"),
                     glyph = PinelyGlyph.Queue,
                     onClick = { openSubPage(SettingsSubPage.RUN_LOG) },
+                )
+                PageRow(
+                    title = t("更新日志"),
+                    glyph = PinelyGlyph.Queue,
+                    onClick = { openSubPage(SettingsSubPage.CHANGELOG) },
                 )
                 PageRow(
                     title = t("检查更新"),

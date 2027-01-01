@@ -122,7 +122,7 @@ class PlayerEngine(context: Context) {
      * reporting settles on — without it reportPlayFinish never ran
      * and QQ counts/duration never moved.
      */
-    var onTrackFinished: ((Track, Int) -> Unit)? = null
+    var onTrackFinished: ((Track, Int, Boolean) -> Unit)? = null
 
     /**
      * Called on the main thread when playback reaches the end of the
@@ -145,13 +145,22 @@ class PlayerEngine(context: Context) {
         sessionLastTickMs = System.currentTimeMillis()
     }
 
-    private fun settleSession() {
+    /** [finished] is true only when the track played to its end;
+     *  a user skip settles with false so reporters never claim a
+     *  finish that did not happen (iOS v0.1.9 Soda reporting). */
+    private fun settleSession(finished: Boolean = false) {
         val track = sessionTrack ?: return
         sessionTrack = null
         val seconds = (sessionListenedMs / 1000L).toInt()
         sessionListenedMs = 0L
-        if (seconds > 0) onTrackFinished?.invoke(track, seconds)
+        if (seconds > 0) onTrackFinished?.invoke(track, seconds, finished)
     }
+
+    // Shuffle history (iOS v0.1.8): indices actually played, oldest
+    // first. Previous in shuffle pops this instead of drawing a
+    // random track, so one tap returns to the song just heard.
+    private val playHistory = ArrayDeque<Int>()
+    private var lastPlayedIndex = -1
 
     /** Called on the main thread with a user-facing error message. */
     var onError: ((String) -> Unit)? = null
@@ -225,9 +234,20 @@ class PlayerEngine(context: Context) {
     // and whether this episode already produced its one warn.
     private var bufferingSinceMs = 0L
     private var bufferingStallLogged = false
+    private var bufferingRecovered = false
+    private var suppressHistoryPush = false
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            syncPlayingState()
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(reason: Int) {
+            // Audio-focus suppression used to look like silent
+            // "playing" in the UI; log it and resync state.
+            if (reason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                RunLog.warn("player", "播放被系统压制（音频焦点），reason=$reason")
+            }
             syncPlayingState()
         }
 
@@ -240,6 +260,7 @@ class PlayerEngine(context: Context) {
                     consecutiveFailures = 0
                     bufferingSinceMs = 0L
                     bufferingStallLogged = false
+                    bufferingRecovered = false
                     syncPositionAndDuration()
                 }
                 Player.STATE_BUFFERING -> {
@@ -331,6 +352,8 @@ class PlayerEngine(context: Context) {
                 repeatModeState = RepeatMode.OFF
             }
             queueState = tracks
+            playHistory.clear()
+            lastPlayedIndex = -1
             consecutiveFailures = 0
             playAt(index.coerceIn(tracks.indices))
         }
@@ -348,6 +371,8 @@ class PlayerEngine(context: Context) {
             isRoamingModeState = false
             consecutiveFailures = 0
             if (queueState.isEmpty() || currentIndexState !in queueState.indices) {
+                playHistory.clear()
+                lastPlayedIndex = -1
                 queueState = listOf(track)
                 playAt(0)
                 return@withContext
@@ -358,6 +383,10 @@ class PlayerEngine(context: Context) {
                 return@withContext
             }
             val insertAt = (currentIndexState + 1).coerceAtMost(queueState.size)
+            for (i in playHistory.indices) {
+                if (playHistory[i] >= insertAt) playHistory[i] = playHistory[i] + 1
+            }
+            if (lastPlayedIndex >= insertAt) lastPlayedIndex += 1
             queueState = queueState.toMutableList().apply { add(insertAt, track) }
             playAt(insertAt)
         }
@@ -391,6 +420,7 @@ class PlayerEngine(context: Context) {
             if (player.playbackState == Player.STATE_ENDED) {
                 player.seekTo(0L)
                 positionMsState = 0L
+                currentTrack?.let { beginSession(it); onTrackStarted?.invoke(it) }
             }
             player.play()
             isPlayingState = true
@@ -408,7 +438,8 @@ class PlayerEngine(context: Context) {
         if (queueState.isEmpty()) return
         // Standard player behaviour: well into a track, "previous" restarts it.
         val player = controller
-        if (player != null && positionMsState > RESTART_THRESHOLD_MS &&
+        if (player != null && !shuffleState &&
+            positionMsState > RESTART_THRESHOLD_MS &&
             currentIndexState in queueState.indices
         ) {
             player.seekTo(0L)
@@ -420,6 +451,8 @@ class PlayerEngine(context: Context) {
             return
         }
         val target = when {
+            shuffleState && playHistory.isNotEmpty() ->
+                playHistory.removeLast().coerceIn(queueState.indices)
             shuffleState && queueState.size > 1 -> randomIndexExcept(currentIndexState)
             currentIndexState > 0 -> currentIndexState - 1
             repeatModeState == RepeatMode.ALL && queueState.isNotEmpty() ->
@@ -427,6 +460,9 @@ class PlayerEngine(context: Context) {
             else -> 0
         }
         consecutiveFailures = 0
+        // Going back must not push the track we leave, or repeated
+        // Previous ping-pongs instead of walking the history.
+        suppressHistoryPush = true
         scope.launch { playAt(target) }
     }
 
@@ -693,8 +729,18 @@ class PlayerEngine(context: Context) {
         if (forced) {
             currentSourceNameState = forcedSourceName
         }
-        if (!forced) beginSession(track)
-        onTrackStarted?.invoke(track)
+        if (!forced) {
+            if (!suppressHistoryPush &&
+                lastPlayedIndex in queueState.indices && lastPlayedIndex != index
+            ) {
+                playHistory.addLast(lastPlayedIndex)
+                while (playHistory.size > 200) playHistory.removeFirst()
+            }
+            suppressHistoryPush = false
+            lastPlayedIndex = index
+            beginSession(track)
+        }
+        if (!forced) onTrackStarted?.invoke(track)
         prefetchNext(index)
         scheduleLockScreenLyricsFetch(track)
         refreshLockScreenLyrics()
@@ -859,7 +905,7 @@ class PlayerEngine(context: Context) {
             player.play()
             positionMsState = 0L
             isPlayingState = true
-            settleSession()
+            settleSession(finished = true)
             currentTrack?.let { beginSession(it); onTrackStarted?.invoke(it) }
             return
         }
@@ -868,12 +914,13 @@ class PlayerEngine(context: Context) {
             // End of queue with repeat off: stop on the last track.
             // Roaming refills from onQueueExhausted instead of ending.
             RunLog.info("player", "队列播放完毕")
-            settleSession()
+            settleSession(finished = true)
             isPlayingState = false
             positionMsState = durationMsState
             onQueueExhausted?.invoke()
             return
         }
+        settleSession(finished = true)
         scope.launch { playAt(target) }
     }
 
@@ -992,6 +1039,30 @@ class PlayerEngine(context: Context) {
                             "缓冲卡顿：《${currentTrack?.title}》已缓冲 " +
                                 "${bufferingForMs / 1000}s 仍未就绪",
                         )
+                    }
+                    // Watchdog (iOS 后台没声音修复): a long buffering
+                    // stall first re-prepares at the current position,
+                    // then re-resolves the track if still stuck.
+                    if (bufferingForMs >= 15_000L && !bufferingRecovered &&
+                        controller?.playWhenReady == true
+                    ) {
+                        bufferingRecovered = true
+                        RunLog.warn("player", "缓冲卡死看门狗：重新准备播放")
+                        controller?.let { player ->
+                            val pos = player.currentPosition
+                            player.prepare()
+                            if (pos > 0L) player.seekTo(pos)
+                            player.play()
+                        }
+                    } else if (bufferingForMs >= 35_000L &&
+                        controller?.playWhenReady == true &&
+                        currentIndexState in queueState.indices
+                    ) {
+                        bufferingSinceMs = System.currentTimeMillis()
+                        bufferingRecovered = false
+                        bufferingStallLogged = false
+                        RunLog.warn("player", "缓冲卡死看门狗：重新解析当前歌曲")
+                        scope.launch { playAt(currentIndexState) }
                     }
                     // Listened-time tick: only while really playing.
                     val nowMs = System.currentTimeMillis()

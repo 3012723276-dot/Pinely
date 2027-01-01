@@ -1117,20 +1117,25 @@ private fun LandscapeLayout(
     // iOS：横向 padding 48，高 < 500 时纵向 padding 24 否则 40；
     // 安卓横屏宽 < 720dp 时横向收 32，免得双列被挤没；矮屏再收
     // 纵向 padding，免得封面被剩余高度挤成小圆。
-    val horizontalPadding = if (maxWidthDp < 720.dp) 32.dp else 48.dp
+    val horizontalPadding = if (maxHeightDp < 420.dp) 24.dp else if (maxWidthDp < 720.dp) 32.dp else 48.dp
     val verticalPadding = when {
-        maxHeightDp < 420.dp -> 12.dp
+        maxHeightDp < 420.dp -> 8.dp
         maxHeightDp < 500.dp -> 24.dp
         else -> 40.dp
     }
-    val columnSpacing = if (maxHeightDp < 420.dp) 12.dp else 26.dp
-    // 封面边长按左列高度预算算：先扣掉歌名/歌手、进度条、控制行
-    // 和纵向 padding，剩多少给封面（上限照 iOS 340 / 宽*0.32）。
-    // 之前拿剩余高度算被挤没、后来固定最小 120 又可能顶爆矮屏
-    // （界面大小放大后有效高度更小）；预算式保证封面永远可见、
-    // 控制行不被挤出屏幕。
+    val columnSpacing = if (maxHeightDp < 420.dp) 14.dp else 26.dp
+    // 封面边长按左列高度预算算（照 iOS regularLayout 比例：封面
+    // 是左列主角，上限 340 / 宽*0.32）。矮屏时歌名/进度/控制的
+    // 预留按实际高度紧算（歌名歌手约 46、进度条约 34、控制行
+    // 58、间隔 10+10），别拿宽松预留把封面挤扁——之前预留
+    // 230dp，360dp 高的横屏封面只剩约 130dp，左列又宽又扁。
+    val tight = maxHeightDp < 420.dp
     val reservedHeight = verticalPadding * 2 + columnSpacing +
-        54.dp + 14.dp + 48.dp + 14.dp + 64.dp
+        (if (tight) 46.dp else 54.dp) +
+        (if (tight) 10.dp else 14.dp) +
+        (if (tight) 34.dp else 48.dp) +
+        (if (tight) 10.dp else 14.dp) +
+        (if (tight) 80.dp else 64.dp)
     val artworkSize = minOf(
         340.dp,
         maxWidthDp * 0.32f,
@@ -1165,9 +1170,12 @@ private fun LandscapeLayout(
                 // 左列：封面/唱片 + 歌名/歌手 + 进度条 + 控制行
                 Column(
                     modifier = Modifier
-                        .weight(1f)
+                        // Android landscape proportion (not iOS): left
+                        // column narrower than lyrics so the cover
+                        // block reads tall, not wide and flat.
+                        .weight(0.88f)
                         .fillMaxHeight()
-                        .padding(end = if (showsRightColumn) 30.dp else 0.dp),
+                        .padding(end = if (showsRightColumn) 24.dp else 0.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.weight(1f))
@@ -1222,7 +1230,7 @@ private fun LandscapeLayout(
                     // 爱心在下方控制行首槽，歌名行不带爱心）。
                     Column(
                         modifier = Modifier
-                            .widthIn(max = 400.dp)
+                            .widthIn(max = artworkSize + 60.dp)
                             .fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
@@ -1246,19 +1254,20 @@ private fun LandscapeLayout(
                             centered = true,
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(if (tight) 10.dp else 14.dp))
                     PlayerScrubber(
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
                         onSeek = callbacks.onSeek,
+                        timesInline = true,
                         modifier = Modifier
-                            .widthIn(max = 380.dp)
+                            .widthIn(max = artworkSize + 80.dp)
                             .fillMaxWidth(),
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(if (tight) 10.dp else 14.dp))
                     Box(
                         modifier = Modifier
-                            .widthIn(max = 420.dp)
+                            .widthIn(max = artworkSize + 90.dp)
                             .fillMaxWidth(),
                     ) {
                         // iOS regular 控制行四模式统一：爱心/队列/上一首/
@@ -1277,7 +1286,7 @@ private fun LandscapeLayout(
                 if (showsRightColumn) {
                     Column(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.12f)
                             .fillMaxHeight(),
                     ) {
                         Box(
@@ -2037,6 +2046,7 @@ private fun PlayerScrubber(
     durationMs: Long,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    timesInline: Boolean = false,
 ) {
     var dragFraction by remember { mutableStateOf<Float?>(null) }
     var widthPx by remember { mutableStateOf(0) }
@@ -2045,6 +2055,42 @@ private fun PlayerScrubber(
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
+    }
+    val currentText = formatDuration(
+        if (dragFraction != null) {
+            (fraction * durationMs).toLong()
+        } else {
+            positionMs.coerceAtLeast(0L)
+        },
+    )
+    if (timesInline) {
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = currentText,
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.55f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Box(modifier = Modifier.weight(1f)) {
+                PlayerScrubberBar(
+                    fraction = fraction,
+                    dragFraction = dragFraction,
+                    durationMs = durationMs,
+                    onSeek = onSeek,
+                    onDrag = { dragFraction = it },
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = formatDuration(durationMs),
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.55f),
+            )
+        }
+        return
     }
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
@@ -2137,6 +2183,79 @@ private fun PlayerScrubber(
                 text = formatDuration(durationMs),
                 fontSize = 11.sp,
                 color = Color.White.copy(alpha = 0.55f),
+            )
+        }
+    }
+}
+
+/** The scrubber bar alone, for the landscape inline-times row. */
+@Composable
+private fun PlayerScrubberBar(
+    fraction: Float,
+    dragFraction: Float?,
+    durationMs: Long,
+    onSeek: (Long) -> Unit,
+    onDrag: (Float?) -> Unit,
+) {
+    var widthPx by remember { mutableStateOf(0) }
+    val density = LocalDensity.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(14.dp)
+            .onSizeChanged { widthPx = it.width }
+            .pointerInput(durationMs) {
+                detectTapGestures { offset ->
+                    if (durationMs > 0 && size.width > 0) {
+                        onSeek(
+                            ((offset.x / size.width).coerceIn(0f, 1f) *
+                                durationMs).toLong(),
+                        )
+                    }
+                }
+            }
+            .pointerInput(durationMs) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        if (size.width > 0) {
+                            onDrag((offset.x / size.width).coerceIn(0f, 1f))
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        if (size.width > 0) {
+                            onDrag(
+                                (change.position.x / size.width)
+                                    .coerceIn(0f, 1f),
+                            )
+                        }
+                    },
+                    onDragEnd = {
+                        dragFraction?.let { onSeek((it * durationMs).toLong()) }
+                        onDrag(null)
+                    },
+                    onDragCancel = { onDrag(null) },
+                )
+            }
+            .semantics { contentDescription = t("播放进度") },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Color.White.copy(alpha = 0.25f)),
+        )
+        if (widthPx > 0) {
+            Box(
+                modifier = Modifier
+                    .width(
+                        with(density) { (widthPx * fraction).roundToInt().toDp() }
+                            .coerceAtLeast(4.dp),
+                    )
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White),
             )
         }
     }
@@ -2320,11 +2439,80 @@ private fun ClassicControls(
     showMore: Boolean = true,
     landscape: Boolean = false,
 ) {
+    if (landscape) {
+        // 用户规格：横屏只留上一首/暂停播放/下一首，纯白大图标，
+        // 无胶囊底、无白圆底。
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(70.dp)
+                    .clickable(onClick = callbacks.onPrevious)
+                    .semantics { contentDescription = t("上一首") },
+                contentAlignment = Alignment.Center,
+            ) {
+                PinelyIcon(
+                    glyph = PinelyGlyph.Prev,
+                    color = Color.White,
+                    size = 46.dp,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(80.dp)
+                    .clickable(onClick = callbacks.onTogglePlay)
+                    .semantics {
+                        contentDescription = when {
+                            state.isResolving -> t("音源匹配中")
+                            state.isPlaying -> t("暂停")
+                            else -> t("播放")
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (state.isResolving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(40.dp),
+                        strokeWidth = 3.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    PinelyIcon(
+                        glyph = if (state.isPlaying) {
+                            PinelyGlyph.Pause
+                        } else {
+                            PinelyGlyph.Play
+                        },
+                        color = Color.White,
+                        size = 56.dp,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(70.dp)
+                    .clickable(onClick = callbacks.onNext)
+                    .semantics { contentDescription = t("下一首") },
+                contentAlignment = Alignment.Center,
+            ) {
+                PinelyIcon(
+                    glyph = PinelyGlyph.Next,
+                    color = Color.White,
+                    size = 46.dp,
+                )
+            }
+        }
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ClassicCircleButton(
+        // 横屏只留上一首/播放暂停/下一首（用户规格），爱心等删。
+        if (!landscape) ClassicCircleButton(
             label = if (state.isFavorite) "取消收藏" else "收藏",
             onClick = callbacks.onToggleFavorite,
             modifier = Modifier.weight(1f),

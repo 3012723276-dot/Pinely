@@ -6,13 +6,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,6 +42,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -573,6 +579,8 @@ private fun PluginRow(
     onMoveDown: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    // iOS: swipe left reveals the red delete button (v0.1.9 icon fix).
+    PluginSwipeToDeleteRow(onDelete = onDelete) {
     Column {
         Row(
             modifier = Modifier
@@ -630,15 +638,68 @@ private fun PluginRow(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MoveButtons(canMoveUp, canMoveDown, onMoveUp, onMoveDown)
-                    RowIconButton(
-                        glyph = PinelyGlyph.Trash,
-                        color = MaterialTheme.colorScheme.error,
-                        onClick = onDelete,
-                    )
                 }
             }
         }
         if (showDivider) PageDivider()
+    }
+    }
+}
+
+@Composable
+private fun PluginSwipeToDeleteRow(
+    onDelete: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val deleteWidthPx = with(density) { 88.dp.toPx() }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(PinelyColors.FavoriteRed),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .width(88.dp)
+                    .fillMaxHeight()
+                    .clickable {
+                        offsetX = 0f
+                        onDelete()
+                    },
+            ) {
+                PinelyIcon(glyph = PinelyGlyph.Trash, color = Color.White, size = 18.dp)
+                Text(text = t("删除"), color = Color.White, fontSize = 11.5.sp)
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.toInt(), 0) }
+                .background(MaterialTheme.colorScheme.surface)
+                .pointerInput(onDelete) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            offsetX = if (offsetX < -deleteWidthPx / 2) -deleteWidthPx else 0f
+                        },
+                        onDragCancel = { offsetX = 0f },
+                    ) { _, dragAmount ->
+                        offsetX = (offsetX + dragAmount).coerceIn(-deleteWidthPx, 0f)
+                    }
+                },
+        ) { content() }
+        if (offsetX != 0f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .padding(end = 88.dp)
+                    .clickable { offsetX = 0f },
+            )
+        }
     }
 }
 
@@ -705,7 +766,6 @@ fun AudioSourcesPage(
     }
 
     fun setRowEnabled(row: AudioSourceItem, enabled: Boolean) {
-        if (row.locked) return
         // Plugin rows flip the plugin's own switch too (iOS binds the row
         // directly to plugin.isEnabled); both flags must agree.
         PluginAudioSources.pluginIDFromToken(row.id)?.let { pluginId ->
@@ -748,11 +808,7 @@ fun AudioSourcesPage(
                         ?: row.name
                     // Plugin row shows the plugin switch; locked rows are
                     // always on; other builtin rows show their row flag.
-                    val checked = when {
-                        row.locked -> true
-                        plugin != null -> plugin.isEnabled
-                        else -> row.enabled
-                    }
+                    val checked = if (plugin != null) plugin.isEnabled else row.enabled
                     Column {
                         Row(
                             modifier = Modifier
@@ -796,9 +852,7 @@ fun AudioSourcesPage(
                             )
                             GreenSwitch(
                                 checked = checked,
-                                // Locked rows can be reordered, never switched
-                                // off; the caption below is the iOS explanation.
-                                enabled = !row.locked,
+                                enabled = true,
                                 onCheckedChange = { setRowEnabled(row, it) },
                             )
                         }
@@ -810,11 +864,8 @@ fun AudioSourcesPage(
         item {
             // iOS AudioSourcesView captions, verbatim (long-press drag
             // reorder is implemented on the rows above).
+            // iOS v0.1.9: only the sorting hint remains.
             PageCaption(t("长按拖动可以排序：遇到灰度歌曲时，会按这里排的顺序依次试每个音源能不能播放，排越前越先试"))
-            PageCaption(t("QQ音乐、汽水音乐与 pyncmd 音源固定开启、不能关，但可以排序；取链失败时按上面排的顺序依次找替代链接"))
-            PageCaption(t("pyncmd 是补网易云会员歌曲的：没开通网易云会员时靠它才能听会员歌，所以锁定开启、不能关"))
-            PageCaption(t("导入的插件音源会自动同步到这里，可以开关和排序"))
-            PageCaption(t("因版权问题，部分歌曲目前暂不支持播放，建议从云端导入"))
         }
         item {
             Spacer(Modifier.height(16.dp))

@@ -475,6 +475,7 @@ fun PinelyApp(settings: AppSettings) {
     var sourceBanner by remember { mutableStateOf<String?>(null) }
     var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
     var updateInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showChangelog by remember { mutableStateOf(false) }
     // rememberSaveable：旋转已由 manifest configChanges 挡住不重建，
     // 但深色模式/字体/进程被杀重建时仍要停在播放页，别被关掉。
     var playerExpanded by rememberSaveable(key = "nav-player") { mutableStateOf(false) }
@@ -808,7 +809,7 @@ fun PinelyApp(settings: AppSettings) {
                 lyricsLoading = false
             }
         }
-        engine.onTrackFinished = { track, seconds ->
+        engine.onTrackFinished = { track, seconds, finished ->
             // Duration+count settlement per original platform.
             // QQ/Soda reporters enqueue to a persistent outbox first,
             // so a failed upload retries on the next play instead of
@@ -819,7 +820,7 @@ fun PinelyApp(settings: AppSettings) {
                         is QQPlatformClientImpl ->
                             c.reportPlayFinish(track, seconds)
                         is SodaPlatformClientImpl ->
-                            c.reportPlayFinish(track, seconds)
+                            c.reportPlayFinish(track, seconds, finished)
                         else -> Unit
                     }
                 }.onFailure {
@@ -1456,7 +1457,20 @@ fun PinelyApp(settings: AppSettings) {
             AlertDialog(
                 onDismissRequest = { updateInfo = null },
                 title = { Text(t("发现新版本 %@", version)) },
-                text = { Text(t("下载 APK 安装更新，登录状态与设置保留。")) },
+                text = {
+                    Column {
+                        Text(t("下载 APK 安装更新，登录状态与设置保留。"))
+                        TextButton(onClick = {
+                            updateInfo = null
+                            showChangelog = true
+                        }) {
+                            Text(
+                                t("查看更新日志"),
+                                color = PinelyColors.SpecifiedBlue,
+                            )
+                        }
+                    }
+                },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -1478,6 +1492,20 @@ fun PinelyApp(settings: AppSettings) {
                     TextButton(onClick = { updateInfo = null }) { Text(t("以后再说")) }
                 },
             )
+        }
+
+        if (showChangelog) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                dev.yuxinqiao.kumone.ui.pages.ChangelogPage(
+                    onBack = { showChangelog = false },
+                )
+            }
         }
 
         banner?.let { text ->
@@ -3552,14 +3580,11 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
         val currentResults = results
         when {
             currentArtist != null -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 8.dp, end = 16.dp, top = 10.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                // 歌手主页样式与播放页入口统一：大头像居中+名字+首数。
+                Box(modifier = Modifier.fillMaxWidth()) {
                     Box(
                         modifier = Modifier
+                            .padding(start = 8.dp, top = 10.dp)
                             .size(30.dp)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -3576,14 +3601,17 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
                             size = 16.dp,
                         )
                     }
-                    Spacer(Modifier.width(10.dp))
-                    AvatarImage(url = currentArtist.avatarUrl, size = 34.dp)
-                    Spacer(Modifier.width(9.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp, bottom = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        AvatarImage(url = currentArtist.avatarUrl, size = 100.dp)
+                        Spacer(Modifier.height(10.dp))
                         Text(
                             text = currentArtist.name,
-                            fontSize = 15.sp,
-                            lineHeight = 19.sp,
+                            fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -3591,9 +3619,21 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
                         )
                         if (artistTracks.isNotEmpty()) {
                             Text(
-                                text = t("%lld 首", artistTracks.size),
+                                text = t("%lld 首歌曲", artistTracks.size),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = t("播放热门"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.background,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(MaterialTheme.colorScheme.onSurface)
+                                    .clickable { env.play(artistTracks, 0) }
+                                    .padding(horizontal = 18.dp, vertical = 7.dp),
                             )
                         }
                     }
@@ -4378,7 +4418,7 @@ private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () ->
                     Text(
                         text = t("重新加载"),
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = PinelyColors.SpecifiedBlue,
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -4536,10 +4576,24 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
             onCoverFlowActiveChanged,
         )
     ) return
+    val likedCoverKey = LibLikedCoverStore.coverKeyFor(
+        playlist,
+        ownPlaylist = playlist.ownPlaylist,
+    ) ?: LibLikedCoverStore.coverKeyFor(
+        playlist.copy(name = detailName),
+        ownPlaylist = playlist.ownPlaylist,
+    )
+    val likedCovers by LibLikedCoverStore.covers.collectAsState()
+    val detailBackground = rememberCoverTintedBackground(
+        base = MaterialTheme.colorScheme.background,
+        darkTheme = androidx.compose.foundation.isSystemInDarkTheme(),
+        coverBytes = likedCoverKey?.let { likedCovers[it] },
+        coverUrl = detailCover,
+    )
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(detailBackground)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         SubPageHeader(title = t("歌单"), onBack = onBack)
@@ -4558,14 +4612,6 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
                         // 推荐/收藏歌单 ownPlaylist=false, key 为
                         // null, 只显示平台封面。入口名与详情返回名
                         // 任一认出即算 (iOS PlatformViews 同款)。
-                        val likedCoverKey = LibLikedCoverStore
-                            .coverKeyFor(
-                                playlist,
-                                ownPlaylist = playlist.ownPlaylist,
-                            ) ?: LibLikedCoverStore.coverKeyFor(
-                                playlist.copy(name = detailName),
-                                ownPlaylist = playlist.ownPlaylist,
-                            )
                         LibLikedCoverArtwork(
                             likedCoverKey = likedCoverKey,
                             fallbackUrl = detailCover,

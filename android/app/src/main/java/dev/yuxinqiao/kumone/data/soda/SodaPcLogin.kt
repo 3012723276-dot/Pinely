@@ -47,11 +47,20 @@ import org.json.JSONObject
  * cannot erase from inside a WebView (navigator.platform, touch,
  * WebGL renderer, screen) are why 2046 can still occur.
  *
- * error_code 2046 (extra security verification) is recognised in-page
- * and reported via [SodaLoginCallback.onChallenge2046] with the stage
- * that raised it; there is no challenge page implementation (iOS has
- * none either) — the UI offers verify-in-app + a clean-isolation
- * retry that also rotates the persisted PC device.
+ * error_code 2046 (extra security verification): the 2027-01-01
+ * device log shows it at scan-poll stage with a full std_verify_*
+ * biz_params set and NO verify URL, on a WebView whose UA-metadata
+ * override is unsupported (Android client hints contradicting the
+ * Windows UA — a plausible risk-score trigger, not proven sole
+ * cause). The page therefore (a) shims JS-visible fingerprint
+ * fields to Windows/desktop before sdk-glue loads, and (b) runs
+ * the in-page verification flow: retain biz_params in-page, expand
+ * via /passport/safe/pack_verify_ways_data/, render the official
+ * ucWebSecondVerify component if the SDK exposes it, then resend
+ * check_qrconnect with biz_params + isResend=true on the same
+ * token. If no component is exposed, it logs the value-free pack
+ * response shape and falls back to onChallenge2046. Unverified on
+ * device; iOS still has no challenge implementation.
  */
 interface SodaLoginCallback {
     /** QR content URL to render for the Soda app to scan. */
@@ -79,6 +88,11 @@ interface SodaLoginCallback {
     ) {
         onError(SodaPcLoginHelper.challenge2046Message(stage))
     }
+
+    /** In-page 2046 verification is rendering: UI must expand the
+     * (normally 1dp hidden) login WebView so the user can complete
+     * it. Polling continues in the same page/token. */
+    fun onChallengeVisible() {}
 }
 
 class SodaPcLoginHelper(private val http: SodaHttp) {
@@ -379,6 +393,15 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         }
                     }
                 }
+                "challengeVisible" -> {
+                    RunLog.info("qishui", "汽水2046验证组件已在登录页内显示，等待用户完成验证")
+                    mainHandler.post { if (!cancelled) callback.onChallengeVisible() }
+                }
+                "verifyLog" -> {
+                    // Value-free shape/stage only, never biz_params values.
+                    val text = message.optString("text").take(600)
+                    if (text.isNotEmpty()) RunLog.warn("qishui", text)
+                }
                 "error" -> {
                     val text = message.optString("text")
                         .ifEmpty { "汽水扫码登录失败，请刷新二维码重试" }
@@ -513,8 +536,53 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         private val PAGE_TEMPLATE = """
             <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>登录汽水音乐</title></head><body><script>
+            <title>登录汽水音乐</title><style>
+            html,body{margin:0;padding:0;background:#fff;color:#111;
+              font-family:sans-serif}
+            #pinely-verify{display:none;padding:16px}
+            #pinely-verify h1{font-size:18px;margin:0 0 8px}
+            #pinely-verify p{font-size:14px;color:#555}
+            </style></head><body>
+            <div id="pinely-verify"><h1>汽水安全验证</h1>
+            <p>请完成下方验证，完成后会自动继续登录。</p>
+            <div id="pinely-verify-root"></div></div><script>
             (function () {
+              // Fingerprint consistency shim, installed before
+              // sdk-glue/bdms load: when the WebView cannot override
+              // UA metadata, JS still reports Android/mobile via
+              // navigator.userAgentData + platform + touch, flatly
+              // contradicting the Windows Chrome UA string. Align
+              // the JS-visible fields with that UA. This cannot fix
+              // Sec-CH-UA request headers (only UA-metadata support
+              // can), so it reduces, not eliminates, the tell.
+              try {
+                var brands = [
+                  { brand: 'Not_A Brand', version: '8' },
+                  { brand: 'Chromium', version: '120' },
+                  { brand: 'Google Chrome', version: '120' }];
+                var uaData = {
+                  brands: brands, mobile: false, platform: 'Windows',
+                  getHighEntropyValues: function () {
+                    return Promise.resolve({
+                      architecture: 'x86', bitness: '64',
+                      brands: brands, fullVersionList: brands.map(
+                        function (b) { return { brand: b.brand,
+                          version: b.version + '.0.0.0' }; }),
+                      mobile: false, model: '',
+                      platform: 'Windows', platformVersion: '10.0.0',
+                      uaFullVersion: '120.0.0.0', wow64: false });
+                  },
+                  toJSON: function () { return { brands: brands,
+                    mobile: false, platform: 'Windows' }; } };
+                Object.defineProperty(navigator, 'userAgentData',
+                  { value: uaData, configurable: true });
+                Object.defineProperty(navigator, 'platform',
+                  { value: 'Win32', configurable: true });
+                Object.defineProperty(navigator, 'maxTouchPoints',
+                  { value: 0, configurable: true });
+                Object.defineProperty(navigator, 'vendor',
+                  { value: 'Google Inc.', configurable: true });
+              } catch (e) { /* best-effort shim */ }
               var api = 'https://api.qishui.com';
               var device = { id: '__DEVICE_ID__', install: '__INSTALL_ID__' };
               var post = function (msg) {
@@ -646,6 +714,10 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     var info = challengeInfo(value);
                     err.sodaVerifyUrl = info.url;
                     err.sodaShape = info.shape;
+                    // Retained in-page only (never posted native):
+                    // biz_params drives pack_verify_ways_data and
+                    // the isResend resend of the original request.
+                    err.sodaData = (value && value.data) || {};
                   } else if (code === 2 || code === 7) {
                     err = new Error('汽水二维码已失效，请刷新二维码重试');
                     err.sodaCode = code;
@@ -657,6 +729,135 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   throw err;
                 }
                 return value.data;
+              }
+
+              // ---- 2046 in-page verification (clean-room from the
+              // documented behaviour: pack_verify_ways_data expand
+              // -> official ucWebSecondVerify component -> resend
+              // original request with biz_params + isResend=true).
+              var verifyState = { running: false, done: false,
+                resendParams: null };
+              function shapeOf(value) {
+                var out = [];
+                (function walk(node, path, depth) {
+                  if (!node || typeof node !== 'object' || depth > 4) return;
+                  Object.keys(node).slice(0, 40).forEach(function (k) {
+                    var v = node[k];
+                    var pth = path ? path + '.' + k : k;
+                    out.push(pth + ':' + (Array.isArray(v) ? 'array'
+                      : typeof v));
+                    walk(v, pth, depth + 1);
+                  });
+                })(value, '', 0);
+                return out.slice(0, 60).join(',');
+              }
+              function findVerifyComponent() {
+                var names = ['ucWebSecondVerify', 'UcWebSecondVerify',
+                  'secondVerify', 'passportSecondVerify'];
+                for (var i = 0; i < names.length; i++) {
+                  if (typeof window[names[i]] === 'function') {
+                    return window[names[i]];
+                  }
+                  var holder = window[names[i]];
+                  if (holder && typeof holder === 'object') {
+                    if (typeof holder.render === 'function') {
+                      return holder.render.bind(holder);
+                    }
+                    if (typeof holder.default === 'function') {
+                      return holder.default;
+                    }
+                  }
+                }
+                return null;
+              }
+              // Returns a promise resolving true when verification
+              // completed (caller then resends), false when no
+              // component could be rendered (caller falls back).
+              function runVerification(data, common) {
+                if (verifyState.running || verifyState.done) {
+                  return Promise.resolve(verifyState.done);
+                }
+                verifyState.running = true;
+                var biz = (data && data.biz_params) || {};
+                var packBody = new URLSearchParams();
+                Object.keys(biz).forEach(function (k) {
+                  if (biz[k] != null && typeof biz[k] !== 'object') {
+                    packBody.set(k, String(biz[k]));
+                  }
+                });
+                return request('/passport/safe/pack_verify_ways_data/',
+                  common, String(packBody)).then(function (packed) {
+                  post({ type: 'verifyLog', text:
+                    '汽水2046 pack_verify_ways_data 响应形状=' +
+                    shapeOf(packed) });
+                  var packedData = (packed && packed.data) || {};
+                  var component = findVerifyComponent();
+                  if (!component) {
+                    post({ type: 'verifyLog', text:
+                      '汽水2046 官方验证组件未暴露（ucWebSecondVerify ' +
+                      '不在页面全局中），无法在页内完成验证' });
+                    return false;
+                  }
+                  var box = document.getElementById('pinely-verify');
+                  var root = document.getElementById(
+                    'pinely-verify-root');
+                  box.style.display = 'block';
+                  post({ type: 'challengeVisible' });
+                  return new Promise(function (resolve) {
+                    var settled = false;
+                    function finish(ok) {
+                      if (settled) return;
+                      settled = true;
+                      verifyState.done = ok;
+                      if (ok) {
+                        verifyState.resendParams = biz;
+                        box.style.display = 'none';
+                        post({ type: 'status',
+                          text: '验证完成，正在继续登录…',
+                          isError: false });
+                      }
+                      resolve(ok);
+                    }
+                    try {
+                      var props = {
+                        bizParams: biz, biz_params: biz,
+                        verifyData: packedData, data: packedData,
+                        commonParams: (data && data.common_params) || {},
+                        verify_portrait_id: portrait,
+                        verifyPortraitId: portrait,
+                        generalParams: Object.assign({}, common, {
+                          device_id: device.id,
+                          install_id: device.install,
+                          verify_portrait_id: portrait }),
+                        onSuccess: function () { finish(true); },
+                        onComplete: function () { finish(true); },
+                        onCancel: function () { finish(false); },
+                        onError: function () { finish(false); },
+                        onClose: function () { finish(false); } };
+                      var rendered = component(root, props);
+                      if (rendered && typeof rendered.then === 'function') {
+                        rendered.then(function () { finish(true); },
+                          function () { finish(false); });
+                      }
+                      // No callback within the QR lifetime: let the
+                      // poll deadline terminate the flow.
+                      setTimeout(function () { finish(false); }, 180000);
+                    } catch (e) {
+                      post({ type: 'verifyLog', text:
+                        '汽水2046 验证组件渲染失败：' +
+                        String(e && e.message || e).slice(0, 200) });
+                      finish(false);
+                    }
+                  });
+                }).catch(function (e) {
+                  post({ type: 'verifyLog', text:
+                    '汽水2046 pack_verify_ways_data 失败：' +
+                    String(e && e.message || e).slice(0, 200) });
+                  return false;
+                }).then(function (ok) {
+                  verifyState.running = false;
+                  return ok;
+                });
               }
               function loadSDK() {
                 return new Promise(function (resolve, reject) {
@@ -729,9 +930,10 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   });
                 });
               }
+              var common = null;
               function login() {
                 return loadSDK().then(function () {
-                  var common = {
+                  common = {
                     aid: '386088', passport_jssdk_version: '2.4.13',
                     passport_jssdk_type: 'normal', is_from_ttaccountsdk: '1',
                     account_sdk_source: 'web', language: 'zh',
@@ -774,8 +976,22 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         throw new Error('汽水二维码已过期，请刷新二维码重试');
                       }
                       return delay(2000).then(function () {
+                        var pollBody = body;
+                        if (verifyState.resendParams) {
+                          var params = new URLSearchParams(body);
+                          Object.keys(verifyState.resendParams)
+                            .forEach(function (k) {
+                              var v = verifyState.resendParams[k];
+                              if (v != null &&
+                                  typeof v !== 'object') {
+                                params.set(k, String(v));
+                              }
+                            });
+                          params.set('isResend', 'true');
+                          pollBody = String(params);
+                        }
                         return request('/passport/web/check_qrconnect/',
-                          common, body);
+                          common, pollBody);
                       }).then(function (value) {
                         disconnects = 0;
                         var result = checked(value, '扫码轮询');
@@ -793,20 +1009,30 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         throw new Error('汽水二维码已失效，请刷新二维码重试');
                       }).catch(function (error) {
                         if (error && error.sodaCode === 2046) {
-                          // Identity verification pending: surface
-                          // the challenge once, then KEEP polling —
-                          // once the user verifies (challenge page
-                          // or Soda app), check_qrconnect flips to
-                          // confirmed on this same token.
-                          if (!challengePosted) {
-                            challengePosted = true;
-                            post({ type: 'challenge2046',
-                              stage: error.sodaStage || '扫码轮询',
-                              description: error.sodaDescription || '',
-                              verifyUrl: error.sodaVerifyUrl || '',
-                              shape: error.sodaShape || '' });
+                          // Run the in-page verification first
+                          // (pack -> ucWebSecondVerify -> resend
+                          // with biz_params/isResend on this same
+                          // token). Only if no component can be
+                          // rendered, surface the challenge to the
+                          // UI once and keep polling in case the
+                          // user verifies in the Soda app.
+                          if (verifyState.done) {
+                            return delay(3000).then(poll);
                           }
-                          return delay(3000).then(poll);
+                          return runVerification(
+                            error.sodaData || {}, common)
+                          .then(function (verified) {
+                            if (!verified && !challengePosted) {
+                              challengePosted = true;
+                              post({ type: 'challenge2046',
+                                stage: error.sodaStage || '扫码轮询',
+                                description:
+                                  error.sodaDescription || '',
+                                verifyUrl: error.sodaVerifyUrl || '',
+                                shape: error.sodaShape || '' });
+                            }
+                            return delay(3000).then(poll);
+                          });
                         }
                         if ((error instanceof TypeError ||
                              error.name === 'AbortError') &&
@@ -820,7 +1046,20 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   });
                 });
               }
-              login().catch(function (error) {
+              function startLogin(retried) {
+                return login().catch(function (error) {
+                if (error && error.sodaCode === 2046 && !retried &&
+                    error.sodaStage === '取码') {
+                  return runVerification(error.sodaData || {},
+                    common || {}).then(function (verified) {
+                    if (verified) return startLogin(true);
+                    post({ type: 'challenge2046',
+                      stage: error.sodaStage || '',
+                      description: error.sodaDescription || '',
+                      verifyUrl: error.sodaVerifyUrl || '',
+                      shape: error.sodaShape || '' });
+                  });
+                }
                 if (error && error.sodaCode === 2046) {
                   post({ type: 'challenge2046',
                     stage: error.sodaStage || '',
@@ -833,7 +1072,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   ? error.message
                   : '汽水登录连接中断，请检查网络后刷新二维码重试';
                 post({ type: 'error', text: message });
-              });
+                });
+              }
+              startLogin(false);
             })();
             </script></body></html>
         """.trimIndent()

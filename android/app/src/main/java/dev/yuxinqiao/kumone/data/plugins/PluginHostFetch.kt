@@ -20,7 +20,8 @@ import org.json.JSONObject
  * iOS `PluginRuntime` sandbox rules:
  *
  * - HTTPS only (initial URL and every redirect hop; plain `http://`
- *   endpoints embedded in some lx scripts are refused, same as iOS).
+ *   endpoints embedded in some lx scripts are upgraded to https
+ *   before anything is sent, same as iOS).
  * - `Cookie` / `Authorization` request headers are stripped, and no cookie
  *   jar is kept: scripts can never see or send account credentials.
  * - 10 s timeouts, 2 MB response cap.
@@ -29,11 +30,24 @@ import org.json.JSONObject
  * Everything crosses the JS boundary as JSON strings, so the QuickJS
  * binding only ever maps `String` values.
  */
+/** http -> https upgrade shared by plugin results and the scheduler;
+ *  an explicit :80 is stripped so TLS does not hit the plain port. */
+internal fun upgradeHttpUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true)) return trimmed
+    val url = runCatching { URL(trimmed) }.getOrNull()
+        ?: return "https://" + trimmed.substring("http://".length)
+    val port = if (url.port == 80) -1 else url.port
+    return runCatching { URL("https", url.host, port, url.file).toString() }
+        .getOrDefault("https://" + trimmed.substring("http://".length))
+}
+
 internal object PluginHostFetch {
 
     private const val FETCH_TIMEOUT_MS = 10_000
     private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
     private const val MAX_REDIRECTS = 5
+    private const val RANGE_EARLY_BYTES = 256 * 1024
 
     /**
      * Runs one host fetch. [optionsJson] is the lx/kite options object
@@ -56,9 +70,19 @@ internal object PluginHostFetch {
     }
 
     private fun fetchBlocking(urlString: String, optionsJson: String): String {
-        var url = parseHttpsUrl(urlString)
-            ?: return errorJson("Only https URLs are allowed")
+        var url = parseUpgradedHttpsUrl(urlString)
+            ?: return errorJson("Only http/https URLs are allowed")
         val options = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
+        // lx scripts pass `timeout` (ms) per request; honour it
+        // within sane bounds instead of always cutting at 10 s.
+        val requestedTimeout = options.optDouble("timeout", Double.NaN)
+        val fetchTimeoutMs = if (requestedTimeout.isNaN()) {
+            FETCH_TIMEOUT_MS
+        } else {
+            val ms = if (requestedTimeout > 100) requestedTimeout
+            else requestedTimeout * 1000
+            ms.toInt().coerceIn(1_000, 30_000)
+        }
         val method = options.optString("method").uppercase().ifEmpty { "GET" }
         val headers = options.optJSONObject("headers")
         val bodyText: String? = when {
@@ -67,11 +91,16 @@ internal object PluginHostFetch {
             else -> null
         }
 
+        // Total deadline across redirect hops (iOS v0.1.9 fetch
+        // speedup): each hop only gets the time still left.
+        val deadlineMs = System.currentTimeMillis() + fetchTimeoutMs
         var redirectCount = 0
         while (true) {
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
+            if (remainingMs <= 0) return errorJson("fetch timed out")
             val connection = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = FETCH_TIMEOUT_MS
-                readTimeout = FETCH_TIMEOUT_MS
+                connectTimeout = remainingMs
+                readTimeout = remainingMs
                 instanceFollowRedirects = false
                 requestMethod = if (redirectCount == 0) method else "GET"
                 useCaches = false
@@ -109,26 +138,34 @@ internal object PluginHostFetch {
                     if (location.isNullOrEmpty() || redirectCount >= MAX_REDIRECTS) {
                         return errorJson("Too many redirects")
                     }
-                    // Redirect hops must stay on https, like iOS URLSession
-                    // would enforce through the final-response scheme check.
-                    url = parseHttpsUrl(URL(url, location).toString())
-                        ?: return errorJson("Only https URLs are allowed")
+                    // Redirect hops are upgraded back to https, like
+                    // the iOS fetch delegate does, so a chain cannot
+                    // bounce down to plain http mid-flight.
+                    url = parseUpgradedHttpsUrl(URL(url, location).toString())
+                        ?: return errorJson("Only http/https URLs are allowed")
                     redirectCount++
                     continue
                 }
 
                 val stream = if (status >= 400) connection.errorStream
                 else connection.inputStream
+                // Streaming cap (iOS v0.1.9): truncate at 2 MB and
+                // deliver what arrived instead of failing; a Range
+                // probe only needs the head, so 256 KB is enough.
+                val rangeProbe = headers?.keys()?.asSequence()
+                    ?.any { it.equals("Range", ignoreCase = true) } == true
                 val bodyBytes = stream?.use { input ->
                     val buffer = ByteArrayOutputStream()
                     val chunk = ByteArray(16 * 1024)
                     while (true) {
                         val read = input.read(chunk)
                         if (read < 0) break
-                        buffer.write(chunk, 0, read)
-                        if (buffer.size() > MAX_FETCH_BYTES) {
-                            return errorJson("Response too large")
-                        }
+                        val room = MAX_FETCH_BYTES - buffer.size()
+                        if (room <= 0) break
+                        buffer.write(chunk, 0, minOf(read, room))
+                        if (buffer.size() >= MAX_FETCH_BYTES) break
+                        if (rangeProbe && buffer.size() >= RANGE_EARLY_BYTES) break
+                        if (System.currentTimeMillis() > deadlineMs) break
                     }
                     buffer.toByteArray()
                 } ?: ByteArray(0)
@@ -149,11 +186,26 @@ internal object PluginHostFetch {
         }
     }
 
-    private fun parseHttpsUrl(raw: String): URL? {
-        val url = runCatching { URL(raw) }.getOrNull() ?: return null
-        if (!url.protocol.equals("https", ignoreCase = true)) return null
+    /**
+     * Plain-http URLs (plugin fetch targets, redirect hops) are
+     * upgraded to https instead of refused: lx scripts routinely
+     * embed `http://` endpoints whose hosts serve the same path
+     * over TLS. Any other scheme is rejected.
+     */
+    private fun parseUpgradedHttpsUrl(raw: String): URL? {
+        val url = runCatching { URL(raw.trim()) }.getOrNull() ?: return null
         if (url.host.isNullOrEmpty()) return null
-        return url
+        return when {
+            url.protocol.equals("https", ignoreCase = true) -> url
+            url.protocol.equals("http", ignoreCase = true) -> runCatching {
+                // An explicit :80 would point TLS at the plain-http port.
+                // `file` is path+query verbatim, so percent-encoding
+                // survives the scheme swap untouched.
+                val port = if (url.port == 80) -1 else url.port
+                URL("https", url.host, port, url.file)
+            }.getOrNull()
+            else -> null
+        }
     }
 
     private fun formEncoded(fields: JSONObject): String {

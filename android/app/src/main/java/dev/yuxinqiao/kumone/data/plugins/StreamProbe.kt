@@ -60,8 +60,25 @@ internal object StreamProbe {
     private fun probeBlocking(url: String, trackDurationMs: Long): Result {
         var connection: HttpURLConnection? = null
         try {
-            connection = open(url, range = true)
-            val status = connection.responseCode
+            // Manual redirect hops: an http Location is upgraded to
+            // https and followed (iOS fetch delegate behaviour)
+            // instead of killing the candidate.
+            var currentUrl = upgradeHttpUrl(url)
+            var status = -1
+            for (hop in 0..3) {
+                connection?.disconnect()
+                connection = open(currentUrl, range = true)
+                status = connection.responseCode
+                if (status !in 300..399) break
+                val location = connection.getHeaderField("Location").orEmpty()
+                if (location.isEmpty() || hop == 3) {
+                    return rejected("流重定向无法跟随（HTTP $status）")
+                }
+                currentUrl = upgradeHttpUrl(
+                    URL(URL(currentUrl), location).toString(),
+                )
+            }
+            val conn = connection ?: return rejected("流地址无效")
             if (status == 416) {
                 // Range not satisfiable on a small file: a broken-CDN
                 // quirk the player may not hit. Demote, don't discard.
@@ -70,36 +87,24 @@ internal object StreamProbe {
             if (status >= 400) {
                 return rejected("流探测 HTTP $status")
             }
-            if (status in 300..399) {
-                // HttpURLConnection does not follow https -> http hops;
-                // a redirect we cannot follow to an https target is dead.
-                val location = connection.getHeaderField("Location").orEmpty()
-                return rejected(
-                    if (location.startsWith("http://", ignoreCase = true)) {
-                        "流重定向到非 https"
-                    } else {
-                        "流重定向无法跟随（HTTP $status）"
-                    },
-                )
-            }
-            if (!connection.url.protocol.equals("https", ignoreCase = true)) {
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
                 return rejected("流最终地址非 https")
             }
-            val body = readCapped(connection)
+            val body = readCapped(conn)
             if (body.isEmpty()) return rejected("空流")
-            val contentType = connection.contentType?.lowercase().orEmpty()
-            val path = connection.url.path?.lowercase().orEmpty()
+            val contentType = conn.contentType?.lowercase().orEmpty()
+            val path = conn.url.path?.lowercase().orEmpty()
             val head = body.toString(Charsets.UTF_8)
             val isPlaylist = "mpegurl" in contentType || path.endsWith(".m3u8") ||
                 head.trimStart().startsWith("#EXTM3U")
             if (isPlaylist) {
-                val durationMs = playlistDurationMs(head, connection.url)
+                val durationMs = playlistDurationMs(head, conn.url)
                 return durationVerdict(durationMs, trackDurationMs, totalBytes = null)
             }
             if (isErrorPage(contentType, body)) {
                 return rejected("流返回错误页（$contentType）")
             }
-            val totalBytes = totalBytes(connection)
+            val totalBytes = totalBytes(conn)
             if (totalBytes != null && totalBytes < MIN_STREAM_BYTES &&
                 trackDurationMs > 60_000
             ) {
@@ -161,7 +166,7 @@ internal object StreamProbe {
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
-            instanceFollowRedirects = true
+            instanceFollowRedirects = false
             useCaches = false
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "*/*")

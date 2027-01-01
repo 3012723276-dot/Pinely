@@ -333,7 +333,9 @@ object ListeningReportSync {
                 isSignedIn = platform in signedIn,
                 syncedReport = syncedReport,
             )
-            localReport != null -> PlatformListening(
+            // 网易云/QQ只显示平台同步，同步不到不拿本机统计冒充；
+            // 只有汽水可以本机单独显示。
+            platform == MusicPlatform.SODA && localReport != null -> PlatformListening(
                 platform = platform,
                 report = localReport,
                 source = ListeningSource.LOCAL,

@@ -71,6 +71,7 @@ import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.PlatformClient
 import dev.yuxinqiao.kumone.data.plugins.PluginManager
 import dev.yuxinqiao.kumone.ui.t
+import dev.yuxinqiao.kumone.data.netease.NeteaseAccountStore
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.qq.QQQRLogin
 import dev.yuxinqiao.kumone.data.soda.SodaLoginCallback
@@ -127,6 +128,7 @@ fun AccountsPage(
         clients[MusicPlatform.QQ] as? QQPlatformClientImpl
             ?: QQPlatformClientImpl(context)
     }
+    val neteaseStore = remember { NeteaseAccountStore(context) }
     val sodaClient = remember(clients) {
         clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
             ?: SodaPlatformClientImpl(context)
@@ -171,7 +173,7 @@ fun AccountsPage(
         when (slot.platform) {
             MusicPlatform.QQ -> qqClient.switchAccount(slot.id)
             MusicPlatform.SODA -> sodaClient.sessionStore.setActiveAccount(slot.id)
-            MusicPlatform.NETEASE -> Unit // credential lives in the Rust core
+            MusicPlatform.NETEASE -> neteaseStore.setActiveAccount(slot.id)
         }
         store.setActiveAccount(slot.id, slot.platform)
         reload()
@@ -181,7 +183,7 @@ fun AccountsPage(
         when (slot.platform) {
             MusicPlatform.QQ -> qqClient.removeAccount(slot.id)
             MusicPlatform.SODA -> sodaClient.sessionStore.removeAccount(slot.id)
-            MusicPlatform.NETEASE -> Unit
+            MusicPlatform.NETEASE -> neteaseStore.removeAccount(slot.id)
         }
         store.removeAccountSlot(slot.id, slot.platform)
         // If the deleted slot was active, the platform store promoted
@@ -241,7 +243,11 @@ fun AccountsPage(
                         nickname,
                         if (clearAvatar) null else avatarPath ?: slot.customAvatarUri,
                     )
-                    MusicPlatform.NETEASE -> Unit
+                    MusicPlatform.NETEASE -> neteaseStore.setCustomProfile(
+                        slot.id,
+                        nickname,
+                        if (clearAvatar) null else avatarPath ?: slot.customAvatarUri,
+                    )
                 }
                 if (clearAvatar) {
                     // LocalStore.editAccountProfile cannot clear the
@@ -1013,17 +1019,17 @@ private fun StatusText(text: String) {
     )
 }
 
-/** Filled monochrome button (black in light / white in dark). */
+/** Retry/refresh button: blue per iOS v0.1.8 (only used for 刷新/重试). */
 @Composable
 private fun MonochromeButton(label: String, onClick: () -> Unit) {
     Text(
         text = label,
         fontSize = 13.5.sp,
         fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.background,
+        color = Color.White,
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.onSurface)
+            .background(PinelyColors.SpecifiedBlue)
             .clickable { onClick() }
             .padding(horizontal = 22.dp, vertical = 8.dp),
     )
@@ -1059,6 +1065,9 @@ fun SodaLoginPage(
     // login WebView keeps polling check_qrconnect — verification
     // flips it to confirmed on the same token.
     var challengeUrl by remember { mutableStateOf<String?>(null) }
+    // 2046 in-page verification rendering inside the login WebView:
+    // expand it from 1dp hidden to a usable verify surface.
+    var challengeVisible by remember { mutableStateOf(false) }
 
     val qrBitmap = remember(qrUrl) {
         qrUrl?.let { runCatching { qrCodeBitmap(it) }.getOrNull() }
@@ -1071,6 +1080,7 @@ fun SodaLoginPage(
         finished = false
         challenge2046 = false
         challengeUrl = null
+        challengeVisible = false
         pendingResetDevice = resetDevice
         session += 1
     }
@@ -1163,6 +1173,17 @@ fun SodaLoginPage(
                                     }
                                 }
 
+                                override fun onChallengeVisible() {
+                                    mainHandler.post {
+                                        challengeVisible = true
+                                        challenge2046 = true
+                                        qrUrl = null
+                                        status = "汽水要求安全验证，" +
+                                            "请完成上方验证，完成后会自动继续登录"
+                                        statusIsError = false
+                                    }
+                                }
+
                                 override fun onChallenge2046(
                                     stage: String,
                                     description: String?,
@@ -1192,9 +1213,17 @@ fun SodaLoginPage(
                         )
                     }
                 },
-                modifier = Modifier
-                    .size(1.dp)
-                    .alpha(0.01f),
+                modifier = if (challengeVisible) {
+                    Modifier
+                        .fillMaxWidth()
+                        .height(460.dp)
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                } else {
+                    Modifier
+                        .size(1.dp)
+                        .alpha(0.01f)
+                },
             )
             DisposableEffect(session) {
                 onDispose {
@@ -1288,7 +1317,7 @@ fun SodaLoginPage(
                     text = t("清隔离并换新PC设备重试"),
                     fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = PinelyColors.SpecifiedBlue,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { restart(resetDevice = true) }
@@ -1298,7 +1327,7 @@ fun SodaLoginPage(
             Text(
                 text = t("刷新二维码"),
                 fontSize = 15.5.sp,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = PinelyColors.SpecifiedBlue,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { restart() }

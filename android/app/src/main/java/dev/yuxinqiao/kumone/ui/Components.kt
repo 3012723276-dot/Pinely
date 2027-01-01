@@ -1131,7 +1131,8 @@ fun LoadErrorHint(text: String, onRetry: (() -> Unit)? = null) {
             Text(
                 text = "重新加载",
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
+                // Retry/refresh is blue (iOS v0.1.8).
+                color = PinelyColors.SpecifiedBlue,
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
                     .background(MaterialTheme.colorScheme.surfaceVariant)

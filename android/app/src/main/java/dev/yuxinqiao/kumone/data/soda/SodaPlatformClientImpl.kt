@@ -844,8 +844,8 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
     suspend fun reportPlayStart(track: Track) = io { reporter.reportPlayStart(track) }
 
     /** Call once when playback finishes/skips, with actual seconds heard. */
-    suspend fun reportPlayFinish(track: Track, seconds: Int) =
-        io { reporter.reportPlayFinish(track, seconds) }
+    suspend fun reportPlayFinish(track: Track, seconds: Int, finished: Boolean = true) =
+        io { reporter.reportPlayFinish(track, seconds, finished) }
 
     // ---- playback resolution ----
 

@@ -139,16 +139,17 @@ object AudioSources {
 
     // Fresh-install seed, mirroring iOS
     // SettingsManager.defaultAudioSourceOrder: QQ音乐 / 汽水音乐 /
-    // pyncmd (locked on, pyncmd third — never on top), then the
+    // pyncmd (pyncmd third — never on top; all three unlockable
+    // since iOS v0.1.9), then the
     // plugin sources, and 酷狗/酷我 at the very bottom. All rows
     // default on (iOS Beta28: bundled plugins and 酷狗/酷我 default
     // ON, manual off afterwards).
     val defaults: List<AudioSourceItem> = listOf(
-        AudioSourceItem("builtin:qqmusic", "QQ音乐", locked = true),
-        AudioSourceItem("builtin:qishui", "汽水音乐", locked = true),
+        AudioSourceItem("builtin:qqmusic", "QQ音乐"),
+        AudioSourceItem("builtin:qishui", "汽水音乐"),
         AudioSourceItem(
-            "builtin:pyncmd", "pyncmd", locked = true,
-            note = "补网易云会员歌曲，锁定常开",
+            "builtin:pyncmd", "pyncmd",
+            note = "补网易云会员歌曲",
         ),
         AudioSourceItem(KUGOU_KUWO_ID, "酷狗 / 酷我"),
         // Plugin rows (plugin:<id>) are owned by data/plugins

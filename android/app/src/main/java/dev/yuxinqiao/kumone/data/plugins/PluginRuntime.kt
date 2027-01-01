@@ -134,7 +134,10 @@ class PluginRuntime(
                     )
                 }
             }
-            val urlString = raw.url.trim()
+            // Plugins routinely return plain-http CDN links (NetEase
+            // m801.music.126.net etc.); upgrade to https instead of
+            // rejecting, matching iOS and AudioSourceScheduler.
+            val urlString = upgradeHttpUrl(raw.url)
             if (urlString.isEmpty()) {
                 throw RuntimeException("插件未返回链接")
             }
@@ -464,20 +467,21 @@ class PluginRuntime(
     ): RawPluginResult {
         refreshDeclarations(session)
         val declared = session.lxSources
-        // Prefer the track's own platform key (wy = NetEase, tx = QQ);
-        // 汽水 has no lx key, so fall back like iOS: wy if declared,
-        // else the first source offering musicUrl.
+        // Prefer the track's own platform key (wy 网易云 / tx QQ /
+        // qs 汽水 — Dialen/七零喵 declare qs); fall back through
+        // the other declared sources offering musicUrl.
         val preferred = when (track.platform) {
             MusicPlatform.NETEASE -> "wy"
             MusicPlatform.QQ -> "tx"
-            MusicPlatform.SODA -> "wy"
+            MusicPlatform.SODA -> "qs"
         }
-        val sourceKey = when {
-            declared.containsKey(preferred) -> preferred
-            declared.containsKey("wy") -> "wy"
-            else -> declared.entries
-                .firstOrNull { "musicUrl" in it.value.actions }?.key ?: "wy"
-        }
+        val fallbackOrder = listOf(preferred, "wy", "tx", "qs", "kw", "kg", "mg")
+        val sourceKey = fallbackOrder.firstOrNull {
+            declared[it]?.actions?.contains("musicUrl") == true
+        } ?: fallbackOrder.firstOrNull { declared.containsKey(it) }
+            ?: declared.entries
+                .firstOrNull { "musicUrl" in it.value.actions }?.key
+            ?: preferred
         val lxQuality = LXQuality.bestMatch(
             quality,
             declared[sourceKey]?.qualitys ?: emptyList(),
@@ -489,7 +493,13 @@ class PluginRuntime(
                 "info",
                 JSONObject()
                     .put("type", lxQuality)
-                    .put("musicInfo", lxMusicInfo(track, sourceKey)),
+                    .put(
+                        "musicInfo",
+                        lxMusicInfo(
+                            track, sourceKey,
+                            declared[sourceKey]?.qualitys ?: emptyList(),
+                        ),
+                    ),
             )
         return when (val value = callLx(session, request)) {
             is String -> RawPluginResult(value, null)
@@ -575,17 +585,51 @@ class PluginRuntime(
         .put("album", track.album)
         .put("durationMS", track.durationMs)
 
-    private fun lxMusicInfo(track: Track, source: String): JSONObject = JSONObject()
-        .put("songmid", track.id)
-        .put("name", track.title)
-        .put("singer", track.artists)
-        .put("albumName", track.album)
-        .put("interval", track.durationMs / 1000)
-        .put("source", source)
+    private fun lxMusicInfo(
+        track: Track,
+        source: String,
+        qualitys: List<String> = emptyList(),
+    ): JSONObject {
+        val seconds = track.durationMs / 1000
+        val info = JSONObject()
+            .put("songmid", track.id)
+            // 酷狗 scripts key on `hash`; lx-music fallback value.
+            .put("hash", track.id)
+            .put("name", track.title)
+            .put("singer", track.artists)
+            .put("albumName", track.album)
+            .put("albumId", "")
+            .put("album_id", "")
+            .put("albumMid", "")
+            // lx convention: interval is "m:ss".
+            .put("interval", "%d:%02d".format(seconds / 60, seconds % 60))
+            .put("duration", seconds)
+            .put("durationMS", track.durationMs)
+            .put("source", source)
+        track.coverUrl?.let {
+            info.put("img", it)
+            info.put("pic", it)
+        }
+        if (qualitys.isNotEmpty()) {
+            info.put(
+                "types",
+                org.json.JSONArray(qualitys.map { JSONObject().put("type", it) }),
+            )
+            info.put(
+                "_types",
+                JSONObject().apply {
+                    qualitys.forEach { put(it, JSONObject()) }
+                },
+            )
+        }
+        return info
+    }
 
     private companion object {
-        /** Watchdog per call, same 15 s as iOS. */
-        const val CALL_TIMEOUT_MS = 15_000L
+        /** Watchdog per call, same 30 s as iOS: lx scripts walk
+         *  several fallback lines and verify each link before
+         *  answering; 15 s killed healthy slow chains. */
+        const val CALL_TIMEOUT_MS = 30_000L
         const val MEMORY_LIMIT_BYTES = 64L * 1024 * 1024
         const val MAX_STACK_BYTES = 1024L * 1024
         const val MAX_TIMER_MS = 5_000L

@@ -1,7 +1,9 @@
 package dev.yuxinqiao.kumone.ui.pages
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -85,6 +87,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.zIndex
@@ -97,6 +100,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import dev.yuxinqiao.kumone.data.AppSettings
 import dev.yuxinqiao.kumone.data.LocalStore
 import dev.yuxinqiao.kumone.data.LikedLoadState
@@ -1165,7 +1171,7 @@ fun DownloadedPage(
                     if (tasks.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Row {
-                            LibPillButton(text = t("重试失败任务")) {
+                            LibPillButton(text = t("重试失败任务"), textColor = PinelyColors.SpecifiedBlue) {
                                 val failed = tasks.filter {
                                     it.status == DownloadStatus.FAILED
                                 }
@@ -2193,6 +2199,42 @@ fun LandscapeTrackCoverFlow(
     return true
 }
 
+/**
+ * 横屏封面流沉浸式：隐藏系统状态栏（时间/电量那条），
+ * 边缘滑动可临时唤出、松手自动再藏；离开封面流（转回竖屏/
+ * 返回列表）恢复显示。只藏状态栏，导航栏不动。
+ * LibCoverFlowPage 是所有封面流的唯一出口且只在横屏出现，
+ * 竖屏页面根本不进这里，不受影响。
+ */
+/** 在屏封面流计数：封面流跳封面流时旧页恢复不能盖掉新页隐藏。 */
+private var coverFlowStatusBarHolders = 0
+
+@Composable
+private fun HideStatusBarImmersive() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        var context: Context? = view.context
+        while (context is ContextWrapper && context !is Activity) {
+            context = context.baseContext
+        }
+        val window = (context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        coverFlowStatusBarHolders++
+        controller?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.statusBars())
+        onDispose {
+            coverFlowStatusBarHolders--
+            if (coverFlowStatusBarHolders <= 0) {
+                coverFlowStatusBarHolders = 0
+                controller?.show(WindowInsetsCompat.Type.statusBars())
+                controller?.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            }
+        }
+    }
+}
+
 @Composable
 fun LibCoverFlowPage(
     items: List<LibCoverFlowItem>,
@@ -2200,6 +2242,7 @@ fun LibCoverFlowPage(
     title: String = t("资料库"),
     header: (@Composable () -> Unit)? = null,
 ) {
+    HideStatusBarImmersive()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2525,7 +2568,7 @@ private fun LibDailyPage(
             errorMessage != null && tracks.isEmpty() -> item {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     LibEmpty(title = errorMessage.orEmpty())
-                    TextButton(onClick = { reload++ }) { Text(t("重试")) }
+                    TextButton(onClick = { reload++ }) { Text(t("重试"), color = PinelyColors.SpecifiedBlue) }
                 }
             }
             tracks.isEmpty() -> item {
@@ -3248,7 +3291,7 @@ private fun LibFavoritesPage(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f),
                             )
-                            LibPillButton(text = t("重试")) { retry() }
+                            LibPillButton(text = t("重试"), textColor = PinelyColors.SpecifiedBlue) { retry() }
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -3308,7 +3351,7 @@ private fun LibFavoritesPage(
                                 null
                             },
                         )
-                        LibPillButton(text = t("重试")) { retry() }
+                        LibPillButton(text = t("重试"), textColor = PinelyColors.SpecifiedBlue) { retry() }
                     }
                 }
             }
@@ -4656,7 +4699,7 @@ fun CommentsPage(
             failed && comments.isEmpty() -> item {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     LibEmpty(title = t("评论加载失败"))
-                    LibPillButton(text = t("重试"), filled = true) { reloadKey += 1 }
+                    LibPillButton(text = t("重试"), textColor = PinelyColors.SpecifiedBlue) { reloadKey += 1 }
                 }
             }
             comments.isEmpty() -> item {
@@ -5520,8 +5563,8 @@ private fun LibSyncStateRow(
                     text = t("重试"),
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    // Monochrome accent (not a blue exception).
-                    color = MaterialTheme.colorScheme.onSurface,
+                    // Retry is blue (iOS v0.1.8).
+                    color = PinelyColors.SpecifiedBlue,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(onClick = onRetry)
