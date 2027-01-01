@@ -2274,8 +2274,8 @@ private fun ImmersiveControls(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 14.dp, bottom = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(17.dp),
+            .padding(top = 10.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         PlayerScrubber(
             positionMs = state.positionMs,
@@ -2311,7 +2311,7 @@ private fun SecondaryControlsRow(
             CommentBubbleIcon(
                 color = color,
                 filled = state.commentsActive,
-                size = 25.dp,
+                size = 21.dp,
             )
         }
         GlassCircleButton(
@@ -2319,21 +2319,21 @@ private fun SecondaryControlsRow(
             active = false,
             onClick = callbacks.onOpenRoam,
         ) { color ->
-            RoamIcon(color = color, size = 25.dp)
+            RoamIcon(color = color, size = 21.dp)
         }
         GlassCircleButton(
             label = t("音量"),
             active = state.volumeActive,
             onClick = callbacks.onVolume,
         ) { color ->
-            VolumeIcon(color = color, size = 25.dp)
+            VolumeIcon(color = color, size = 21.dp)
         }
         GlassCircleButton(
             label = if (state.showQueue) t("关闭播放队列") else t("显示播放队列"),
             active = state.showQueue,
             onClick = onToggleQueue,
         ) { color ->
-            QueueListIcon(color = color, size = 25.dp)
+            QueueListIcon(color = color, size = 21.dp)
         }
     }
 }
@@ -2417,7 +2417,7 @@ private fun GlassCircleButton(
     val color = if (active) PinelyColors.SpecifiedBlue else Color.White.copy(alpha = 0.85f)
     Box(
         modifier = Modifier
-            .size(54.dp)
+            .size(46.dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = 0.10f))
             .border(0.7.dp, Color.White.copy(alpha = 0.08f), CircleShape)

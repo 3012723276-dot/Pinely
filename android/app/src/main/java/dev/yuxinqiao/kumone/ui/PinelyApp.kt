@@ -5,7 +5,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,11 +55,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -66,7 +72,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Velocity
 import android.content.res.Configuration
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -513,6 +524,12 @@ fun PinelyApp(settings: AppSettings) {
     var loginVisible by rememberSaveable(key = "nav-login") { mutableStateOf(false) }
     // 横屏封面流全屏（我的/资料库）时整排底栏不组合（迷你条+菜单+搜索钮）。
     var libraryCoverFlowActive by remember { mutableStateOf(false) }
+    // 底栏收起（照 iOS 26 tabBarMinimizeBehavior(.onScrollDown)）：
+    // 内容快速上滑（向下滚动）时四 tab 胶囊收成当前 tab 圆钮，
+    // 迷你播放条落到同一排中间，搜索圆钮在右（截图形态）；
+    // 向下回滑、点左圆钮展开。没歌时不收（中间没迷你胶囊）。
+    var bottomBarMinimized by remember { mutableStateOf(false) }
+    var bottomBarScrollAccum by remember { mutableFloatStateOf(0f) }
 
     var loggedIn by remember { mutableStateOf(repository.isLoggedIn()) }
     var refreshVersion by remember { mutableIntStateOf(0) }
@@ -1081,7 +1098,10 @@ fun PinelyApp(settings: AppSettings) {
     // playerExpanded (rememberSaveable after process death) hide the
     // whole bottom row with no player page to show for it.
     LaunchedEffect(currentTrack == null) {
-        if (currentTrack == null) playerExpanded = false
+        if (currentTrack == null) {
+            playerExpanded = false
+            bottomBarMinimized = false
+        }
     }
     // 歌词平时在 onTrackStarted 拉；旋转/进程重建后引擎复用、歌还
     // 在播但 onTrackStarted 不会重触发，歌词就空着（横屏右列消失）。
@@ -1301,10 +1321,60 @@ fun PinelyApp(settings: AppSettings) {
         )
     }
 
+    // 底栏收起手势（照 iOS onScrollDown）：根层 nestedScroll 只
+    // 观察不消费——内容上滑累计够阈值或快速上滑甩动收起，
+    // 回滑展开。播放页/设置/评论/横屏封面流时底栏本就不显示，
+    // 不参与；没歌不收。
+    val bottomBarCanMinimize by rememberUpdatedState(
+        currentTrack != null && !playerExpanded && commentsTrack == null &&
+            subPage != SubPage.Settings && !libraryCoverFlowActive,
+    )
+    val bottomBarNestedScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (!bottomBarCanMinimize) return Offset.Zero
+                val dy = available.y
+                if (dy == 0f) return Offset.Zero
+                // 换向就重新累计，免得上下小抖动攒够阈值误收。
+                if ((dy < 0f) != (bottomBarScrollAccum < 0f)) {
+                    bottomBarScrollAccum = 0f
+                }
+                bottomBarScrollAccum += dy
+                when {
+                    bottomBarScrollAccum < -160f -> {
+                        bottomBarMinimized = true
+                        bottomBarScrollAccum = 0f
+                    }
+                    bottomBarScrollAccum > 160f -> {
+                        bottomBarMinimized = false
+                        bottomBarScrollAccum = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (bottomBarCanMinimize) {
+                    // 快速上滑甩动立刻收，快速下滑立刻展开。
+                    when {
+                        available.y < -1_200f -> bottomBarMinimized = true
+                        available.y > 1_200f -> bottomBarMinimized = false
+                    }
+                    bottomBarScrollAccum = 0f
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .nestedScroll(bottomBarNestedScroll),
     ) {
         Box(
             modifier = Modifier
@@ -1374,39 +1444,118 @@ fun PinelyApp(settings: AppSettings) {
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp)
-                .padding(bottom = 4.dp),
+                .padding(bottom = 4.dp)
+                .animateContentSize(animationSpec = tween(240)),
         ) {
-            if (currentTrack != null) {
-                MiniPlayer(
-                    track = currentTrack,
-                    isPlaying = engine.isPlaying,
-                    onExpand = { expandPlayer() },
-                    onPrevious = { engine.previous() },
-                    onToggle = { engine.toggle() },
-                    onNext = { engine.next() },
-                )
-                Spacer(Modifier.height(6.dp))
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PinelyTabBar(
-                    selected = if (showSearch) null else tab,
-                    onSelect = { selected ->
-                        tab = selected
-                        clearSubPages()
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                SearchRoundButton(
-                    active = showSearch,
-                    onClick = {
-                        clearSubPages()
-                        showSearch = true
-                    },
-                )
+            val minimized = bottomBarMinimized && currentTrack != null
+            Crossfade(
+                targetState = minimized,
+                animationSpec = tween(200),
+                label = "bottomBarMinimize",
+            ) { isMinimized ->
+                if (isMinimized && currentTrack != null) {
+                    // 收起形态（截图）：左当前 tab 圆钮（点按展开）+
+                    // 中间迷你播放胶囊（只留暂停/播放，照 iOS inline
+                    // accessory 无上一首/下一首）+ 右搜索圆钮，三件
+                    // 同高。整排下滑拖动也展开。
+                    var dragTotal = 0f
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragStart = { dragTotal = 0f },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        dragTotal += dragAmount
+                                    },
+                                    onDragEnd = {
+                                        if (dragTotal > 72f) {
+                                            bottomBarMinimized = false
+                                        }
+                                    },
+                                )
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SelectedTabRoundButton(
+                            tab = tab,
+                            highlighted = !showSearch,
+                            onClick = { bottomBarMinimized = false },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        MinimizedMiniPlayer(
+                            track = currentTrack,
+                            isPlaying = engine.isPlaying,
+                            onExpand = { expandPlayer() },
+                            onToggle = { engine.toggle() },
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        SearchRoundButton(
+                            active = showSearch,
+                            size = 54.dp,
+                            onClick = {
+                                clearSubPages()
+                                showSearch = true
+                            },
+                        )
+                    }
+                } else {
+                    Column {
+                        if (currentTrack != null) {
+                            MiniPlayer(
+                                track = currentTrack,
+                                isPlaying = engine.isPlaying,
+                                onExpand = { expandPlayer() },
+                                onPrevious = { engine.previous() },
+                                onToggle = { engine.toggle() },
+                                onNext = { engine.next() },
+                            )
+                            Spacer(Modifier.height(6.dp))
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            // 在 tab 胶囊上快速上滑也收起（内容上滑
+                            // 收起之外给底栏本身一条直达手势）。
+                            var tabDragTotal = 0f
+                            PinelyTabBar(
+                                selected = if (showSearch) null else tab,
+                                onSelect = { selected ->
+                                    tab = selected
+                                    clearSubPages()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .pointerInput(currentTrack != null) {
+                                        if (currentTrack == null) {
+                                            return@pointerInput
+                                        }
+                                        detectVerticalDragGestures(
+                                            onDragStart = { tabDragTotal = 0f },
+                                            onVerticalDrag = { _, dragAmount ->
+                                                tabDragTotal += dragAmount
+                                            },
+                                            onDragEnd = {
+                                                if (tabDragTotal < -72f) {
+                                                    bottomBarMinimized = true
+                                                }
+                                            },
+                                        )
+                                    },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            SearchRoundButton(
+                                active = showSearch,
+                                onClick = {
+                                    clearSubPages()
+                                    showSearch = true
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -5230,10 +5379,14 @@ private fun PinelyTabBar(
 }
 
 @Composable
-private fun SearchRoundButton(active: Boolean, onClick: () -> Unit) {
+private fun SearchRoundButton(
+    active: Boolean,
+    size: androidx.compose.ui.unit.Dp = 46.dp,
+    onClick: () -> Unit,
+) {
     Box(
         modifier = Modifier
-            .size(46.dp)
+            .size(size)
             .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(
@@ -5258,8 +5411,99 @@ private fun SearchRoundButton(active: Boolean, onClick: () -> Unit) {
             } else {
                 MaterialTheme.colorScheme.onSurface
             },
-            size = 20.dp,
+            size = if (size > 46.dp) 23.dp else 20.dp,
         )
+    }
+}
+
+/** 收起形态左圆钮：只剩当前 tab 图标（选中蓝），点按展开底栏。 */
+@Composable
+private fun SelectedTabRoundButton(
+    tab: PinelyTab,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(54.dp)
+            .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))
+            .border(
+                width = 0.7.dp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        PinelyIcon(
+            glyph = tab.glyph,
+            color = if (highlighted) {
+                PinelyColors.SpecifiedBlue
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            size = 25.dp,
+            cutout = MaterialTheme.colorScheme.surface,
+        )
+    }
+}
+
+/**
+ * 收起形态中间迷你胶囊：封面 + 歌名/歌手 + 暂停/播放，
+ * 照 iOS inline accessory 不放上一首/下一首；点胶囊开播放页。
+ */
+@Composable
+private fun MinimizedMiniPlayer(
+    track: Track,
+    isPlaying: Boolean,
+    onExpand: () -> Unit,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    GlassPill(modifier = modifier.height(54.dp), cornerRadius = 50.dp) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .clickable(onClick = onExpand)
+                .padding(start = 7.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RemoteCover(
+                url = track.coverUrl,
+                modifier = Modifier.size(38.dp),
+                cornerRadius = 9.dp,
+                shadowElevation = 2.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.title.ifBlank { t("未知歌曲") },
+                    fontSize = 12.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = track.artists.ifBlank { t(track.platform.displayName) },
+                    fontSize = 10.5.sp,
+                    lineHeight = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            MiniControl(
+                glyph = if (isPlaying) PinelyGlyph.Pause else PinelyGlyph.Play,
+                size = 22.dp,
+                dark = true,
+                onClick = onToggle,
+            )
+        }
     }
 }
 
