@@ -32,20 +32,25 @@ import dev.yuxinqiao.kumone.data.AudioSources
  * `saveAudioSources()` (same signatures as [AudioSourceStore]; adding
  * `: AudioSourceStore` to LocalStore also works).
  *
- * Default order mirrors iOS `SettingsManager.defaultAudioSourceOrder`:
- * QQ音乐 / 汽水音乐 / pyncmd (locked on), then the plugin sources
- * (bundled Pinely aggregate, then user-imported in install order),
- * and 酷狗/酷我 last — so a newly
- * appearing plugin row slots in before `builtin:kugouKuwo`, never
- * after it. Rows the user already sorted are never moved.
+ * Default order (user decision 2027-01-02, Android-specific):
+ * QQ音乐 / 汽水音乐 / 星海 / Dialen / pyncmd / 酷狗·酷我 — so a
+ * newly appearing bundled row slots in before `builtin:pyncmd` in
+ * [BundledAudioSources] order （星海 above Dialen), while a newly
+ * imported plugin row still slots in before `builtin:kugouKuwo`,
+ * never after it. Rows the user already sorted are never moved;
+ * the one-time saved-order migration for an untouched old-default
+ * list lives in `LocalStore.audioSources()`.
  */
 object PluginAudioSources {
 
     const val TOKEN_PREFIX = "plugin:"
 
-    /** The combined 酷狗/酷我 row; iOS keeps it last in the default
-     *  order, with plugin sources ahead of it. */
+    /** The combined 酷狗/酷我 row; last in the default order, with
+     *  plugin sources ahead of it. */
     const val KUGOU_KUWO_TOKEN = AudioSources.KUGOU_KUWO_ID
+
+    /** Bundled rows slot in ahead of pyncmd in the default order. */
+    const val PYNCMD_TOKEN = "builtin:pyncmd"
 
     fun token(pluginID: String): String = TOKEN_PREFIX + pluginID
 
@@ -67,10 +72,11 @@ object PluginAudioSources {
     /**
      * Reconciles the saved 查看音源 list with the installed plugins:
      * existing rows keep their order, switch state and note (a renamed
-     * plugin updates its row name); rows for deleted plugins drop out;
-     * newly installed plugins slot in before 酷狗/酷我 in install
-     * order (iOS `normalizedAudioSourceOrder`: missing sources land
-     * before `builtin:kugouKuwo`, which stays last by default).
+     * plugin updates its row name); rows for deleted plugins drop out.
+     * Newly appearing bundled rows slot in before pyncmd in
+     * [BundledAudioSources] order （星海 above Dialen, regardless of
+     * the install order an older build seeded them in); newly
+     * imported plugin rows slot in before 酷狗/酷我 in install order.
      * Builtin rows pass through untouched, so a saved user order —
      * including pyncmd dragged to the top — is never reset.
      */
@@ -91,17 +97,43 @@ object PluginAudioSources {
             }
         }
         val known = kept.map { it.id }.toSet()
-        val added = audioPlugins
-            .filter { token(it.id) !in known }
+        val addedPlugins = audioPlugins.filter { token(it.id) !in known }
+        if (addedPlugins.isEmpty()) return kept
+        // Bundled rows take their default slot before pyncmd, in
+        // BundledAudioSources order — not install order, so an older
+        // build that seeded Dialen first cannot resurrect the old
+        // default when a row reappears. Imported rows keep the old
+        // behaviour: before 酷狗/酷我, in install order.
+        val bundledOrder = BundledAudioSources.all.map { it.id }
+        val addedBundled = addedPlugins
+            .filter { it.id in bundledOrder }
+            .sortedBy { bundledOrder.indexOf(it.id) }
             .map { rowFor(it) }
-        if (added.isEmpty()) return kept
-        val kugouIndex = kept.indexOfFirst { it.id == KUGOU_KUWO_TOKEN }
-        return if (kugouIndex >= 0) {
-            kept.subList(0, kugouIndex) + added +
-                kept.subList(kugouIndex, kept.size)
-        } else {
-            kept + added
+        val addedImported = addedPlugins
+            .filter { it.id !in bundledOrder }
+            .map { rowFor(it) }
+        var result = kept
+        if (addedBundled.isNotEmpty()) {
+            val anchor = result.indexOfFirst { it.id == PYNCMD_TOKEN }
+                .takeIf { it >= 0 }
+                ?: result.indexOfFirst { it.id == KUGOU_KUWO_TOKEN }
+            result = if (anchor >= 0) {
+                result.subList(0, anchor) + addedBundled +
+                    result.subList(anchor, result.size)
+            } else {
+                result + addedBundled
+            }
         }
+        if (addedImported.isNotEmpty()) {
+            val kugouIndex = result.indexOfFirst { it.id == KUGOU_KUWO_TOKEN }
+            result = if (kugouIndex >= 0) {
+                result.subList(0, kugouIndex) + addedImported +
+                    result.subList(kugouIndex, result.size)
+            } else {
+                result + addedImported
+            }
+        }
+        return result
     }
 
     /** Reads, reconciles and saves in one step; returns the saved list. */

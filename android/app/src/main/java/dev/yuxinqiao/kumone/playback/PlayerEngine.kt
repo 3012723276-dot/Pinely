@@ -445,20 +445,9 @@ class PlayerEngine(context: Context) {
 
     fun previous() {
         if (queueState.isEmpty()) return
-        // Standard player behaviour: well into a track, "previous" restarts it.
-        val player = controller
-        if (player != null && !shuffleState &&
-            positionMsState > RESTART_THRESHOLD_MS &&
-            currentIndexState in queueState.indices
-        ) {
-            player.seekTo(0L)
-            positionMsState = 0L
-            if (!player.playWhenReady) {
-                player.play()
-                isPlayingState = true
-            }
-            return
-        }
+        // One tap always goes to the previous track, however far into
+        // the current one playback is — never restart-then-require-a-
+        // second-tap (matches iOS).
         val target = when {
             shuffleState && playHistory.isNotEmpty() ->
                 playHistory.removeLast().coerceIn(queueState.indices)
@@ -1144,7 +1133,6 @@ class PlayerEngine(context: Context) {
         private const val CONNECT_POLL_MS = 50L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val MAX_CONSECUTIVE_FAILURES = 5
-        private const val RESTART_THRESHOLD_MS = 3_000L
         private const val BUFFERING_STALL_MS = 5_000L
 
         // Slight lead so the lock-screen line flips just before it is

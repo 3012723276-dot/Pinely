@@ -1068,6 +1068,10 @@ fun SodaLoginPage(
     // 2046 in-page verification rendering inside the login WebView:
     // expand it from 1dp hidden to a usable verify surface.
     var challengeVisible by remember { mutableStateOf(false) }
+    // Login WebView handle at page level so the pack verify page's
+    // 已完成验证 tap can signal completion back into the polling
+    // page (which then resends with biz_params + verify_ticket).
+    var loginWebView by remember { mutableStateOf<WebView?>(null) }
 
     val qrBitmap = remember(qrUrl) {
         qrUrl?.let { runCatching { qrCodeBitmap(it) }.getOrNull() }
@@ -1098,6 +1102,7 @@ fun SodaLoginPage(
         // native UI renders the QR it posts back.
         key(session) {
             var webViewRef by remember { mutableStateOf<WebView?>(null) }
+            // (loginWebView hoisted above mirrors webViewRef)
             // Snapshot for this session only; a later plain refresh
             // resets pendingResetDevice before bumping the session.
             val resetDevice = remember(session) { pendingResetDevice }
@@ -1105,6 +1110,7 @@ fun SodaLoginPage(
                 factory = { ctx ->
                     WebView(ctx).also { webView ->
                         webViewRef = webView
+                        loginWebView = webView
                         client.loginHelper.start(
                             webView,
                             object : SodaLoginCallback {
@@ -1184,6 +1190,22 @@ fun SodaLoginPage(
                                     }
                                 }
 
+                                override fun onChallengeUrl(url: String) {
+                                    mainHandler.post {
+                                        // Pack official verify page;
+                                        // login WebView keeps polling
+                                        // behind it on the same token.
+                                        qrUrl = null
+                                        challenge2046 = true
+                                        challengeVisible = false
+                                        challengeUrl = url
+                                        status = "汽水要求安全验证，" +
+                                            "请在下方完成验证，完成后点" +
+                                            "「已完成验证」会自动继续登录"
+                                        statusIsError = false
+                                    }
+                                }
+
                                 override fun onChallenge2046(
                                     stage: String,
                                     description: String?,
@@ -1231,6 +1253,7 @@ fun SodaLoginPage(
                         client.loginHelper.detach(webView)
                         webView.destroy()
                     }
+                    if (loginWebView === webViewRef) loginWebView = null
                     webViewRef = null
                 }
             }
@@ -1261,7 +1284,19 @@ fun SodaLoginPage(
                 // the user is verifying, polling runs behind it.
                 ChallengeWebView(
                     url = challengeUrl!!,
-                    onDone = { challengeUrl = null },
+                    onDone = {
+                        challengeUrl = null
+                        status = "验证完成，正在继续登录…"
+                        statusIsError = false
+                        // Signal the polling page: next
+                        // check_qrconnect resends with biz_params
+                        // + verify_ticket + isResend=true.
+                        loginWebView?.evaluateJavascript(
+                            "window.__pinelyVerifyDone && " +
+                                "window.__pinelyVerifyDone()",
+                            null,
+                        )
+                    },
                 )
             } else {
                 Box(

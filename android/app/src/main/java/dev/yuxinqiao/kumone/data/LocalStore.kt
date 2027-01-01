@@ -65,7 +65,17 @@ class LocalStore(context: Context) {
         }
 
     fun audioSources(): List<AudioSourceItem> {
-        val raw = prefs.getString(KEY_AUDIO_SOURCES, null) ?: return AudioSources.defaults
+        val raw = prefs.getString(KEY_AUDIO_SOURCES, null)
+        if (raw == null) {
+            // Fresh install: rows are seeded in the new default order
+            // (QQ / 汽水 / 星海 / Dialen / pyncmd / 酷狗·酷我), so the
+            // one-time old-default migration below must never fire on
+            // an order this user later sorts by hand.
+            if (!prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) {
+                prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+            }
+            return AudioSources.defaults
+        }
         val saved = runCatching {
             val array = JSONArray(raw)
             List(array.length()) { i ->
@@ -86,7 +96,7 @@ class LocalStore(context: Context) {
         // saved rows keep their exact order/state — a user-sorted list
         // is never reset — and each missing row slots in before
         // 酷狗/酷我, which itself appends last when missing.
-        val merged = saved.toMutableList()
+        val merged = migrateBundledDefaultOrderOnce(saved).toMutableList()
         for (row in AudioSources.defaults) {
             if (merged.any { it.id == row.id }) continue
             val kugouIndex = merged.indexOfFirst {
@@ -99,6 +109,37 @@ class LocalStore(context: Context) {
             }
         }
         return merged
+    }
+
+    /**
+     * One-time default-order migration (2027-01-02): the bundled
+     * default moved from QQ / 汽水 / pyncmd / Dialen / 星海 / 酷狗·酷我
+     * to QQ / 汽水 / 星海 / Dialen / pyncmd / 酷狗·酷我. Only a saved
+     * list that is *exactly* the old default — same six rows, same
+     * order, nothing imported, nothing dragged — is reordered, with
+     * each row's switch state carried over. Any other saved order is
+     * treated as the user's own sorting and left completely alone
+     * (including an order that merely has Dialen above 星海 somewhere
+     * in it). The flag is set either way, so manually recreating the
+     * old order later is never swapped back.
+     */
+    private fun migrateBundledDefaultOrderOnce(
+        saved: List<AudioSourceItem>,
+    ): List<AudioSourceItem> {
+        if (prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) return saved
+        if (saved.map { it.id } != OLD_DEFAULT_AUDIO_SOURCE_IDS) {
+            prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+            return saved
+        }
+        val byId = saved.associateBy { it.id }
+        val reordered = NEW_DEFAULT_AUDIO_SOURCE_IDS.mapNotNull { byId[it] }
+        if (reordered.size != saved.size) {
+            prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+            return saved
+        }
+        saveAudioSources(reordered)
+        prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+        return reordered
     }
 
     fun saveAudioSources(items: List<AudioSourceItem>) {
@@ -244,6 +285,28 @@ class LocalStore(context: Context) {
         const val KEY_QUEUE_INDEX = "queue_index"
         const val KEY_COMMON_PLATFORM = "common_platform"
         const val KEY_AUDIO_SOURCES = "audio_sources"
+        const val KEY_AUDIO_ORDER_MIGRATED =
+            "audio_sources_default_order_xinghai_dialen_20270102"
+
+        // Exact old/new bundled default 查看音源 orders; see
+        // migrateBundledDefaultOrderOnce. Plugin tokens match
+        // PluginAudioSources.token / BundledAudioSources ids.
+        val OLD_DEFAULT_AUDIO_SOURCE_IDS = listOf(
+            "builtin:qqmusic",
+            "builtin:qishui",
+            "builtin:pyncmd",
+            "plugin:bundled-dialen",
+            "plugin:bundled-xinghai-qs",
+            AudioSources.KUGOU_KUWO_ID,
+        )
+        val NEW_DEFAULT_AUDIO_SOURCE_IDS = listOf(
+            "builtin:qqmusic",
+            "builtin:qishui",
+            "plugin:bundled-xinghai-qs",
+            "plugin:bundled-dialen",
+            "builtin:pyncmd",
+            AudioSources.KUGOU_KUWO_ID,
+        )
         const val KEY_ACCOUNTS = "account_slots"
     }
 }

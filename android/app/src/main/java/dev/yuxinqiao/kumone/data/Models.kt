@@ -146,13 +146,13 @@ object AudioSources {
     /** Combined 酷狗/酷我 row id; last in the iOS default order. */
     const val KUGOU_KUWO_ID = "builtin:kugouKuwo"
 
-    // Fresh-install seed, mirroring iOS
-    // SettingsManager.defaultAudioSourceOrder: QQ音乐 / 汽水音乐 /
-    // pyncmd (pyncmd third — never on top; all three unlockable
-    // since iOS v0.1.9), then the
-    // plugin sources, and 酷狗/酷我 at the very bottom. All rows
-    // default on (iOS Beta28: bundled plugins and 酷狗/酷我 default
-    // ON, manual off afterwards).
+    // Fresh-install seed for the builtin rows. Full default order
+    // (2027-01-02): QQ音乐 / 汽水音乐 / 星海 / Dialen / pyncmd /
+    // 酷狗·酷我 — the bundled plugin rows slot in before pyncmd via
+    // PluginAudioSources.reconcile, so pyncmd sits fifth here, not
+    // third. All rows default on (bundled plugins and 酷狗/酷我
+    // default ON, manual off afterwards; QQ/汽水/pyncmd unlockable
+    // since iOS v0.1.9).
     val defaults: List<AudioSourceItem> = listOf(
         AudioSourceItem("builtin:qqmusic", "QQ音乐"),
         AudioSourceItem("builtin:qishui", "汽水音乐"),
@@ -162,11 +162,11 @@ object AudioSources {
         ),
         AudioSourceItem(KUGOU_KUWO_ID, "酷狗 / 酷我"),
         // Plugin rows (plugin:<id>) are owned by data/plugins
-        // PluginAudioSources.sync, which slots them in before
-        // 酷狗/酷我 (bundled Pinely aggregate first, then imports);
-        // do not hardcode them here or deleted bundled plugins would
-        // resurrect as zombie rows. Default order: QQ / 汽水 / pyncmd /
-        // Pinely / 酷狗·酷我.
+        // PluginAudioSources.sync: bundled 星海/Dialen slot in before
+        // pyncmd in that order, imports before 酷狗/酷我. Do not
+        // hardcode them here or deleted bundled plugins would
+        // resurrect as zombie rows. Full default order: QQ / 汽水 /
+        // 星海 / Dialen / pyncmd / 酷狗·酷我.
     )
 }
 

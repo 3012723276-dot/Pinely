@@ -58,9 +58,17 @@ import org.json.JSONObject
  * via /passport/safe/pack_verify_ways_data/, render the official
  * ucWebSecondVerify component if the SDK exposes it, then resend
  * check_qrconnect with biz_params + isResend=true on the same
- * token. If no component is exposed, it logs the value-free pack
- * response shape and falls back to onChallenge2046. Unverified on
- * device; iOS still has no challenge implementation.
+ * token. Device logs (2027-01-02) prove the component is NOT
+ * exposed in this WebView, but pack_verify_ways_data DOES return
+ * data.url / data.schema / data.verify_ticket — so when no
+ * component exists, the pack url (or an https schema) is opened
+ * as the official verification page in a second WebView sharing
+ * the cookie jar, while this page keeps polling; the user tapping
+ * 已完成验证 signals back in-page, and the next poll resends with
+ * biz_params + verify_ticket + isResend=true on the same token.
+ * Only with neither component nor usable url does it fall back to
+ * onChallenge2046. Unverified on device; iOS still has no
+ * challenge implementation.
  */
 interface SodaLoginCallback {
     /** QR content URL to render for the Soda app to scan. */
@@ -87,6 +95,17 @@ interface SodaLoginCallback {
         shape: String?,
     ) {
         onError(SodaPcLoginHelper.challenge2046Message(stage))
+    }
+
+    /**
+     * 2046 official verification page from pack_verify_ways_data
+     * (component not exposed): UI shows [url] in a second WebView
+     * sharing the cookie jar; the login page keeps polling and
+     * resends with biz_params + verify_ticket once the UI signals
+     * completion back into the login WebView.
+     */
+    fun onChallengeUrl(url: String) {
+        onChallenge2046("扫码轮询", null, url, null)
     }
 
     /** In-page 2046 verification is rendering: UI must expand the
@@ -390,6 +409,36 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                             callback.onChallenge2046(
                                 stage, description, verifyUrl, shape,
                             )
+                        }
+                    }
+                }
+                "challengeUrl" -> {
+                    // Pack verify page; native re-validates the host
+                    // (server-controlled URL, never trust blindly)
+                    // and logs host+path only (query may carry the
+                    // verify ticket).
+                    val url = message.optString("url")
+                    if (SodaPcLoginHelper.isAllowedVerifyUrl(url)) {
+                        RunLog.info(
+                            "qishui",
+                            "汽水2046改走官方验证页=" +
+                                SodaPcLoginHelper.verifyUrlForLog(url),
+                        )
+                        mainHandler.post {
+                            if (!cancelled) callback.onChallengeUrl(url)
+                        }
+                    } else {
+                        RunLog.warn(
+                            "qishui",
+                            "汽水2046验证页地址不在允许名单，已拒绝打开：" +
+                                SodaPcLoginHelper.verifyUrlForLog(url),
+                        )
+                        mainHandler.post {
+                            if (!cancelled) {
+                                callback.onChallenge2046(
+                                    "扫码轮询", null, null, null,
+                                )
+                            }
                         }
                     }
                 }
@@ -736,7 +785,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // -> official ucWebSecondVerify component -> resend
               // original request with biz_params + isResend=true).
               var verifyState = { running: false, done: false,
-                resendParams: null };
+                resendParams: null, pendingResend: null,
+                promise: null, waitDone: null, doneResolve: null,
+                urlOpen: false };
               function shapeOf(value) {
                 var out = [];
                 (function walk(node, path, depth) {
@@ -770,12 +821,54 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 }
                 return null;
               }
-              // Returns a promise resolving true when verification
-              // completed (caller then resends), false when no
-              // component could be rendered (caller falls back).
+              // Official verify page from the pack response:
+              // data.url first, then verify_url-style fields, then
+              // an https data.schema, then nested verify_ways urls.
+              // Static assets are never pages (captcha JS bundles).
+              function packVerifyUrl(packedData) {
+                var candidates = [];
+                function consider(v) {
+                  if (typeof v === 'string' &&
+                      v.indexOf('https://') === 0 &&
+                      !/\.(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)(\?|#|$)/i
+                        .test(v)) candidates.push(v);
+                }
+                if (!packedData || typeof packedData !== 'object') {
+                  return '';
+                }
+                consider(packedData.url);
+                consider(packedData.verify_url);
+                consider(packedData.verification_url);
+                consider(packedData.verifyUrl);
+                consider(packedData.redirect_url);
+                consider(packedData.jump_url);
+                consider(packedData.auth_url);
+                consider(packedData.schema);
+                var ways = packedData.verify_ways;
+                if (Array.isArray(ways)) {
+                  ways.forEach(function (w) {
+                    if (w && typeof w === 'object') {
+                      consider(w.url); consider(w.verify_url);
+                      consider(w.schema);
+                    }
+                  });
+                }
+                return candidates[0] || '';
+              }
+              // Resolves 'verified' (component completed in-page),
+              // 'url' (official verify page handed to native; the
+              // caller keeps polling / waits for the done signal,
+              // then resends with biz_params + verify_ticket), or
+              // 'failed' (neither route usable; caller falls back).
               function runVerification(data, common) {
-                if (verifyState.running || verifyState.done) {
-                  return Promise.resolve(verifyState.done);
+                if (verifyState.done) return Promise.resolve('verified');
+                // Verify page already up: later 2046 polls must not
+                // re-pack (new ticket each time, page reset) while
+                // the user is mid-verification.
+                if (verifyState.urlOpen) return Promise.resolve('url');
+                if (verifyState.running) {
+                  return verifyState.promise ||
+                    Promise.resolve('failed');
                 }
                 verifyState.running = true;
                 var biz = (data && data.biz_params) || {};
@@ -785,18 +878,67 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     packBody.set(k, String(biz[k]));
                   }
                 });
-                return request('/passport/safe/pack_verify_ways_data/',
+                verifyState.promise = request(
+                  '/passport/safe/pack_verify_ways_data/',
                   common, String(packBody)).then(function (packed) {
                   post({ type: 'verifyLog', text:
                     '汽水2046 pack_verify_ways_data 响应形状=' +
                     shapeOf(packed) });
                   var packedData = (packed && packed.data) || {};
+                  var ticket = packedData.verify_ticket ||
+                    packedData.verifyTicket || biz.verify_ticket || '';
+                  // Retained in-page only, never posted native:
+                  // biz_params + verify_ticket ride the resend.
+                  var pending = {};
+                  Object.keys(biz).forEach(function (k) {
+                    if (biz[k] != null &&
+                        typeof biz[k] !== 'object') {
+                      pending[k] = biz[k];
+                    }
+                  });
+                  if (ticket) pending.verify_ticket = String(ticket);
+                  function openVerifyPage() {
+                    var url = packVerifyUrl(packedData);
+                    if (!url) return '';
+                    verifyState.pendingResend = pending;
+                    verifyState.urlOpen = true;
+                    // Native 已完成验证 tap calls this; only then
+                    // does the next poll resend with the ticket.
+                    window.__pinelyVerifyDone = function () {
+                      if (verifyState.done) return true;
+                      verifyState.done = true;
+                      verifyState.urlOpen = false;
+                      verifyState.resendParams =
+                        verifyState.pendingResend;
+                      post({ type: 'status',
+                        text: '验证完成，正在继续登录…',
+                        isError: false });
+                      if (verifyState.doneResolve) {
+                        verifyState.doneResolve(true);
+                      }
+                      return true;
+                    };
+                    verifyState.waitDone = new Promise(
+                      function (resolve) {
+                        verifyState.doneResolve = resolve;
+                        // QR lifetime bound; expiry surfaces as
+                        // the normal challenge fallback.
+                        setTimeout(function () { resolve(false); },
+                          180000);
+                      });
+                    post({ type: 'challengeUrl', url: url });
+                    return 'url';
+                  }
                   var component = findVerifyComponent();
                   if (!component) {
-                    post({ type: 'verifyLog', text:
-                      '汽水2046 官方验证组件未暴露（ucWebSecondVerify ' +
-                      '不在页面全局中），无法在页内完成验证' });
-                    return false;
+                    var viaUrl = openVerifyPage();
+                    post({ type: 'verifyLog', text: viaUrl
+                      ? '汽水2046 官方验证组件未暴露，改走 pack ' +
+                        'url/schema 官方验证页，完成后带 ' +
+                        'verify_ticket 重发'
+                      : '汽水2046 官方验证组件未暴露且 pack 无可用 ' +
+                        'url/schema，无法在页内完成验证' });
+                    return viaUrl || 'failed';
                   }
                   var box = document.getElementById('pinely-verify');
                   var root = document.getElementById(
@@ -808,15 +950,20 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     function finish(ok) {
                       if (settled) return;
                       settled = true;
-                      verifyState.done = ok;
                       if (ok) {
-                        verifyState.resendParams = biz;
+                        verifyState.done = true;
+                        verifyState.resendParams = pending;
                         box.style.display = 'none';
                         post({ type: 'status',
                           text: '验证完成，正在继续登录…',
                           isError: false });
+                        resolve('verified');
+                      } else {
+                        // Component rendered but failed/cancelled:
+                        // pack url page is the remaining route.
+                        box.style.display = 'none';
+                        resolve(openVerifyPage() || 'failed');
                       }
-                      resolve(ok);
                     }
                     try {
                       var props = {
@@ -839,8 +986,6 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         rendered.then(function () { finish(true); },
                           function () { finish(false); });
                       }
-                      // No callback within the QR lifetime: let the
-                      // poll deadline terminate the flow.
                       setTimeout(function () { finish(false); }, 180000);
                     } catch (e) {
                       post({ type: 'verifyLog', text:
@@ -853,11 +998,12 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   post({ type: 'verifyLog', text:
                     '汽水2046 pack_verify_ways_data 失败：' +
                     String(e && e.message || e).slice(0, 200) });
-                  return false;
-                }).then(function (ok) {
+                  return 'failed';
+                }).then(function (result) {
                   verifyState.running = false;
-                  return ok;
+                  return result;
                 });
+                return verifyState.promise;
               }
               function loadSDK() {
                 return new Promise(function (resolve, reject) {
@@ -1021,8 +1167,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                           }
                           return runVerification(
                             error.sodaData || {}, common)
-                          .then(function (verified) {
-                            if (!verified && !challengePosted) {
+                          .then(function (result) {
+                            // 'url': official verify page is up in
+                            // native; keep polling this token —
+                            // after 已完成验证 the resend carries
+                            // biz_params + verify_ticket.
+                            if (result === 'failed' &&
+                                !challengePosted) {
                               challengePosted = true;
                               post({ type: 'challenge2046',
                                 stage: error.sodaStage || '扫码轮询',
@@ -1051,8 +1202,24 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 if (error && error.sodaCode === 2046 && !retried &&
                     error.sodaStage === '取码') {
                   return runVerification(error.sodaData || {},
-                    common || {}).then(function (verified) {
-                    if (verified) return startLogin(true);
+                    common || {}).then(function (result) {
+                    if (result === 'verified') {
+                      return startLogin(true);
+                    }
+                    if (result === 'url' && verifyState.waitDone) {
+                      // Verify page is up; only re-ask for a QR
+                      // after the user signals completion.
+                      return verifyState.waitDone.then(
+                        function (done) {
+                          if (done) return startLogin(true);
+                          post({ type: 'challenge2046',
+                            stage: error.sodaStage || '',
+                            description:
+                              error.sodaDescription || '',
+                            verifyUrl: error.sodaVerifyUrl || '',
+                            shape: error.sodaShape || '' });
+                        });
+                    }
                     post({ type: 'challenge2046',
                       stage: error.sodaStage || '',
                       description: error.sodaDescription || '',

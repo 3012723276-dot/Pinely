@@ -105,6 +105,7 @@ import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.MyPlaylists
 import dev.yuxinqiao.kumone.data.AudioSources
+import dev.yuxinqiao.kumone.data.NeteasePlatformClient
 import dev.yuxinqiao.kumone.data.NeteaseRepository
 import dev.yuxinqiao.kumone.data.NoFullStreamException
 import dev.yuxinqiao.kumone.data.NotConnectedException
@@ -767,6 +768,7 @@ fun PinelyApp(settings: AppSettings) {
             scope.launch {
                 runCatching {
                     when (val c = clients[track.platform]) {
+                        is NeteasePlatformClient -> c.reportPlayStart(track)
                         is QQPlatformClientImpl -> c.reportPlayStart(track)
                         is SodaPlatformClientImpl -> c.reportPlayStart(track)
                         else -> Unit
@@ -843,10 +845,13 @@ fun PinelyApp(settings: AppSettings) {
             // Duration+count settlement per original platform.
             // QQ/Soda reporters enqueue to a persistent outbox first,
             // so a failed upload retries on the next play instead of
-            // being lost; failures surface as WARN, never silent.
+            // being lost; NetEase weblog is fire-and-forget like iOS
+            // (failures swallowed inside sendWeblog, no retry queue).
             scope.launch {
                 runCatching {
                     when (val c = clients[track.platform]) {
+                        is NeteasePlatformClient ->
+                            c.reportPlayFinish(track, seconds)
                         is QQPlatformClientImpl ->
                             c.reportPlayFinish(track, seconds)
                         is SodaPlatformClientImpl ->
@@ -854,10 +859,13 @@ fun PinelyApp(settings: AppSettings) {
                         else -> Unit
                     }
                 }.onFailure {
+                    val retryNote =
+                        if (track.platform == MusicPlatform.NETEASE) ""
+                        else "，已进重试队列"
                     RunLog.warn(
                         "player",
                         "播放时长上报失败（${track.platform.displayName}）：" +
-                            "《${track.title}》${seconds}秒，已进重试队列",
+                            "《${track.title}》${seconds}秒$retryNote",
                         it,
                     )
                 }

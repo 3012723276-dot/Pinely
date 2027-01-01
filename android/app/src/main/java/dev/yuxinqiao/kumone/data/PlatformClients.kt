@@ -1,6 +1,7 @@
 package dev.yuxinqiao.kumone.data
 
 import android.content.Context
+import dev.yuxinqiao.kumone.data.netease.NeteaseExtras
 import dev.yuxinqiao.kumone.data.netease.NeteaseWebClient
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
@@ -96,6 +97,66 @@ class NeteasePlatformClient(
         }
         val numericId = id ?: return emptyList()
         return repository.lyrics(numericId).lines.map { it.toLyricLine() }
+    }
+
+    private val extras: NeteaseExtras? by lazy {
+        webClient?.let { NeteaseExtras(it) }
+    }
+
+    /**
+     * Play started: `startplay` weblog writes the song into 最近播放
+     * (iOS PlaybackReporter.reportStart -> NeteaseAPI.scrobbleStart).
+     * The Android Track carries no source playlist/album id, so
+     * sourceId stays 0 (unknown), matching the NeteaseExtras default.
+     * Local/synthetic ids (non-numeric or <= 0) have no NetEase song
+     * to report and are skipped silently, as on iOS.
+     */
+    suspend fun reportPlayStart(track: Track) {
+        val id = track.id.toLongOrNull()?.takeIf { it > 0 } ?: return
+        val ex = extras ?: run {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "netease", "report-no-web-client",
+                "网易云播放上报跳过：web client 未接线",
+            )
+            return
+        }
+        if (webClient?.isLoggedIn != true) {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "netease", "report-not-logged-in",
+                "网易云播放上报跳过：未登录网易云音乐",
+            )
+            return
+        }
+        ex.scrobbleStart(id)
+    }
+
+    /**
+     * Play finished (or skipped after [seconds] listened): `play`
+     * weblog increments the listening-ranking count and time (iOS
+     * PlaybackReporter.reportFinish -> NeteaseAPI.scrobbleFinish).
+     * The iOS gate is seconds > 0 only — unlike the QQ/Soda
+     * reporters' 5-second floor, which is their own platform logic.
+     * Fire-and-forget like iOS: sendWeblog swallows failures, there
+     * is no outbox retry on this leg.
+     */
+    suspend fun reportPlayFinish(track: Track, seconds: Int) {
+        if (seconds <= 0) return
+        val id = track.id.toLongOrNull()?.takeIf { it > 0 } ?: return
+        val ex = extras ?: run {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "netease", "report-no-web-client",
+                "网易云播放上报跳过：web client 未接线",
+            )
+            return
+        }
+        if (webClient?.isLoggedIn != true) {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "netease", "report-not-logged-in",
+                "网易云播放上报跳过：未登录网易云音乐",
+            )
+            return
+        }
+        ex.scrobbleFinish(id, seconds = seconds)
     }
 }
 

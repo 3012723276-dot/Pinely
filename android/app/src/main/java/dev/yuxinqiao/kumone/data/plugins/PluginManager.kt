@@ -340,12 +340,16 @@ class PluginManager private constructor(
 }
 
 /**
- * The bundled lx sources: Dialen （网易云/QQ/酷我/酷狗/咪咕， no 汽水）
- * followed by 星海音乐源 (all six platforms incl. 汽水 qs), the same
- * pair iOS v0.1.9 ships. Scripts live verbatim in
- * `assets/plugins/bundled-dialen.js` /
- * `assets/plugins/bundled-xinghai-qs.js`; their 查看音源 rows slot in
- * before 酷狗/酷我 in install order via [PluginAudioSources.reconcile].
+ * The bundled lx sources, in default 查看音源 order （星海 above
+ * Dialen, user decision 2027-01-02): 星海音乐源 (all six platforms
+ * incl. 汽水 qs) followed by Dialen （网易云/QQ/酷我/酷狗/咪咕， no
+ * 汽水）, the same pair iOS v0.1.9 ships. Scripts live verbatim in
+ * `assets/plugins/bundled-xinghai-qs.js` /
+ * `assets/plugins/bundled-dialen.js`; their 查看音源 rows slot in
+ * before pyncmd in this order via [PluginAudioSources.reconcile],
+ * giving the full default order QQ音乐 / 汽水音乐 / 星海 / Dialen /
+ * pyncmd / 酷狗·酷我. Seeding follows this list order too, so a
+ * fresh install's install order already matches.
  */
 object BundledAudioSources {
     data class Entry(val id: String, val name: String) {
@@ -353,7 +357,7 @@ object BundledAudioSources {
     }
 
     val all: List<Entry> = listOf(
-        Entry("bundled-dialen", "Dialen音源"),
         Entry("bundled-xinghai-qs", "星海音乐源"),
+        Entry("bundled-dialen", "Dialen音源"),
     )
 }
