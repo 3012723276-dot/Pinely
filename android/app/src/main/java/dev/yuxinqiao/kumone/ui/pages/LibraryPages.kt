@@ -4558,7 +4558,7 @@ private fun LibReportDetailPage(
     PageScaffold(
         title = platform.displayName,
         onBack = onBack,
-        scrollKey = "scroll-report-${platform.name}",
+        scrollKey = "scroll-report-${platform.platform.name}",
     ) {
         item {
             Spacer(Modifier.height(8.dp))

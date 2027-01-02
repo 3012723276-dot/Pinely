@@ -178,7 +178,7 @@ class DownloadManager(
             status = DownloadStatus.QUEUED,
             fileName = fileNameFor(track),
             quality = quality,
-        ).copy(
+        )).copy(
             status = DownloadStatus.QUEUED,
             quality = quality,
             errorMessage = null,

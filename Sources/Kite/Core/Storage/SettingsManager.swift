@@ -833,10 +833,11 @@ final class SettingsManager: ObservableObject {
             forKey: Keys.audioCacheAutomatic) as? Bool {
             audioCacheAutomatic = storedAutomatic
         } else {
-            audioCacheAutomatic = (defaults.object(
+            let inferredAutomatic = (defaults.object(
                 forKey: Keys.audioCacheSizeMB) as? Int)
                 .map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
-            defaults.set(audioCacheAutomatic,
+            audioCacheAutomatic = inferredAutomatic
+            defaults.set(inferredAutomatic,
                          forKey: Keys.audioCacheAutomatic)
         }
         let storedAudioCacheSizeMB = defaults.object(forKey: Keys.audioCacheSizeMB) as? Int
