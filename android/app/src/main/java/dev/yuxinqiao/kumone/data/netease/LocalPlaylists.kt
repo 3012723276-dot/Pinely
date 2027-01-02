@@ -427,6 +427,15 @@ class LocalAggregatePlaylistStore(context: Context) {
     companion object {
         /** Shared across instances: per-instance locks raced. */
         private val SHARED_LOCK = Any()
+
+        fun uniqueName(name: String, existing: List<String>): String {
+            if (name !in existing) return name
+            val imported = "$name（导入）"
+            if (imported !in existing) return imported
+            var number = 2
+            while ("$name（导入 $number）" in existing) number += 1
+            return "$name（导入 $number）"
+        }
     }
     private val directory = File(
         context.applicationContext.filesDir, "local-playlists",
@@ -684,17 +693,6 @@ class LocalAggregatePlaylistStore(context: Context) {
         }
         DurableStore.writeTextAtomically(indexFile, array.toString())
     }
-
-    companion object {
-        fun uniqueName(name: String, existing: List<String>): String {
-            if (name !in existing) return name
-            val imported = "$name（导入）"
-            if (imported !in existing) return imported
-            var number = 2
-            while ("$name（导入 $number）" in existing) number += 1
-            return "$name（导入 $number）"
-        }
-    }
 }
 
 /**
@@ -709,6 +707,12 @@ class CrossPlatformFavoritesStore(context: Context) {
 
     companion object {
         private val SHARED_LOCK = Any()
+
+        /** First occurrence (newest) wins, order preserved. */
+        fun deduplicated(tracks: List<Track>): List<Track> {
+            val seen = HashSet<String>()
+            return tracks.filter { seen.add(it.key) }
+        }
     }
     private val directory = File(
         context.applicationContext.filesDir, "platforms",
@@ -785,13 +789,5 @@ class CrossPlatformFavoritesStore(context: Context) {
             indexFile,
             TrackJson.encodeList(_favorites.value).toString(),
         )
-    }
-
-    companion object {
-        /** First occurrence (newest) wins, order preserved. */
-        fun deduplicated(tracks: List<Track>): List<Track> {
-            val seen = HashSet<String>()
-            return tracks.filter { seen.add(it.key) }
-        }
     }
 }

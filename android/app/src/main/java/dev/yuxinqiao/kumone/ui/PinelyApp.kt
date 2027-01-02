@@ -106,6 +106,7 @@ import dev.yuxinqiao.kumone.core.FfiUserProfile
 import dev.yuxinqiao.kumone.data.AccountSlot
 import dev.yuxinqiao.kumone.data.AppSettings
 import dev.yuxinqiao.kumone.data.AppUpdater
+import dev.yuxinqiao.kumone.data.AudioQuality
 import dev.yuxinqiao.kumone.data.ReleaseInfo
 import dev.yuxinqiao.kumone.data.RemoteAnnouncement
 import dev.yuxinqiao.kumone.data.RemoteAnnouncementFetcher

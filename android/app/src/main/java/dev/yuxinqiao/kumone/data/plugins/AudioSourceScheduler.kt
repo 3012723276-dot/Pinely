@@ -326,7 +326,7 @@ class AudioSourceScheduler(
             logger(RunLog.Level.WARN, "音源返回已证伪的坏流链接，跳过（${row.name}）")
             return null
         }
-        val reason = probeCandidate(row, track, url, elapsedMs) ?: return null
+        val reason = probeCandidate(row, track, url, ::elapsedMs) ?: return null
         logger(
             RunLog.Level.INFO,
             "音源可用（${row.name}，验证通过，耗时 ${elapsedMs()}ms）：$reason",

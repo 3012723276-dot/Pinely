@@ -95,6 +95,7 @@ final class SearchViewModel: ObservableObject {
             playlists = result.playlists ?? []
             loadedTabs.insert(tab)
         }
+    }
 }
 
 /// Stage 5 aggregate search sources (iOS). NetEase keeps the native
