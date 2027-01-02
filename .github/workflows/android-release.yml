@@ -267,7 +267,7 @@ jobs:
           # exact build commit. Attaching an APK built from a different
           # commit to the iOS page would ship mismatched platforms
           # under one version; re-dispatch from the tag instead.
-          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)"
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha // empty' 2>/dev/null || true)"
           if [ -n "$tag_sha" ]; then
             tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type')"
             if [ "$tag_type" = "tag" ]; then
