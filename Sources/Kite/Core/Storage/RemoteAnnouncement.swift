@@ -8,6 +8,7 @@ public struct RemoteAnnouncement: Identifiable, Sendable {
     public let id: String
     public let title: String
     public let body: String
+    public let pollOptions: [String]
 }
 
 public enum RemoteAnnouncementFetcher {
@@ -44,7 +45,36 @@ public enum RemoteAnnouncementFetcher {
         }
         let seen = UserDefaults.standard.stringArray(forKey: seenKey) ?? []
         guard !seen.contains(id) else { return nil }
-        return RemoteAnnouncement(id: id, title: title, body: body)
+        let options = ((json["poll"] as? [String: Any])?["options"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return RemoteAnnouncement(id: id, title: title, body: body, pollOptions: options)
+    }
+
+    /// 匿名投票：随机 token 只存本机，服务端只存哈希防重复。返回各选项票数。
+    public static func vote(announcementID: String, optionIndex: Int) async -> [Int]? {
+        guard let url = URL(string: "https://pinely-feedback.pages.dev/vote") else { return nil }
+        let defaults = UserDefaults.standard
+        var token = defaults.string(forKey: "voterToken") ?? ""
+        if token.isEmpty {
+            token = UUID().uuidString
+            defaults.set(token, forKey: "voterToken")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "announcementId": announcementID,
+            "optionIndex": optionIndex,
+            "voterToken": token,
+        ])
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let counts = json["counts"] as? [Int]
+        else { return nil }
+        return counts
     }
 
     public static func markSeen(_ id: String) {
@@ -62,5 +92,67 @@ public enum RemoteAnnouncementFetcher {
             if x != y { return x < y ? -1 : 1 }
         }
         return 0
+    }
+}
+
+import SwiftUI
+
+/// 公告弹窗：普通公告显示标题正文；带 poll 选项时可投票，投完看结果。
+public struct AnnouncementSheet: View {
+    public let notice: RemoteAnnouncement
+    public let onClose: () -> Void
+    @State private var counts: [Int]?
+    @State private var voting = false
+    @State private var voteFailed = false
+
+    public init(notice: RemoteAnnouncement, onClose: @escaping () -> Void) {
+        self.notice = notice
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(notice.title)
+                .font(.title2.bold())
+            Text(notice.body)
+            if !notice.pollOptions.isEmpty {
+                if let counts {
+                    let total = max(counts.reduce(0, +), 1)
+                    ForEach(Array(notice.pollOptions.enumerated()), id: \.offset) { index, option in
+                        let count = index < counts.count ? counts[index] : 0
+                        Text("\(option)：\(count) 票（\(count * 100 / total)%）")
+                    }
+                } else {
+                    ForEach(Array(notice.pollOptions.enumerated()), id: \.offset) { index, option in
+                        Button(option) {
+                            voting = true
+                            voteFailed = false
+                            Task {
+                                let result = await RemoteAnnouncementFetcher.vote(
+                                    announcementID: notice.id,
+                                    optionIndex: index
+                                )
+                                voting = false
+                                if let result {
+                                    counts = result
+                                } else {
+                                    voteFailed = true
+                                }
+                            }
+                        }
+                        .disabled(voting)
+                    }
+                    if voteFailed {
+                        Text("投票失败，请稍后重试")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer()
+            Button("知道了") { onClose() }
+                .frame(maxWidth: .infinity)
+        }
+        .padding(24)
+        .presentationDetents([.medium])
     }
 }

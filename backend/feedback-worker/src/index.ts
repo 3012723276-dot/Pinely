@@ -658,6 +658,82 @@ async function handlePutAlipayCode(
   return jsonResponse(env, 200, { ok: true, ...stored });
 }
 
+/**
+ * 匿名投票（远程公告 poll）：不登录、不记身份。客户端生成随机
+ * voterToken 存本机，服务端只存 SHA-256(announcementId:token) 哈希
+ * 防同一 token 重复投，计数存 KV。清数据换 token 能再投，这是
+ * 匿名方案的固有限制。
+ */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function readVoteCounts(env: Env, id: string): Promise<number[]> {
+  if (!env.FEEDBACK_KV) return [];
+  const raw = await env.FEEDBACK_KV.get(`vote:${id}:counts`);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.map((n) => (typeof n === "number" && n >= 0 ? Math.floor(n) : 0))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function handleGetVote(url: URL, env: Env): Promise<Response> {
+  const id = (url.searchParams.get("id") ?? "").trim();
+  if (!id || id.length > 100) {
+    return errorResponse(env, 400, "invalid_id", "公告 id 无效");
+  }
+  return jsonResponse(env, 200, { ok: true, counts: await readVoteCounts(env, id) });
+}
+
+async function handlePostVote(request: Request, env: Env): Promise<Response> {
+  if (!env.FEEDBACK_KV) {
+    return errorResponse(env, 503, "kv_not_configured", "投票后端还没配置好");
+  }
+  const parsed = await readJsonBody(request, env);
+  if (parsed.response) return parsed.response;
+  const body = parsed.body ?? {};
+  const id = typeof body.announcementId === "string" ? body.announcementId.trim() : "";
+  const token = typeof body.voterToken === "string" ? body.voterToken.trim() : "";
+  const option = body.optionIndex;
+  if (!id || id.length > 100 || token.length < 16 || token.length > 200 ||
+      typeof option !== "number" || !Number.isInteger(option) ||
+      option < 0 || option > 19) {
+    return errorResponse(env, 400, "invalid_vote", "投票参数无效");
+  }
+  const voterKey = `vote:${id}:voter:${await sha256Hex(`${id}:${token}`)}`;
+  const counts = await readVoteCounts(env, id);
+  while (counts.length <= option) counts.push(0);
+  const previous = await env.FEEDBACK_KV.get(voterKey);
+  if (previous !== null) {
+    return jsonResponse(env, 200, {
+      ok: true,
+      alreadyVoted: true,
+      optionIndex: Number(previous),
+      counts,
+    });
+  }
+  counts[option] += 1;
+  await env.FEEDBACK_KV.put(voterKey, String(option));
+  await env.FEEDBACK_KV.put(`vote:${id}:counts`, JSON.stringify(counts));
+  return jsonResponse(env, 200, {
+    ok: true,
+    alreadyVoted: false,
+    optionIndex: option,
+    counts,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -683,6 +759,8 @@ export default {
             "GET /alipay-code",
             "POST /alipay-code/report",
             "PUT /alipay-code",
+            "GET /vote",
+            "POST /vote",
           ],
         });
       }
@@ -702,6 +780,11 @@ export default {
           return errorResponse(env, 405, "method_not_allowed", "这个接口只支持 POST");
         }
         return await handleReportAlipayCode(request, env);
+      }
+      if (path === "/vote") {
+        if (request.method === "GET") return await handleGetVote(url, env);
+        if (request.method === "POST") return await handlePostVote(request, env);
+        return errorResponse(env, 405, "method_not_allowed", "这个接口只支持 GET / POST");
       }
       return errorResponse(env, 404, "not_found", "没有这个接口");
     } catch (err) {

@@ -2458,6 +2458,9 @@ fun PinelyApp(settings: AppSettings) {
         }
 
         announcement?.let { notice ->
+            var voteCounts by remember(notice.id) { mutableStateOf<List<Int>?>(null) }
+            var voting by remember(notice.id) { mutableStateOf(false) }
+            var voteFailed by remember(notice.id) { mutableStateOf(false) }
             fun dismissAnnouncement() {
                 val seen = (uiPrefs.getStringSet("seen_announcements", emptySet())
                     ?: emptySet()).toMutableSet()
@@ -2468,7 +2471,57 @@ fun PinelyApp(settings: AppSettings) {
             SnowfallAlertDialog(
                 onDismissRequest = { dismissAnnouncement() },
                 title = { Text(notice.title) },
-                text = { Text(notice.body) },
+                text = {
+                    Column {
+                        Text(notice.body)
+                        if (notice.pollOptions.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            val counts = voteCounts
+                            if (counts == null) {
+                                notice.pollOptions.forEachIndexed { index, option ->
+                                    TextButton(
+                                        enabled = !voting,
+                                        onClick = {
+                                            voting = true
+                                            voteFailed = false
+                                            scope.launch {
+                                                var token = uiPrefs.getString("voter_token", null)
+                                                if (token.isNullOrBlank()) {
+                                                    token = java.util.UUID.randomUUID().toString()
+                                                    uiPrefs.edit()
+                                                        .putString("voter_token", token).apply()
+                                                }
+                                                val result = RemoteAnnouncementFetcher.vote(
+                                                    notice.id, index, token,
+                                                )
+                                                voting = false
+                                                if (result == null) {
+                                                    voteFailed = true
+                                                } else {
+                                                    voteCounts = result
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text(option, color = PinelyColors.SpecifiedBlue)
+                                    }
+                                }
+                                if (voteFailed) {
+                                    Text(t("投票失败，请稍后重试"))
+                                }
+                            } else {
+                                val total = counts.sum().coerceAtLeast(1)
+                                notice.pollOptions.forEachIndexed { index, option ->
+                                    val count = counts.getOrElse(index) { 0 }
+                                    Text(
+                                        "$option：$count 票（${count * 100 / total}%）",
+                                        modifier = Modifier.padding(bottom = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
                 confirmButton = {
                     TextButton(onClick = { dismissAnnouncement() }) {
                         Text(t("知道了"), color = PinelyColors.SpecifiedBlue)

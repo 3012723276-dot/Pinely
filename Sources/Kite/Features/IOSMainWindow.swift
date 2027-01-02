@@ -226,20 +226,12 @@ public struct IOSMainWindow: View {
             .task(id: settings.showMainWindowAmbientBackground) {
                 artworkStore.setArtworkNeeded(settings.showMainWindowAmbientBackground)
             }
-            .alert(
-                announcement?.title ?? "",
-                isPresented: Binding(
-                    get: { announcement != nil },
-                    set: { if !$0 { announcement = nil } }
-                ),
-                presenting: announcement
-            ) { notice in
-                Button("知道了") {
+            .sheet(item: $announcement) { notice in
+                AnnouncementSheet(notice: notice) {
                     RemoteAnnouncementFetcher.markSeen(notice.id)
                     announcement = nil
                 }
-            } message: { notice in
-                Text(notice.body)
+                .sheetSnowfall()
             }
             .sheet(isPresented: $updater.showSheet) {
                 IOSUpdaterSheet()

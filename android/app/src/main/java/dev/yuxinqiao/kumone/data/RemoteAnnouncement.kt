@@ -16,6 +16,7 @@ data class RemoteAnnouncement(
     val id: String,
     val title: String,
     val body: String,
+    val pollOptions: List<String> = emptyList(),
 )
 
 object RemoteAnnouncementFetcher {
@@ -53,7 +54,40 @@ object RemoteAnnouncementFetcher {
                 if (max.isNotEmpty() && compareAppVersions(currentVersion, max) > 0) {
                     return@runCatching null
                 }
-                RemoteAnnouncement(id, title, body)
+                val options = json.optJSONObject("poll")
+                    ?.optJSONArray("options")
+                    ?.let { arr ->
+                        (0 until arr.length()).map { arr.optString(it).trim() }
+                            .filter { it.isNotEmpty() }
+                    } ?: emptyList()
+                RemoteAnnouncement(id, title, body, options)
             }.getOrNull()
         }
+
+    /** 匿名投票：随机 token 只存本机，服务端只存哈希防重复。返回各选项票数。 */
+    suspend fun vote(
+        announcementId: String,
+        optionIndex: Int,
+        voterToken: String,
+    ): List<Int>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL("https://pinely-feedback.pages.dev/vote")
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = org.json.JSONObject()
+                .put("announcementId", announcementId)
+                .put("optionIndex", optionIndex)
+                .put("voterToken", voterToken)
+                .toString()
+            conn.outputStream.use { it.write(payload.toByteArray()) }
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val counts = JSONObject(text).optJSONArray("counts") ?: return@runCatching null
+            (0 until counts.length()).map { counts.optInt(it) }
+        }.getOrNull()
+    }
 }

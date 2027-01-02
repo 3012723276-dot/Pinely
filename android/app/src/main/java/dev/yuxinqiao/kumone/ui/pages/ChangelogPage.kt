@@ -65,7 +65,7 @@ private val androidChangelog: List<ChangelogRelease> = listOf(
         title = "v0.1.4 → v0.1.5",
         sections = listOf(
             added(
-                "新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。",
+                "新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次，还可以带匿名投票。",
                 "新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。",
             ),
             fixed(

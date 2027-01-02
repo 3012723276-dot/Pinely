@@ -14,7 +14,7 @@
 ### **Added**
 
 ·Added many unknown bugs.
-·Added remote announcements: important notices can be pushed to the app and shown once on launch.
+·Added remote announcements: important notices can be pushed to the app and shown once on launch, with optional anonymous polls.
 
 The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
 
@@ -25,7 +25,7 @@ The above is only an introduction to the general content of this update. Please 
 ### **新增**
 
 ·新增许多未知Bug。
-·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。
+·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次，还可以带匿名投票。
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 
@@ -34,7 +34,7 @@ The above is only an introduction to the general content of this update. Please 
 ### **Added**
 
 ·Added many unknown bugs.
-·Added remote announcements: important notices can be pushed to the app and shown once on launch.
+·Added remote announcements: important notices can be pushed to the app and shown once on launch, with optional anonymous polls.
 ·Added a "View Changelog" button to the update dialog, so you can see what changed in the new version before updating.
 
 ### **Fixed**
@@ -50,7 +50,7 @@ The above is only an introduction to the general content of this update. Please 
 ### **新增**
 
 ·新增许多未知Bug。
-·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。
+·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次，还可以带匿名投票。
 ·新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。
 
 ### **修复**
