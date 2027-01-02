@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -44,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.t
 import java.io.File
@@ -153,7 +153,7 @@ fun RunLogPage(onBack: () -> Unit, message: (String) -> Unit) {
     }
 
     if (showClearConfirmation) {
-        AlertDialog(
+        SnowfallAlertDialog(
             onDismissRequest = { showClearConfirmation = false },
             title = { Text(t("清空运行日志？")) },
             confirmButton = {

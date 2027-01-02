@@ -24,24 +24,44 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Shape: every enabled source is asked concurrently and each candidate
  * is validated inside its own attempt (https → preview URL markers →
- * stream probe, see [StreamProbe]), so a preview/dead source is
- * discarded the moment it answers instead of serialising the walk.
- * Selection then honours list order with bounded head-of-line blocking:
+ * stream probe, see [StreamProbe]), but *selection* is strictly in
+ * list order — concurrency is only prefetching so a later source is
+ * already resolved when its turn comes, never a race it can win:
  *
- * - The earliest *validated* candidate wins, but earlier sources still
- *   pending only get [headGraceMs] after it is ready — a slow or dead
- *   head source cannot stall an already-good later source.
+ * - A validated candidate wins only once every earlier source has
+ *   settled without validating (definite failure or unvalidated).
+ *   There is no grace window: a later source that answers first
+ *   waits for the earlier ones, however long they take inside their
+ *   budgets. (The old 700 ms head-grace let a fast later source
+ *   steal the track from a slow-but-working earlier one, breaking
+ *   the 查看音源 order the user set.)
  * - An *unvalidated* candidate (probe inconclusive: duration unreadable,
  *   probe network error) never beats a validated one at any position,
- *   and is only taken after [unvalidatedWaitMs] with nothing validated,
- *   as a last resort before skipping the track. Definite failures
- *   (preview, 403, empty stream, non-https, timeout, no result) are
- *   discarded outright and never become that fallback.
+ *   and is only taken once every source has settled with nothing
+ *   validated (earliest unvalidated), as a last resort before
+ *   skipping the track. Definite failures (preview, 403, empty
+ *   stream, non-https, timeout, no result) are discarded outright
+ *   and never become that fallback.
  * - Budgets: [perSourceTimeoutMs] per resolve, [probeTimeoutMs] per
- *   probe, [totalBudgetMs] for the whole walk. Timeouts are enforced by
+ *   probe, [totalBudgetMs] for the whole walk. The total budget is
+ *   the one exception to strict order: when it expires with earlier
+ *   sources still pending, the earliest already-validated candidate
+ *   (else earliest unvalidated) is taken rather than skipping a
+ *   track that a ready source could play. Timeouts are enforced by
  *   abandoning the attempt without joining it, because plugin host
  *   fetches and media probing block threads that ignore cancellation —
  *   joining them would reintroduce exactly the stall being fixed.
+ *
+ * Speed trade-off, honestly: strict order means a slow earlier
+ * source that eventually validates now delays playback by its full
+ * resolve+probe time instead of being bypassed after 700 ms — that
+ * delay is the order working as set. What concurrency still buys:
+ * when earlier sources fail, the winner is usually already resolved
+ * and validated, so the walk costs roughly the slowest *earlier*
+ * failure, not the sum of every source tried in sequence; and the
+ * 23 s total budget caps the worst case. The cost kept from before
+ * is asking every source at once (network/plugin load, song info
+ * sent to each) even when the head source would have won alone.
  *
  * `onSourceSwitch` fires for the first source at walk start and again
  * for the winner when it differs, so the UI can show 「已切换到 X 音源」
@@ -104,25 +124,19 @@ class AudioSourceScheduler(
      *  its first line could even answer — iOS gives each plugin the
      *  full 30 s watchdog. 20 s stays below that watchdog while
      *  letting one slow line + verify + a fallback line finish.
-     *  Speed is protected by concurrency + [headGraceMs], not by
-     *  starving every source: a validated winner is never held up
-     *  by a pending slower source beyond the grace window. */
+     *  Speed is protected by concurrent prefetching + the total
+     *  budget, not by starving every source or by letting a later
+     *  source steal the track: selection is strictly in list order
+     *  (see class doc). */
     private val perSourceTimeoutMs: Long = 20_000,
     /** Budget for the whole walk; past it the best ready candidate (if
      *  any) wins and the rest are abandoned. Must exceed
      *  [perSourceTimeoutMs] + [probeTimeoutMs] or a candidate that
      *  resolves inside its budget gets discarded while probing. */
     private val totalBudgetMs: Long = 23_000,
-    /** How long earlier pending sources may still beat an already
-     *  validated later source before the later source wins anyway. */
-    private val headGraceMs: Long = 700,
-    /** How long to keep waiting for a validated source when only an
-     *  unvalidated candidate is ready, before taking it as fallback. */
-    private val unvalidatedWaitMs: Long = 4_000,
     /** Budget for one stream probe. 1.8 s was shorter than a cold
      *  CDN connect + metadata read on mobile networks, demoting
-     *  perfectly good streams to unvalidated and then making the
-     *  walk sit out [unvalidatedWaitMs] anyway. */
+     *  perfectly good streams to unvalidated fallbacks. */
     private val probeTimeoutMs: Long = 2_500,
     /**
      * Optional duration probe (milliseconds) replacing the built-in
@@ -234,7 +248,7 @@ class AudioSourceScheduler(
             }
         }
         val winner = try {
-            select(states, startMs, deadlineMs)
+            select(states, deadlineMs)
         } catch (e: CancellationException) {
             jobs.forEach { it.cancel() }
             throw e
@@ -465,11 +479,22 @@ class AudioSourceScheduler(
         }
     }
 
-    /** Selection loop implementing the class-doc rules. Polls attempt
-     *  completion; attempts themselves run fully concurrently. */
+    /**
+     * Selection loop implementing the class-doc rules. Polls attempt
+     * completion; attempts themselves run fully concurrently as
+     * prefetch, but a candidate may only win in strict list order:
+     *
+     * - earliest validated candidate whose every earlier source has
+     *   settled (failed or unvalidated) wins immediately;
+     * - with nothing validated, earliest unvalidated wins only once
+     *   every source has settled;
+     * - at the total-budget deadline, earliest validated (else
+     *   earliest unvalidated, else null) is taken even if earlier
+     *   sources are still pending — the single, bounded exception,
+     *   so a hung head source cannot skip a playable track.
+     */
     private suspend fun select(
         states: List<AttemptState>,
-        startMs: Long,
         deadlineMs: Long,
     ): Candidate? {
         while (true) {
@@ -479,27 +504,18 @@ class AudioSourceScheduler(
             val validated = candidates
                 .filter { it.verdict == Verdict.VALIDATED }
                 .minByOrNull { it.index }
-            if (validated != null) {
-                val earlierPending = pendingIndices.any { it < validated.index }
-                if (!earlierPending ||
-                    now >= validated.readyAtMs + headGraceMs ||
-                    now >= deadlineMs
-                ) {
-                    return validated
-                }
-            } else {
-                val fallback = candidates.minByOrNull { it.index }
-                if (fallback != null) {
-                    val waitUntil = maxOf(
-                        startMs + unvalidatedWaitMs,
-                        fallback.readyAtMs + headGraceMs,
-                    )
-                    if (pendingIndices.isEmpty() || now >= waitUntil || now >= deadlineMs) {
-                        return fallback
-                    }
-                } else if (pendingIndices.isEmpty() || now >= deadlineMs) {
-                    return null
-                }
+            if (validated != null &&
+                pendingIndices.none { it < validated.index }
+            ) {
+                return validated
+            }
+            if (pendingIndices.isEmpty()) {
+                // Every source settled: validated (handled above) or
+                // earliest unvalidated fallback, else all failed.
+                return candidates.minByOrNull { it.index }
+            }
+            if (now >= deadlineMs) {
+                return validated ?: candidates.minByOrNull { it.index }
             }
             delay(SELECT_POLL_MS)
         }

@@ -2,7 +2,9 @@ package dev.yuxinqiao.kumone.data.netease
 
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.Playlist
+import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -350,11 +352,14 @@ class NeteaseExtras(
      * `startplay` weblog — writes the song into 最近播放. NetEase needs this
      * *and* the `play` weblog; sending only `play` bumps the listening
      * ranking but never writes 最近播放 (iOS #33). Fire-and-forget: failures
-     * are swallowed, matching iOS scrobbleStart. [sourceId] is the playlist /
-     * album / radio id the track was played from (0 when unknown).
+     * never reach the caller, but they are logged (see [sendWeblog]) —
+     * silently swallowing them made 最近播放/排行不更新 undiagnosable.
+     * [sourceId] is the playlist / album / radio id the track was played
+     * from (0 when unknown).
      */
     suspend fun scrobbleStart(trackId: Long, sourceId: Long = 0L) {
         sendWeblog(
+            "startplay（trackId=$trackId，sourceId=$sourceId）",
             JSONArray().put(
                 JSONObject()
                     .put("action", "startplay")
@@ -372,9 +377,11 @@ class NeteaseExtras(
     }
 
     /** `play` weblog — increments listening-ranking play count and time.
-     *  [seconds] is the actually-listened seconds. Fire-and-forget. */
+     *  [seconds] is the actually-listened seconds. Fire-and-forget,
+     *  failures logged in [sendWeblog]. */
     suspend fun scrobbleFinish(trackId: Long, sourceId: Long = 0L, seconds: Int) {
         sendWeblog(
+            "play（trackId=$trackId，sourceId=$sourceId，${seconds}秒）",
             JSONArray().put(
                 JSONObject()
                     .put("action", "play")
@@ -397,15 +404,31 @@ class NeteaseExtras(
         )
     }
 
-    /** Routed via eapi with the desktop-client cookie (`os=osx`) to match
-     *  the reference scrobble implementation (iOS sendWeblog). */
-    private suspend fun sendWeblog(log: JSONArray) {
-        runCatching {
+    /**
+     * Routed via eapi with the desktop-client cookie (`os=osx`) to match
+     * the reference scrobble implementation (iOS sendWeblog).
+     *
+     * Still fire-and-forget (no retry queue, callers never see the
+     * failure — their own onFailure log would double-report), but a
+     * failure is no longer silent: non-200 business codes surface as
+     * [NeteaseApiException] from the client's decodeChecked, network
+     * errors as-is, and both land in RunLog with the action/track so
+     * a user log can show why 最近播放/听歌排行 did not move. Only the
+     * [label] is logged, never the payload or cookies. Cancellation
+     * is rethrown unlogged: a cancelled scope is not a scrobble
+     * failure.
+     */
+    private suspend fun sendWeblog(label: String, log: JSONArray) {
+        try {
             client.eapi(
                 "/feedback/weblog",
                 mapOf("logs" to log.toString()),
                 cookieOverrides = mapOf("os" to "osx"),
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            RunLog.warn("netease", "网易云播放上报失败：$label", e)
         }
     }
 }

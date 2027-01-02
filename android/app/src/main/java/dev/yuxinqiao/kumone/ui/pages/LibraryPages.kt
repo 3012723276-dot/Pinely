@@ -46,9 +46,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -150,12 +148,15 @@ import dev.yuxinqiao.kumone.ui.PinelyColors
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
+import dev.yuxinqiao.kumone.ui.SnowfallDropdownMenu
 import dev.yuxinqiao.kumone.ui.snowLandingSurface
 import dev.yuxinqiao.kumone.ui.SourceBadge
 import dev.yuxinqiao.kumone.ui.TrackSearchMatcher
 import dev.yuxinqiao.kumone.ui.formatDuration
 import dev.yuxinqiao.kumone.ui.formatPlayCount
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -339,8 +340,12 @@ internal object LibLikedCoverStore {
         if (loaded) return
         _covers.value = keys.mapNotNull { key ->
             runCatching {
-                fileFor(context, key).takeIf { it.isFile }
-                    ?.readBytes()?.takeIf { it.isNotEmpty() }
+                // Saved covers are downscaled JPEGs; a file past
+                // the cap is corrupt/foreign, never read whole.
+                fileFor(context, key)
+                    .takeIf { it.isFile && it.length() in 1..(8L * 1024 * 1024) }
+                    ?.inputStream()?.use { it.libReadBytesLimited(8 * 1024 * 1024) }
+                    ?.takeIf { it.isNotEmpty() }
             }.getOrNull()?.let { key to it }
         }.toMap()
         loaded = true
@@ -381,6 +386,45 @@ internal object LibLikedCoverStore {
         return true
     }
 }
+
+/** Picked-cover read ceiling: a photo past this is not read into
+ *  memory whole just to be downscaled (was readBytes() unbounded). */
+private const val LIB_MAX_PICKED_COVER_BYTES = 32 * 1024 * 1024
+
+/** Read at most [limit] bytes; null as soon as the stream passes it. */
+private fun InputStream.libReadBytesLimited(limit: Int): ByteArray? {
+    val out = ByteArrayOutputStream(minOf(limit, 64 * 1024))
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > limit) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+/** Decode cover bytes downsampled to a ≤~1024px longest side
+ *  (bounds first; was a full-size decode on the composition
+ *  thread for every row/header showing a local cover). */
+private fun libDecodeCoverBitmap(bytes: ByteArray) = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        null
+    } else {
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 512) {
+            sample *= 2
+        }
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )?.asImageBitmap()
+    }
+}.getOrNull()
 
 /** Downscale picked cover bytes to a ≤1024px JPEG (iOS downscaledJPEG). */
 private fun libDownscaledCoverJpeg(bytes: ByteArray): ByteArray? {
@@ -447,10 +491,7 @@ internal fun LibLikedCoverArtwork(
         ?: likedCoverKey?.let { covers[it] }
     val bitmap = remember(customBytes) {
         customBytes?.let { bytes ->
-            runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    ?.asImageBitmap()
-            }.getOrNull()
+            libDecodeCoverBitmap(bytes)
         }
     }
     if (!editable || likedCoverKey == null) {
@@ -475,7 +516,7 @@ internal fun LibLikedCoverArtwork(
             val saved = withContext(Dispatchers.IO) {
                 val raw = runCatching {
                     context.contentResolver.openInputStream(uri)
-                        ?.use { it.readBytes() }
+                        ?.use { it.libReadBytesLimited(LIB_MAX_PICKED_COVER_BYTES) }
                 }.getOrNull()
                 val jpeg = raw?.let { libDownscaledCoverJpeg(it) }
                 jpeg != null && LibLikedCoverStore.setCover(
@@ -501,7 +542,7 @@ internal fun LibLikedCoverArtwork(
             shadowElevation = shadowElevation,
             likedPlaceholder = likedPlaceholder,
         )
-        DropdownMenu(
+        SnowfallDropdownMenu(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
         ) {
@@ -884,7 +925,7 @@ private fun LibConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    SnowfallAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = if (text != null) {
@@ -3124,7 +3165,7 @@ private fun LibFavoritesPage(
                                 size = 22.dp,
                             )
                         }
-                        DropdownMenu(
+                        SnowfallDropdownMenu(
                             expanded = moreOpen,
                             onDismissRequest = { moreOpen = false },
                         ) {
@@ -3627,8 +3668,11 @@ fun ListeningReportPage(
         reportScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // 64 MB ceiling: a backup past that is not a
+                    // Pinely stats file; never read it whole.
                     val bytes = context.contentResolver
-                        .openInputStream(uri)?.use { it.readBytes() }
+                        .openInputStream(uri)
+                        ?.use { it.libReadBytesLimited(64 * 1024 * 1024) }
                         ?: throw IllegalStateException("读不到这个文件")
                     LibraryData.stats(context).importBackup(bytes)
                 }
@@ -4872,10 +4916,7 @@ private fun LibCommentRow(comment: SongComment) {
 private fun LibPlaylistCover(playlist: LocalAggregatePlaylist, size: Int = 52) {
     val bitmap = remember(playlist.id, playlist.coverData?.size) {
         playlist.coverData?.let { bytes ->
-            runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    ?.asImageBitmap()
-            }.getOrNull()
+            libDecodeCoverBitmap(bytes)
         }
     }
     if (bitmap != null) {
@@ -5036,7 +5077,7 @@ fun LocalPlaylistsPage(
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val bytes = context.contentResolver.openInputStream(uri)
-                        ?.use { it.readBytes() }
+                        ?.use { it.libReadBytesLimited(64 * 1024 * 1024) }
                         ?: throw IllegalStateException("读不到这个文件")
                     playlistStore.importBackup(bytes)
                 }
@@ -5688,7 +5729,7 @@ private fun LibSyncedPlaylistRow(
         }
         if (showDivider) PageDivider(startIndent = 68)
     }
-    DropdownMenu(
+    SnowfallDropdownMenu(
         expanded = menuOpen,
         onDismissRequest = { menuOpen = false },
     ) {
@@ -5919,7 +5960,7 @@ private fun LibLocalPlaylistRow(
                     glyph = PinelyGlyph.More,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 ) { menuOpen = true }
-                DropdownMenu(
+                SnowfallDropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                 ) {
@@ -5980,11 +6021,14 @@ private fun LibPlaylistEditDialog(
             val bytes = withContext(Dispatchers.IO) {
                 runCatching {
                     context.contentResolver.openInputStream(uri)
-                        ?.use { it.readBytes() }
+                        // +1 so an exactly-at-cap file still reads;
+                        // past that the read aborts instead of
+                        // buffering the whole image to check size.
+                        ?.use { it.libReadBytesLimited(8 * 1024 * 1024 + 1) }
                 }.getOrNull()
             }
             when {
-                bytes == null -> message(t("这张图片读不了，换一张试试"))
+                bytes == null -> message(t("封面图片太大了，换一张小一点的"))
                 bytes.size > 8 * 1024 * 1024 -> message(t("封面图片太大了，换一张小一点的"))
                 else -> coverData = bytes
             }
@@ -5992,14 +6036,11 @@ private fun LibPlaylistEditDialog(
     }
     val previewBitmap = remember(coverData) {
         coverData?.let { bytes ->
-            runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    ?.asImageBitmap()
-            }.getOrNull()
+            libDecodeCoverBitmap(bytes)
         }
     }
 
-    AlertDialog(
+    SnowfallAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (existing == null) t("新建本地歌单") else t("编辑歌单")) },
         text = {
@@ -6113,7 +6154,7 @@ private fun LibSodaShareImportDialog(
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
     var importing by remember { mutableStateOf(false) }
-    AlertDialog(
+    SnowfallAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(t("导入汽水歌单")) },
         text = {
@@ -6251,7 +6292,7 @@ private fun LibLocalPlaylistDetail(
         trailing = {
             Box {
                 LibIconButton(glyph = PinelyGlyph.More) { menuOpen = true }
-                DropdownMenu(
+                SnowfallDropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
                 ) {

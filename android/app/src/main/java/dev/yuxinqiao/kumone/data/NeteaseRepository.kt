@@ -651,11 +651,24 @@ class NeteaseRepository(context: Context) {
         return extras.cloudSongs(limit, offset)
     }
 
-    /** Read-only GitHub Release check. Android delegates installation to the
-     * system/browser; it never attempts to bypass package-signature policy. */
+    /**
+     * Read-only GitHub Release check. Android delegates installation to
+     * the system/browser; it never attempts to bypass package-signature
+     * policy.
+     *
+     * Lists releases instead of `/releases/latest`: the repo's latest
+     * release is normally the iOS v* build, which masked every Android
+     * release behind it (and comparing its version against the Android
+     * build would be a false update). Only `android-v*` tags count;
+     * among them the semantically newest wins, not the most recently
+     * created, so re-publishing an old tag cannot prompt a downgrade.
+     * No Android release yet returns a blank version, which the caller
+     * reports as 已是最新版本.
+     */
     suspend fun latestRelease(): ReleaseInfo = withContext(Dispatchers.IO) {
-        val connection = (URL("https://api.github.com/repos/3012723276-dot/Pinely/releases/latest")
-            .openConnection() as HttpURLConnection).apply {
+        val connection = (URL(
+            "https://api.github.com/repos/3012723276-dot/Pinely/releases?per_page=100",
+        ).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 10_000
@@ -667,14 +680,25 @@ class NeteaseRepository(context: Context) {
             val body = (if (status in 200..299) connection.inputStream else connection.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (status !in 200..299) error("检查更新失败（HTTP $status）")
-            val json = org.json.JSONObject(body)
-            ReleaseInfo(
-                version = json.optString("tag_name")
-                    .removePrefix("android-v")
-                    .removePrefix("downstream-v")
-                    .removePrefix("v"),
-                url = json.optString("html_url"),
-            )
+            val releases = org.json.JSONArray(body)
+            var best: ReleaseInfo? = null
+            for (index in 0 until releases.length()) {
+                val release = releases.optJSONObject(index) ?: continue
+                if (release.optBoolean("draft")) continue
+                val tag = release.optString("tag_name")
+                if (!tag.startsWith("android-v")) continue
+                val candidate = ReleaseInfo(
+                    version = tag.removePrefix("android-v"),
+                    url = release.optString("html_url"),
+                )
+                val current = best
+                if (current == null ||
+                    compareAppVersions(candidate.version, current.version) > 0
+                ) {
+                    best = candidate
+                }
+            }
+            best ?: ReleaseInfo(version = "", url = "")
         } finally {
             connection.disconnect()
         }

@@ -1,6 +1,7 @@
 package dev.yuxinqiao.kumone.ui
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -58,6 +59,9 @@ import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.Playlist
 import dev.yuxinqiao.kumone.data.Track
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -84,7 +88,7 @@ enum class PinelyGlyph {
     Heart, Weave, Calendar, Clock, Star, Layers, DownloadCircle,
     ChevronRight, ChevronDown, ChevronLeft, Swap, Play, Pause, Prev, Next,
     Shuffle, Repeat, Queue, Check, Plus, Close, More, ArrowUp, ArrowDown,
-    Wave, RoamOutline, Lyrics, Trash,
+    Wave, RoamOutline, Lyrics, Trash, QrCode, PersonPlus,
 }
 
 /**
@@ -443,6 +447,46 @@ fun PinelyIcon(
                 strokeLine(p(6f, 13f), p(12f, 19f), 2.4f)
                 strokeLine(p(18f, 13f), p(12f, 19f), 2.4f)
             }
+            PinelyGlyph.QrCode -> {
+                // iOS qrcode: three finder squares + data dots.
+                listOf(3.4f to 3.4f, 14.6f to 3.4f, 3.4f to 14.6f).forEach { (x, y) ->
+                    drawRoundRect(
+                        color = color,
+                        topLeft = p(x, y),
+                        size = Size(6f * s, 6f * s),
+                        cornerRadius = CornerRadius(1.2f * s, 1.2f * s),
+                        style = Stroke(width = 1.9f * s),
+                    )
+                    drawCircle(color, radius = 1.35f * s, center = p(x + 3f, y + 3f))
+                }
+                listOf(
+                    14.8f to 14.8f, 18.6f to 14.8f, 16.7f to 16.7f,
+                    14.8f to 18.6f, 18.6f to 18.6f, 20.4f to 20.4f,
+                ).forEach { (x, y) ->
+                    drawCircle(color, radius = 1.05f * s, center = p(x, y))
+                }
+            }
+            PinelyGlyph.PersonPlus -> {
+                // iOS person.crop.circle.badge.plus (outline person,
+                // filled plus badge bottom-right).
+                drawCircle(
+                    color, radius = 9.4f * s, center = p(11f, 11f),
+                    style = Stroke(width = 1.9f * s),
+                )
+                drawCircle(color, radius = 3.1f * s, center = p(11f, 8.8f))
+                drawArc(
+                    color = color,
+                    startAngle = 180f,
+                    sweepAngle = 180f,
+                    useCenter = true,
+                    topLeft = p(5.2f, 12.6f),
+                    size = Size(11.6f * s, 8.6f * s),
+                )
+                drawCircle(cutout, radius = 4.6f * s, center = p(18.4f, 18.4f))
+                drawCircle(color, radius = 4f * s, center = p(18.4f, 18.4f))
+                strokeLine(p(18.4f, 16.2f), p(18.4f, 20.6f), 1.9f, cutout)
+                strokeLine(p(16.2f, 18.4f), p(20.6f, 18.4f), 1.9f, cutout)
+            }
             PinelyGlyph.Trash -> {
                 strokeLine(p(4f, 6.4f), p(20f, 6.4f), 2.2f)
                 strokeLine(p(9.4f, 6.4f), p(9.8f, 3.8f), 2.2f)
@@ -467,7 +511,61 @@ fun PinelyIcon(
 // Covers
 // ---------------------------------------------------------------------------
 
-private val coverCache = ConcurrentHashMap<String, ImageBitmap>()
+/** Hard cap on one cover download / local cover file read. Covers
+ *  are CDN-resized artwork (NetEase asks for 640px); anything past
+ *  this is not a cover and must not be read into memory whole. */
+private const val MAX_COVER_BYTES = 8 * 1024 * 1024
+
+/** Local avatar/cover files may be an unresized photo; bounds are
+ *  decoded and the bitmap downsampled before caching, but the file
+ *  itself still gets a ceiling. */
+private const val MAX_LOCAL_COVER_FILE_BYTES = 32L * 1024 * 1024
+
+/**
+ * Byte-bounded LRU (was an unbounded map: every cover ever shown
+ * stayed in memory for the life of the process). Budget is an
+ * eighth of the heap, clamped so low-memory devices keep 16 MB and
+ * big-heap ones do not hoard past 64 MB. LruCache is thread-safe;
+ * sizeOf counts decoded ARGB pixels, the real cost.
+ */
+private val coverCache: LruCache<String, ImageBitmap> = run {
+    val budget = (Runtime.getRuntime().maxMemory() / 8)
+        .coerceIn(16L * 1024 * 1024, 64L * 1024 * 1024)
+        .toInt()
+    object : LruCache<String, ImageBitmap>(budget) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height.toLong() * 4L)
+                .coerceIn(1L, Int.MAX_VALUE.toLong())
+                .toInt()
+    }
+}
+
+/** Read at most [limit] bytes; null as soon as the stream passes it
+ *  (never buffers an unbounded body first and checks after). */
+private fun InputStream.readBytesLimited(limit: Int): ByteArray? {
+    val out = ByteArrayOutputStream(minOf(limit, 64 * 1024))
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > limit) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+/** Sample size keeping the longest side near 512–1024px, including
+ *  extreme aspect ratios the old both-sides check let through at
+ *  full width. */
+private fun coverSampleSize(outWidth: Int, outHeight: Int): Int {
+    var sampleSize = 1
+    while (maxOf(outWidth, outHeight) / (sampleSize * 2) >= 512) {
+        sampleSize *= 2
+    }
+    return sampleSize
+}
 
 /** One lock per cover URL so a shelf of cards (plus cover-flow
  *  reflections of the same artwork) shares a single download instead
@@ -530,7 +628,7 @@ fun RemoteCover(
     val target = remember(url) {
         url?.takeIf { it.isNotBlank() }?.let(::normalizeCoverUrl)
     }
-    var bitmap by remember(target) { mutableStateOf(target?.let { coverCache[it] }) }
+    var bitmap by remember(target) { mutableStateOf(target?.let { coverCache.get(it) }) }
 
     LaunchedEffect(target) {
         val key = target ?: return@LaunchedEffect
@@ -581,13 +679,22 @@ fun RemoteCover(
 /** Cache-coalesced load: concurrent callers for one URL wait for the
  *  first download and then read the shared cache. */
 private fun loadCoverCached(url: String): ImageBitmap? {
-    coverCache[url]?.let { return it }
+    coverCache.get(url)?.let { return it }
     val lock = coverLoadLocks.computeIfAbsent(url) { Any() }
-    synchronized(lock) {
-        coverCache[url]?.let { return it }
-        val loaded = loadCoverBitmap(url)
-        if (loaded != null) coverCache[url] = loaded
-        return loaded
+    try {
+        synchronized(lock) {
+            coverCache.get(url)?.let { return it }
+            val loaded = loadCoverBitmap(url)
+            if (loaded != null) coverCache.put(url, loaded)
+            return loaded
+        }
+    } finally {
+        // The lock map itself must not grow per URL forever. Waiters
+        // already holding this lock still serialise on it and then
+        // read the cache; a brand-new caller may start a parallel
+        // load only in the tiny window after a finished load, and
+        // only duplicates work, never corrupts the cache.
+        coverLoadLocks.remove(url, lock)
     }
 }
 
@@ -596,7 +703,28 @@ private fun loadCoverBitmap(url: String): ImageBitmap? {
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
         val path = url.removePrefix("file://")
         val decoded = runCatching {
-            BitmapFactory.decodeFile(path)?.asImageBitmap()
+            val file = File(path)
+            if (!file.isFile || file.length() > MAX_LOCAL_COVER_FILE_BYTES) {
+                null
+            } else {
+                // Bounds first + downsample (was a full-size decode:
+                // a 50 MP avatar photo landed in the cache whole).
+                val bounds = BitmapFactory.Options()
+                    .apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    null
+                } else {
+                    BitmapFactory.decodeFile(
+                        path,
+                        BitmapFactory.Options().apply {
+                            inSampleSize = coverSampleSize(
+                                bounds.outWidth, bounds.outHeight,
+                            )
+                        },
+                    )?.asImageBitmap()
+                }
+            }
         }.getOrNull()
         if (decoded == null) {
             // Throttled: a shelf recomposing can retry this in a loop.
@@ -625,16 +753,27 @@ private fun loadCoverBitmap(url: String): ImageBitmap? {
             )
             return null
         }
-        val bytes = connection.inputStream.use { it.readBytes() }
+        if (connection.contentLengthLong > MAX_COVER_BYTES) {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "cover", "cover-too-large",
+                "封面文件过大已跳过（$host，${connection.contentLengthLong} 字节）",
+            )
+            return null
+        }
+        val bytes = connection.inputStream.use {
+            it.readBytesLimited(MAX_COVER_BYTES)
+        }
+        if (bytes == null) {
+            RunLog.logThrottled(
+                RunLog.Level.WARN, "cover", "cover-too-large",
+                "封面文件过大已跳过（$host，超过 $MAX_COVER_BYTES 字节）",
+            )
+            return null
+        }
         // Downsample big covers so list scrolling stays cheap.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sampleSize = 1
-        while (bounds.outWidth / (sampleSize * 2) >= 512 &&
-            bounds.outHeight / (sampleSize * 2) >= 512
-        ) {
-            sampleSize *= 2
-        }
+        val sampleSize = coverSampleSize(bounds.outWidth, bounds.outHeight)
         val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val decoded =
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
@@ -1156,7 +1295,14 @@ fun CenterLoading(modifier: Modifier = Modifier) {
     }
 }
 
-/** Frosted-glass pill surface used by the mini player and the tab bar. */
+/**
+ * Frosted-glass pill surface used by the mini player and the tab
+ * bar. Its top edge is a snow-landing surface from inside, so the
+ * tab capsule (whose caller never registered one) collects settled
+ * snow like the mini player; callers that also pass
+ * snowLandingSurface() register the same frame twice and
+ * WinterSnowfall de-duplicates same-frame surfaces.
+ */
 @Composable
 fun GlassPill(
     modifier: Modifier = Modifier,
@@ -1166,6 +1312,7 @@ fun GlassPill(
     val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
+            .snowLandingSurface()
             .shadow(elevation = 14.dp, shape = shape, clip = false)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))

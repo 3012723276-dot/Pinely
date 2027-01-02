@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -53,6 +52,7 @@ import dev.yuxinqiao.kumone.data.AudioSourceItem
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.userFacingMessage
 import dev.yuxinqiao.kumone.ui.t
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
 import dev.yuxinqiao.kumone.data.LocalStore
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceStore
 import dev.yuxinqiao.kumone.data.plugins.InstalledPlugin
@@ -450,7 +450,8 @@ fun PluginsPage(
     }
 
     errorMessage?.let { error ->
-        AlertDialog(
+        SnowfallAlertDialog(
+            settings = appSettings,
             onDismissRequest = { errorMessage = null },
             title = { Text(t("导入失败")) },
             text = { Text(error) },
@@ -463,7 +464,8 @@ fun PluginsPage(
     pluginPendingDeletion?.let { plugin ->
         // iOS confirmationDialog, verbatim. Bundled plugins are deletable
         // on iOS too (seeding is one-time, they stay deleted).
-        AlertDialog(
+        SnowfallAlertDialog(
+            settings = appSettings,
             onDismissRequest = { pluginPendingDeletion = null },
             title = { Text(t("删除插件？")) },
             text = { Text("将删除「${plugin.manifest.name}」及其脚本文件") },

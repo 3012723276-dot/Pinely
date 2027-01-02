@@ -112,6 +112,16 @@ interface SodaLoginCallback {
      * (normally 1dp hidden) login WebView so the user can complete
      * it. Polling continues in the same page/token. */
     fun onChallengeVisible() {}
+
+    /**
+     * 2046 pack schema was an app deep link and native already
+     * handed it to the official app ([opened] = intent accepted).
+     * UI prompts the user to finish there and tap 已完成验证,
+     * which signals the polling page to resend with the ticket.
+     */
+    fun onChallengeDeepLink(opened: Boolean) {
+        onChallenge2046("扫码轮询", null, null, null)
+    }
 }
 
 class SodaPcLoginHelper(private val http: SodaHttp) {
@@ -222,7 +232,57 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             cacheMode = WebSettings.LOAD_NO_CACHE
         }
         applyWindowsUserAgentMetadata(webView)
-        webView.webViewClient = WebViewClient()
+        // The JS bridge must never be exposed to a navigated-to page:
+        // this WebView only ever runs our loadDataWithBaseURL page
+        // (QR get/poll + in-page verify component are XHR/iframe,
+        // never top-level navigation). Block every main-frame
+        // navigation away from it instead of letting the stock
+        // client load arbitrary http/https/scheme targets with the
+        // bridge and the shared cookie jar attached.
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: android.webkit.WebResourceRequest,
+            ): Boolean {
+                val target = request.url?.toString().orEmpty()
+                if (target == "about:blank") return false
+                RunLog.warn(
+                    "qishui",
+                    "汽水登录页拦截顶层跳转：" + verifyUrlForLog(target),
+                )
+                return true
+            }
+
+            // POST/redirect navigations bypass
+            // shouldOverrideUrlLoading; the only main-frame page
+            // allowed here is our own loadDataWithBaseURL page.
+            override fun onPageStarted(
+                view: WebView,
+                pageUrl: String?,
+                favicon: android.graphics.Bitmap?,
+            ) {
+                val target = pageUrl.orEmpty()
+                if (target.isEmpty() || target == "about:blank" ||
+                    target.startsWith(BASE_URL)
+                ) {
+                    return
+                }
+                RunLog.warn(
+                    "qishui",
+                    "汽水登录页拦截顶层跳转(pageStarted)：" +
+                        verifyUrlForLog(target),
+                )
+                view.stopLoading()
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: android.webkit.SslErrorHandler,
+                error: android.net.http.SslError,
+            ) {
+                handler.cancel()
+            }
+        }
         webView.addJavascriptInterface(newBridge, JS_INTERFACE_NAME)
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -413,32 +473,104 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     }
                 }
                 "challengeUrl" -> {
-                    // Pack verify page; native re-validates the host
-                    // (server-controlled URL, never trust blindly)
-                    // and logs host+path only (query may carry the
-                    // verify ticket).
-                    val url = message.optString("url")
-                    if (SodaPcLoginHelper.isAllowedVerifyUrl(url)) {
-                        RunLog.info(
-                            "qishui",
-                            "汽水2046改走官方验证页=" +
-                                SodaPcLoginHelper.verifyUrlForLog(url),
-                        )
-                        mainHandler.post {
-                            if (!cancelled) callback.onChallengeUrl(url)
+                    // Pack verify candidates, best first (specific
+                    // verify fields before generic url, known hosts
+                    // before deep links at the same rank). Native
+                    // re-validates EVERY candidate (server-controlled
+                    // URLs, never trust blindly) and falls through
+                    // to the next one when a candidate is rejected
+                    // or a deep link cannot be opened — previously
+                    // the single picked URL being refused (unknown
+                    // host https) or unopenable dead-ended 2046
+                    // even when a usable deep link/page followed.
+                    // Logs are scheme+host+redacted path only.
+                    val candidates = mutableListOf<String>()
+                    val urls = message.optJSONArray("urls")
+                    if (urls != null) {
+                        for (i in 0 until minOf(urls.length(), 8)) {
+                            val u = urls.optString(i)
+                            if (u.isNotEmpty() && u !in candidates) {
+                                candidates += u
+                            }
                         }
-                    } else {
-                        RunLog.warn(
-                            "qishui",
-                            "汽水2046验证页地址不在允许名单，已拒绝打开：" +
-                                SodaPcLoginHelper.verifyUrlForLog(url),
-                        )
-                        mainHandler.post {
-                            if (!cancelled) {
-                                callback.onChallenge2046(
-                                    "扫码轮询", null, null, null,
+                    }
+                    val single = message.optString("url")
+                    if (single.isNotEmpty() && single !in candidates) {
+                        candidates.add(0, single)
+                    }
+                    mainHandler.post {
+                        if (cancelled) return@post
+                        var handedOff = false
+                        var sawDeepLink = false
+                        for ((index, url) in candidates.withIndex()) {
+                            if (SodaPcLoginHelper.isAllowedDeepLink(url)) {
+                                sawDeepLink = true
+                                val opened = SodaPcLoginHelper
+                                    .openDeepLink(webView.context, url)
+                                RunLog.info(
+                                    "qishui",
+                                    "汽水2046候选#${index + 1}官方App深链=" +
+                                        SodaPcLoginHelper
+                                            .verifyUrlForLog(url) +
+                                        "，打开=" + opened,
+                                )
+                                if (opened) {
+                                    callback.onChallengeDeepLink(true)
+                                    handedOff = true
+                                    break
+                                }
+                                // App missing/refused: fall through
+                                // to the next candidate instead of
+                                // stranding the user on a dead link.
+                            } else if (SodaPcLoginHelper
+                                    .isAllowedVerifyUrl(url)
+                            ) {
+                                RunLog.info(
+                                    "qishui",
+                                    "汽水2046候选#${index + 1}官方验证页=" +
+                                        SodaPcLoginHelper
+                                            .verifyUrlForLog(url),
+                                )
+                                callback.onChallengeUrl(url)
+                                handedOff = true
+                                break
+                            } else {
+                                RunLog.warn(
+                                    "qishui",
+                                    "汽水2046候选#${index + 1}不在允许名单，" +
+                                        "已拒绝并试下一个：" +
+                                        SodaPcLoginHelper
+                                            .verifyUrlForLog(url) +
+                                        "，拒因=" +
+                                        SodaPcLoginHelper
+                                            .verifyRejectReason(url),
                                 )
                             }
+                        }
+                        if (!handedOff && sawDeepLink) {
+                            // Deep link(s) exist but none opened and
+                            // no page candidate followed: keep the
+                            // manual route (verify in the official
+                            // app, tap 已完成验证, resend with this
+                            // ticket) instead of resetting it away.
+                            callback.onChallengeDeepLink(false)
+                        } else if (!handedOff) {
+                            // Nothing usable: reset the in-page
+                            // state machine (urlOpen was set before
+                            // posting) so the next 2046 poll re-packs
+                            // with a FRESH ticket instead of waiting
+                            // forever on a page that never opened.
+                            // The JS side caps re-pack cycles.
+                            runCatching {
+                                webView.evaluateJavascript(
+                                    "window.__pinelyVerifyReset && " +
+                                        "window.__pinelyVerifyReset()",
+                                    null,
+                                )
+                            }
+                            callback.onChallenge2046(
+                                "扫码轮询", null, null, null,
+                            )
                         }
                     }
                 }
@@ -521,7 +653,12 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         fun isAllowedVerifyUrl(url: String): Boolean {
             val uri = runCatching { java.net.URI(url) }.getOrNull()
                 ?: return false
-            if (uri.scheme != "https") return false
+            if (uri.scheme?.lowercase() != "https") return false
+            // Credentials-in-URL and odd ports are never a legit
+            // passport verify page; both are phishing/confusion
+            // shapes (and userinfo must never reach a log either).
+            if (uri.userInfo != null) return false
+            if (uri.port != -1 && uri.port != 443) return false
             val host = uri.host?.lowercase() ?: return false
             // Static assets (captcha/passport JS bundles such as
             // index.umd.production.js) are not verification pages;
@@ -535,11 +672,137 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             }
         }
 
-        /** Host+path only for logs; query carries the ticket. */
+        /**
+         * Log-safe URL shape: scheme + host + REDACTED path only.
+         * Query/fragment are dropped (verify ticket), userinfo is
+         * never emitted, and any path segment that looks like a
+         * token (long, or mixed letters+digits, or after a
+         * ticket/token-ish segment) is masked — passport verify
+         * URLs do carry tickets in path segments, not just query.
+         * Plain word segments (passport/safe/verify) stay readable
+         * so the log still identifies the page.
+         */
         fun verifyUrlForLog(url: String): String {
             val uri = runCatching { java.net.URI(url) }.getOrNull()
-                ?: return "(无法解析)"
-            return "https://${uri.host}${uri.path}"
+                ?: return "(无法解析,len=${url.length})"
+            val scheme = (uri.scheme ?: "?").lowercase().take(24)
+            val host = uri.host?.lowercase() ?: "-"
+            val segments = (uri.path ?: "").split('/')
+                .filter { it.isNotEmpty() }
+            val redacted = segments.mapIndexed { i, segment ->
+                val prev = segments.getOrNull(i - 1)?.lowercase()
+                val tokenish = segment.length >= 12 ||
+                    (segment.length >= 8 &&
+                        segment.any { it.isDigit() }) ||
+                    segment.contains('%') ||
+                    prev in setOf(
+                        "ticket", "token", "verify_ticket",
+                        "auth_ticket", "session", "code",
+                    )
+                if (tokenish) "***" else segment.take(32)
+            }
+            val path = if (redacted.isEmpty()) {
+                ""
+            } else {
+                "/" + redacted.joinToString("/")
+            }
+            return "$scheme://$host$path"
+        }
+
+        /** Why [isAllowedVerifyUrl] refused, for the run log. */
+        fun verifyRejectReason(url: String): String {
+            if (url.isBlank()) return "empty"
+            val uri = runCatching { java.net.URI(url) }.getOrNull()
+                ?: return "unparseable"
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "https") return "scheme=${scheme?.take(24)}"
+            if (uri.userInfo != null) return "userinfo"
+            if (uri.port != -1 && uri.port != 443) {
+                return "port=${uri.port}"
+            }
+            val host = uri.host?.lowercase() ?: return "no-host"
+            val path = (uri.path ?: "").lowercase()
+            if (STATIC_ASSET_EXTENSIONS.any { path.endsWith(it) }) {
+                return "static-asset"
+            }
+            return "host-not-allowlisted:$host"
+        }
+
+        /**
+         * ByteDance app deep link from pack data.schema. EXACT
+         * schemes only — the old prefix match let lookalikes such
+         * as douyinevil:// or lunaXYZ:// (any app can register
+         * those) through as "official". The one patterned family
+         * is snssdk<digits> (snssdk1128 = Douyin; ByteDance apps
+         * each own a numeric snssdk scheme), digits only.
+         */
+        fun isAllowedDeepLink(url: String): Boolean {
+            val uri = runCatching { java.net.URI(url) }.getOrNull()
+                ?: return false
+            if (uri.userInfo != null) return false
+            val scheme = uri.scheme?.lowercase() ?: return false
+            return scheme in DEEP_LINK_SCHEMES ||
+                SNS_SDK_SCHEME.matches(scheme)
+        }
+
+        private val SNS_SDK_SCHEME = Regex("snssdk[0-9]+")
+
+        private val DEEP_LINK_SCHEMES = setOf(
+            "snssdk", "qishui", "douyin", "bytedance",
+            "iesdouyin", "aweme", "luna",
+        )
+
+        /**
+         * Official packages a deep-link scheme may be pinned to,
+         * where the owning app is known. Pinning stops a
+         * lookalike app that registered the same exact scheme
+         * from receiving the verify ticket in the link. Schemes
+         * with no known owner (generic bytedance/snssdk<other>)
+         * stay unpinned — exact-scheme check still applies.
+         */
+        private fun deepLinkPackages(scheme: String): List<String> =
+            when (scheme) {
+                // 汽水音乐 (Luna).
+                "qishui", "luna" -> listOf("com.luna.music")
+                // 抖音.
+                "douyin", "aweme", "iesdouyin", "snssdk1128" ->
+                    listOf("com.ss.android.ugc.aweme")
+                else -> emptyList()
+            }
+
+        /**
+         * Opens an allowlisted deep link, pinned to the official
+         * package when one is known for its scheme. A pinned
+         * failure (app absent / different build) is reported as
+         * not opened so the caller can fall back to the next
+         * candidate — it never retries unpinned, which would hand
+         * the ticket to whatever app claimed the scheme.
+         */
+        fun openDeepLink(
+            context: android.content.Context,
+            url: String,
+        ): Boolean {
+            if (!isAllowedDeepLink(url)) return false
+            val scheme = runCatching { java.net.URI(url).scheme }
+                .getOrNull()?.lowercase() ?: return false
+            val packages = deepLinkPackages(scheme)
+            val targets: List<String?> =
+                if (packages.isEmpty()) listOf(null) else packages
+            for (pkg in targets) {
+                val intent = android.content.Intent(
+                    android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse(url),
+                ).addFlags(
+                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK,
+                )
+                if (pkg != null) intent.setPackage(pkg)
+                if (runCatching { context.startActivity(intent) }
+                        .isSuccess
+                ) {
+                    return true
+                }
+            }
+            return false
         }
 
         private val STATIC_ASSET_EXTENSIONS = listOf(
@@ -551,7 +814,10 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         private val VERIFY_HOST_SUFFIXES = listOf(
             "douyin.com", "qishui.com", "iesdouyin.com",
             "snssdk.com", "bytedance.com", "byteoversea.com",
-            "zijieapi.com",
+            "zijieapi.com", "bytedance.net", "bytecdn.cn",
+            "pstatp.com", "toutiao.com", "ixigua.com",
+            "amemv.com", "byteimg.com", "ibytedtos.com",
+            "douyinpic.com", "volces.com", "byted.org",
         )
 
         fun challenge2046Message(stage: String): String =
@@ -709,13 +975,36 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // WebView, plus a value-free SHAPE (key paths + types)
               // for the run log so the contract can be pinned from a
               // user log when no URL is offered.
+              // Host suffixes native will accept for a verify page
+              // (keep in sync with VERIFY_HOST_SUFFIXES natively).
+              // A candidate on any other host is refused natively,
+              // so it must never outrank a usable deep link/page.
+              var knownVerifyHost =
+                /(^|\.)(douyin\.com|qishui\.com|iesdouyin\.com|snssdk\.com|bytedance\.(com|net)|byteoversea\.com|zijieapi\.com|bytecdn\.cn|pstatp\.com|toutiao\.com|ixigua\.com|amemv\.com|byteimg\.com|ibytedtos\.com|douyinpic\.com|volces\.com|byted\.org)$/;
+              // How specific a field name is as a verify target:
+              // dedicated verify fields first, generic url last
+              // (data.url is as often a help/protocol/avatar link
+              // as the verify page — it must not win by walk
+              // order). Nested under verify_ways boosts a field:
+              // that url belongs to an actual verification way.
+              function verifyFieldRank(field, path) {
+                var base = { verify_url: 0, verification_url: 0,
+                  verifyUrl: 0, auth_url: 1, schema: 1,
+                  deep_link: 1, deeplink: 1, redirect_url: 2,
+                  jump_url: 2, open_url: 2, target_url: 2,
+                  url: 3 }[field];
+                if (base == null) base = 3;
+                if (path && path.indexOf('verify_way') >= 0 &&
+                    base > 0) base -= 1;
+                return base;
+              }
               function challengeInfo(value) {
                 // NOTE: no generic 'url'/'captcha_url' — those carry
                 // captcha JS bundle assets (index.umd.production.js),
                 // which render as raw source text if opened as a page.
                 var urlFields = ['verify_url', 'verification_url',
                   'verifyUrl', 'redirect_url', 'jump_url', 'auth_url'];
-                var found = '', ways = '', hasTicket = false;
+                var found = [], ways = '', hasTicket = false;
                 var shape = [];
                 function walk(node, path, depth) {
                   if (!node || typeof node !== 'object' || depth > 4) return;
@@ -724,11 +1013,28 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     var p = path ? path + '.' + k : k;
                     shape.push(p + ':' + (Array.isArray(v) ? 'array'
                       : typeof v));
-                    if (!found && urlFields.indexOf(k) >= 0 &&
-                        typeof v === 'string' &&
-                        v.indexOf('https://') === 0 &&
-                        !/\.(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)(\?|#|$)/i
-                          .test(v)) found = v;
+                    if (urlFields.indexOf(k) >= 0 &&
+                        typeof v === 'string') {
+                      // Collect ALL, rank later: the first walked
+                      // URL used to win even on an unknown host
+                      // (native then refused it and the usable
+                      // one behind it was lost). Userinfo / odd
+                      // port / static asset are never verify pages.
+                      try {
+                        var u = new URL(v.trim());
+                        if (u.protocol === 'https:' && !u.username &&
+                            !u.password &&
+                            (!u.port || u.port === '443') &&
+                            !/\.(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)$/i
+                              .test(u.pathname)) {
+                          found.push({ url: u.href,
+                            rank: verifyFieldRank(k, p),
+                            known: knownVerifyHost
+                              .test(u.hostname.toLowerCase()),
+                            order: found.length });
+                        }
+                      } catch (e) { /* not a URL, ignore */ }
+                    }
                     if ((k === 'verify_way_name_list' ||
                          k === 'verify_ways' || k === 'verify_way') &&
                         typeof v === 'string') ways = v.slice(0, 120);
@@ -737,7 +1043,12 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   });
                 }
                 walk(value, '', 0);
-                return { url: found,
+                found.sort(function (a, b) {
+                  if (a.known !== b.known) return a.known ? -1 : 1;
+                  if (a.rank !== b.rank) return a.rank - b.rank;
+                  return a.order - b.order;
+                });
+                return { url: found.length ? found[0].url : '',
                   shape: shape.slice(0, 60).join(',') +
                     (ways ? ' ways=' + ways : '') +
                     ' authTicket=' + hasTicket };
@@ -784,10 +1095,94 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // documented behaviour: pack_verify_ways_data expand
               // -> official ucWebSecondVerify component -> resend
               // original request with biz_params + isResend=true).
+              // State machine, resettable: done used to latch
+              // forever, so a second 2046 (or a premature manual
+              // 已完成验证 tap) resent the OLD ticket in a poll
+              // loop until QR expiry and never re-packed. Now a
+              // new biz_params fingerprint, a still-2046 resend
+              // after a grace of polls, a native rejection of all
+              // candidates, or the wait timeout each reset to a
+              // fresh pack (new ticket), capped per login so a
+              // permanently-refused challenge cannot spin.
               var verifyState = { running: false, done: false,
                 resendParams: null, pendingResend: null,
                 promise: null, waitDone: null, doneResolve: null,
-                urlOpen: false };
+                urlOpen: false, cycle: 0, packs: 0,
+                fingerprint: '', doneFingerprint: '',
+                donePolls: 0 };
+              var MAX_VERIFY_PACKS = 3;
+              // In-page only identity of a challenge: which
+              // biz_params it arrived with. Never posted/logged.
+              function bizFingerprint(biz) {
+                return Object.keys(biz || {}).sort().map(
+                  function (k) {
+                    var v = biz[k];
+                    return k + '=' + (v != null &&
+                      typeof v === 'object' ? '[obj]' : String(v));
+                  }).join('&');
+              }
+              function resetVerifyState(reason) {
+                var resolve = verifyState.doneResolve;
+                verifyState.done = false;
+                verifyState.urlOpen = false;
+                verifyState.resendParams = null;
+                verifyState.pendingResend = null;
+                verifyState.doneFingerprint = '';
+                verifyState.donePolls = 0;
+                verifyState.waitDone = null;
+                verifyState.doneResolve = null;
+                // cycle bump invalidates any stale
+                // __pinelyVerifyDone closure from the old round;
+                // packs is NOT reset (cap must survive resets).
+                verifyState.cycle += 1;
+                if (reason) {
+                  post({ type: 'verifyLog', text:
+                    '汽水2046验证状态重置（' + reason +
+                    '），下一次2046重新pack拿新票，已pack=' +
+                    verifyState.packs + '/' + MAX_VERIFY_PACKS });
+                }
+                if (resolve) resolve(false);
+              }
+              // Native calls this when every candidate was
+              // refused/unopenable or the verify page navigated
+              // somewhere blocked: unstick urlOpen so the next
+              // 2046 poll re-packs instead of waiting forever.
+              window.__pinelyVerifyReset = function () {
+                if (verifyState.done) return false;
+                resetVerifyState('native拒绝全部候选');
+                return true;
+              };
+              function markVerifyDone(pending) {
+                verifyState.done = true;
+                verifyState.urlOpen = false;
+                verifyState.resendParams = pending;
+                verifyState.pendingResend = null;
+                verifyState.doneFingerprint =
+                  verifyState.fingerprint;
+                verifyState.donePolls = 0;
+                post({ type: 'status',
+                  text: '验证完成，正在继续登录…',
+                  isError: false });
+                if (verifyState.doneResolve) {
+                  var resolve = verifyState.doneResolve;
+                  verifyState.doneResolve = null;
+                  resolve(true);
+                }
+              }
+              // Error messages can embed a full verify URL
+              // (ticket in query/path/userinfo); strip any
+              // scheme://... run before it reaches the log.
+              function scrubForLog(text) {
+                return String(text).replace(
+                  /[a-z][a-z0-9+.-]*:\/\/[^\s'"]+/gi,
+                  function (m) {
+                    var host = '';
+                    try { host = new URL(m).hostname; }
+                    catch (e) { host = ''; }
+                    return m.split(':')[0].toLowerCase() +
+                      '://' + (host || '-') + '/***';
+                  }).slice(0, 200);
+              }
               function shapeOf(value) {
                 var out = [];
                 (function walk(node, path, depth) {
@@ -821,39 +1216,135 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 }
                 return null;
               }
-              // Official verify page from the pack response:
-              // data.url first, then verify_url-style fields, then
-              // an https data.schema, then nested verify_ways urls.
-              // Static assets are never pages (captcha JS bundles).
+              // Official verify page from the pack response.
+              // Device log 2027-01-02: data.url and data.schema
+              // are strings and data.verify_ways is an OBJECT
+              // (not an array), yet the old picker said "no
+              // usable url/schema" — it only accepted https://
+              // non-asset strings at the top level and only
+              // walked verify_ways when it was an array, so an
+              // http/protocol-relative URL, an app deep link in
+              // schema, or a URL nested in the verify_ways
+              // object were all silently dropped with no reason
+              // logged. Now: deep-collect every url/schema-ish
+              // field, normalise http and protocol-relative to
+              // https, accept known ByteDance app deep links as
+              // a fallback route, and log a value-free diagnosis
+              // (field, scheme, host, extension, length, reject
+              // reason — never the query, which may carry the
+              // verify ticket).
+              // Returns ranked candidates (best first) for native
+              // to try in order with fallthrough, plus a
+              // value-free diagnosis. Ranking: field specificity
+              // (verify_url/schema before generic url), then page
+              // before deep link at the same rank, then discovery
+              // order — stable, no unshift reversal (the old
+              // unshift made the LAST known-host page win).
+              // Unknown-host https is rejected here, not merely
+              // deprioritised: native refuses it, and as the sole
+              // pick it used to shadow a usable deep link.
+              // Diagnosis never carries userinfo, path, query or
+              // fragment (ticket can hide in any of them): field,
+              // rank, scheme, host, extension, length, verdict.
               function packVerifyUrl(packedData) {
-                var candidates = [];
-                function consider(v) {
-                  if (typeof v === 'string' &&
-                      v.indexOf('https://') === 0 &&
-                      !/\.(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)(\?|#|$)/i
-                        .test(v)) candidates.push(v);
+                var candidates = [], diag = [], seen = {};
+                var deepSchemes = ['snssdk', 'qishui', 'douyin',
+                  'bytedance', 'iesdouyin', 'aweme', 'luna'];
+                function isDeepScheme(scheme) {
+                  // Exact schemes only (snssdk<digits> is the one
+                  // patterned family); douyinevil/lunaXYZ are
+                  // lookalikes any app can register.
+                  return deepSchemes.indexOf(scheme) >= 0 ||
+                    /^snssdk[0-9]+$/.test(scheme);
                 }
-                if (!packedData || typeof packedData !== 'object') {
-                  return '';
-                }
-                consider(packedData.url);
-                consider(packedData.verify_url);
-                consider(packedData.verification_url);
-                consider(packedData.verifyUrl);
-                consider(packedData.redirect_url);
-                consider(packedData.jump_url);
-                consider(packedData.auth_url);
-                consider(packedData.schema);
-                var ways = packedData.verify_ways;
-                if (Array.isArray(ways)) {
-                  ways.forEach(function (w) {
-                    if (w && typeof w === 'object') {
-                      consider(w.url); consider(w.verify_url);
-                      consider(w.schema);
+                function describe(field, path, v) {
+                  if (typeof v !== 'string') {
+                    diag.push(path + ':not-string'); return;
+                  }
+                  var raw = v.trim();
+                  if (!raw) { diag.push(path + ':empty'); return; }
+                  var norm = raw;
+                  if (norm.indexOf('//') === 0) norm = 'https:' + norm;
+                  if (/^http:\/\//i.test(norm)) {
+                    norm = 'https://' + norm.slice(7);
+                  }
+                  var u = null;
+                  try { u = new URL(norm); } catch (e) { u = null; }
+                  if (!u) {
+                    diag.push(path + ':unparseable len=' +
+                      raw.length);
+                    return;
+                  }
+                  var scheme = u.protocol.replace(/:$/, '')
+                    .toLowerCase();
+                  var host = (u.hostname || '').toLowerCase();
+                  var ext = ((u.pathname || '')
+                    .match(/\.([a-z0-9]+)$/i) || [])[1] || '';
+                  var asset = /^(js|mjs|css|json|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)$/i
+                    .test(ext);
+                  var rank = verifyFieldRank(field, path);
+                  var tag = path + ' r' + rank + ':' + scheme +
+                    '://' + (host || '-') +
+                    (ext ? '.' + ext.toLowerCase() : '') +
+                    ' len=' + raw.length;
+                  function accept(url, kind) {
+                    if (seen[url]) {
+                      diag.push(tag + ' dup'); return;
                     }
-                  });
+                    seen[url] = true;
+                    candidates.push({ url: url, kind: kind,
+                      rank: rank, order: candidates.length });
+                    diag.push(tag + ' OK-' + kind);
+                  }
+                  if (u.username || u.password) {
+                    diag.push(tag + ' reject=userinfo');
+                  } else if (asset) {
+                    diag.push(tag + ' reject=static-asset');
+                  } else if (scheme === 'https') {
+                    if (!host) {
+                      diag.push(tag + ' reject=no-host');
+                    } else if (u.port && u.port !== '443') {
+                      diag.push(tag + ' reject=port');
+                    } else if (!knownVerifyHost.test(host)) {
+                      diag.push(tag + ' reject=unknown-host');
+                    } else {
+                      accept(u.href, 'page');
+                    }
+                  } else if (isDeepScheme(scheme)) {
+                    accept(raw, 'deeplink');
+                  } else {
+                    diag.push(tag + ' reject=scheme');
+                  }
                 }
-                return candidates[0] || '';
+                var urlFields = ['url', 'verify_url',
+                  'verification_url', 'verifyUrl', 'redirect_url',
+                  'jump_url', 'auth_url', 'schema', 'deep_link',
+                  'deeplink', 'open_url', 'target_url'];
+                (function walk(node, path, depth) {
+                  if (!node || typeof node !== 'object' ||
+                      depth > 5) return;
+                  Object.keys(node).slice(0, 60).forEach(
+                    function (k) {
+                      var v = node[k];
+                      var pth = path ? path + '.' + k : k;
+                      if (urlFields.indexOf(k) >= 0) {
+                        describe(k, pth, v);
+                      }
+                      walk(v, pth, depth + 1);
+                    });
+                })(packedData, 'data', 0);
+                candidates.sort(function (a, b) {
+                  if (a.rank !== b.rank) return a.rank - b.rank;
+                  if (a.kind !== b.kind) {
+                    return a.kind === 'page' ? -1 : 1;
+                  }
+                  return a.order - b.order;
+                });
+                var urls = candidates.slice(0, 6).map(
+                  function (c) { return c.url; });
+                return { url: urls[0] || '', urls: urls,
+                  diag: diag.slice(0, 12).join(' | ') ||
+                    'no url/schema field at all' };
               }
               // Resolves 'verified' (component completed in-page),
               // 'url' (official verify page handed to native; the
@@ -861,7 +1352,18 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // then resends with biz_params + verify_ticket), or
               // 'failed' (neither route usable; caller falls back).
               function runVerification(data, common) {
-                if (verifyState.done) return Promise.resolve('verified');
+                var biz = (data && data.biz_params) || {};
+                var fingerprint = bizFingerprint(biz);
+                if (verifyState.done) {
+                  if (fingerprint ===
+                      verifyState.doneFingerprint) {
+                    return Promise.resolve('verified');
+                  }
+                  // A NEW 2046 challenge (different biz_params)
+                  // after a completed one: the old done/ticket
+                  // must not answer for it — reset and re-pack.
+                  resetVerifyState('新2046挑战');
+                }
                 // Verify page already up: later 2046 polls must not
                 // re-pack (new ticket each time, page reset) while
                 // the user is mid-verification.
@@ -870,8 +1372,15 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   return verifyState.promise ||
                     Promise.resolve('failed');
                 }
+                if (verifyState.packs >= MAX_VERIFY_PACKS) {
+                  post({ type: 'verifyLog', text:
+                    '汽水2046已pack ' + verifyState.packs +
+                    ' 次仍未通过，不再自动重pack，等刷新二维码' });
+                  return Promise.resolve('failed');
+                }
+                verifyState.packs += 1;
+                verifyState.fingerprint = fingerprint;
                 verifyState.running = true;
-                var biz = (data && data.biz_params) || {};
                 var packBody = new URLSearchParams();
                 Object.keys(biz).forEach(function (k) {
                   if (biz[k] != null && typeof biz[k] !== 'object') {
@@ -898,35 +1407,52 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   });
                   if (ticket) pending.verify_ticket = String(ticket);
                   function openVerifyPage() {
-                    var url = packVerifyUrl(packedData);
-                    if (!url) return '';
+                    var picked = packVerifyUrl(packedData);
+                    post({ type: 'verifyLog', text:
+                      '汽水2046 pack url/schema 候选诊断：' +
+                      picked.diag });
+                    if (!picked.urls.length) return '';
                     verifyState.pendingResend = pending;
                     verifyState.urlOpen = true;
+                    verifyState.cycle += 1;
+                    var cycle = verifyState.cycle;
                     // Native 已完成验证 tap calls this; only then
                     // does the next poll resend with the ticket.
+                    // The tap is only accepted while THIS round's
+                    // page/deep link is actually open — a stale or
+                    // premature tap returns false so the UI can say
+                    // so instead of faking completion, and an
+                    // already-done round reports 'already-done'.
+                    // Whether verification really took is detected
+                    // by the poll: still-2046 after a grace of
+                    // resends resets and re-packs a fresh ticket.
                     window.__pinelyVerifyDone = function () {
-                      if (verifyState.done) return true;
-                      verifyState.done = true;
-                      verifyState.urlOpen = false;
-                      verifyState.resendParams =
-                        verifyState.pendingResend;
-                      post({ type: 'status',
-                        text: '验证完成，正在继续登录…',
-                        isError: false });
-                      if (verifyState.doneResolve) {
-                        verifyState.doneResolve(true);
-                      }
+                      if (verifyState.done) return 'already-done';
+                      if (!verifyState.urlOpen ||
+                          verifyState.cycle !== cycle) return false;
+                      markVerifyDone(verifyState.pendingResend);
                       return true;
                     };
                     verifyState.waitDone = new Promise(
                       function (resolve) {
                         verifyState.doneResolve = resolve;
-                        // QR lifetime bound; expiry surfaces as
-                        // the normal challenge fallback.
-                        setTimeout(function () { resolve(false); },
-                          180000);
+                        // QR lifetime bound; on expiry unstick
+                        // urlOpen (next 2046 re-packs a fresh
+                        // ticket) instead of waiting forever on
+                        // a page the user may have abandoned.
+                        setTimeout(function () {
+                          if (!verifyState.done &&
+                              verifyState.urlOpen &&
+                              verifyState.cycle === cycle) {
+                            resetVerifyState('等待验证超时');
+                          }
+                        }, 180000);
                       });
-                    post({ type: 'challengeUrl', url: url });
+                    // Ranked candidates: native tries each in
+                    // order and falls through on rejection /
+                    // unopenable deep link.
+                    post({ type: 'challengeUrl',
+                      url: picked.url, urls: picked.urls });
                     return 'url';
                   }
                   var component = findVerifyComponent();
@@ -951,12 +1477,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                       if (settled) return;
                       settled = true;
                       if (ok) {
-                        verifyState.done = true;
-                        verifyState.resendParams = pending;
                         box.style.display = 'none';
-                        post({ type: 'status',
-                          text: '验证完成，正在继续登录…',
-                          isError: false });
+                        markVerifyDone(pending);
                         resolve('verified');
                       } else {
                         // Component rendered but failed/cancelled:
@@ -990,14 +1512,14 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     } catch (e) {
                       post({ type: 'verifyLog', text:
                         '汽水2046 验证组件渲染失败：' +
-                        String(e && e.message || e).slice(0, 200) });
+                        scrubForLog(e && e.message || e) });
                       finish(false);
                     }
                   });
                 }).catch(function (e) {
                   post({ type: 'verifyLog', text:
                     '汽水2046 pack_verify_ways_data 失败：' +
-                    String(e && e.message || e).slice(0, 200) });
+                    scrubForLog(e && e.message || e) });
                   return 'failed';
                 }).then(function (result) {
                   verifyState.running = false;
@@ -1163,7 +1685,24 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                           // UI once and keep polling in case the
                           // user verifies in the Soda app.
                           if (verifyState.done) {
-                            return delay(3000).then(poll);
+                            // Verification claimed done (component
+                            // or manual tap) but the resend still
+                            // answers 2046. Grace of 2 polls for
+                            // server-side propagation, then treat
+                            // it as not-actually-verified: reset
+                            // and re-pack a FRESH ticket from this
+                            // 2046's biz_params instead of resending
+                            // the old ticket until QR expiry. This
+                            // is the detection a manual tap lacks.
+                            verifyState.donePolls += 1;
+                            if (verifyState.donePolls < 2) {
+                              return delay(3000).then(poll);
+                            }
+                            resetVerifyState('重发仍2046');
+                            challengePosted = false;
+                            post({ type: 'status',
+                              text: '验证还没生效，正在重新打开验证…',
+                              isError: false });
                           }
                           return runVerification(
                             error.sodaData || {}, common)
@@ -1172,6 +1711,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                             // native; keep polling this token —
                             // after 已完成验证 the resend carries
                             // biz_params + verify_ticket.
+                            if (result !== 'failed') {
+                              challengePosted = false;
+                            }
                             if (result === 'failed' &&
                                 !challengePosted) {
                               challengePosted = true;
@@ -1197,21 +1739,22 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   });
                 });
               }
-              function startLogin(retried) {
+              function startLogin(attempt) {
                 return login().catch(function (error) {
-                if (error && error.sodaCode === 2046 && !retried &&
+                if (error && error.sodaCode === 2046 &&
+                    attempt < 2 &&
                     error.sodaStage === '取码') {
                   return runVerification(error.sodaData || {},
                     common || {}).then(function (result) {
                     if (result === 'verified') {
-                      return startLogin(true);
+                      return startLogin(attempt + 1);
                     }
                     if (result === 'url' && verifyState.waitDone) {
                       // Verify page is up; only re-ask for a QR
                       // after the user signals completion.
                       return verifyState.waitDone.then(
                         function (done) {
-                          if (done) return startLogin(true);
+                          if (done) return startLogin(attempt + 1);
                           post({ type: 'challenge2046',
                             stage: error.sodaStage || '',
                             description:
@@ -1241,7 +1784,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 post({ type: 'error', text: message });
                 });
               }
-              startLogin(false);
+              startLogin(0);
             })();
             </script></body></html>
         """.trimIndent()

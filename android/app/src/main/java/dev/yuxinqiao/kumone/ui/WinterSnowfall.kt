@@ -1,6 +1,7 @@
 package dev.yuxinqiao.kumone.ui
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -8,14 +9,34 @@ import android.hardware.SensorManager
 import android.provider.Settings
 import android.view.Surface
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -26,9 +47,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import dev.yuxinqiao.kumone.data.AppSettings
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
@@ -44,13 +71,24 @@ import kotlin.random.Random
  * settled grains, coming back waits for snow to land again.
  *
  * Layers mirror iOS: the main layer sits over the content/bottom bar;
- * full-screen covers (player, comments, changelog) pause the main
+ * full-screen covers (player, comments) pause the main
  * layer and run their own sheet layer, so snow never accumulates
  * where it cannot be seen. Landscape Cover Flow snow is gated by the
  * caller (master + cover-flow switches) and never tilts there.
  */
 
 enum class SnowLayer { MAIN, SHEET }
+
+/**
+ * Which snowfall layer the composition under this point belongs to.
+ * Full-screen covers (player, comments, onboarding) provide SHEET so
+ * landing surfaces inside them — notably the centred cover-flow
+ * cover in the player's album/artist overlays — collect snow from
+ * the sheet layer that is actually falling over them, instead of
+ * registering on the paused MAIN layer and never accumulating.
+ * Everything else stays MAIN.
+ */
+val LocalSnowLayer = compositionLocalOf { SnowLayer.MAIN }
 
 internal class SettledSnowGrain(
     val dx: Float,
@@ -156,10 +194,13 @@ internal object SnowLandingRegistry {
 @Composable
 fun Modifier.snowLandingSurface(
     enabled: Boolean = true,
-    layer: SnowLayer = SnowLayer.MAIN,
+    // Null = follow LocalSnowLayer (MAIN normally, SHEET inside
+    // full-screen covers); pass explicitly only to override that.
+    layer: SnowLayer? = null,
     fullWidthCard: Boolean = false,
 ): Modifier {
-    val box = remember(layer) { SnowLandingSurfaceBox(layer) }
+    val resolvedLayer = layer ?: LocalSnowLayer.current
+    val box = remember(resolvedLayer) { SnowLandingSurfaceBox(resolvedLayer) }
     DisposableEffect(box) {
         box.isVisible = true
         SnowLandingRegistry.register(box)
@@ -214,9 +255,13 @@ internal object SnowTiltMonitor : SensorEventListener {
         val sensor = manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
             ?: return
-        sensorManager = manager
-        // ~30 Hz like iOS deviceMotionUpdateInterval 1/30.
-        manager.registerListener(this, sensor, 33_333)
+        // ~30 Hz like iOS deviceMotionUpdateInterval 1/30. Only
+        // remember the manager when registration actually took, so a
+        // failed register can be retried by the next consumer instead
+        // of looking "already running" forever.
+        if (manager.registerListener(this, sensor, 33_333)) {
+            sensorManager = manager
+        }
     }
 
     private fun stop() {
@@ -257,6 +302,16 @@ private class SnowSimulation {
     var canvasTop = 0f
 }
 
+/** Nearest [LifecycleOwner] above [context] (the host Activity). */
+private fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var current: Context? = this
+    while (current != null) {
+        if (current is LifecycleOwner) return current
+        current = (current as? ContextWrapper)?.baseContext
+    }
+    return null
+}
+
 /**
  * One snowfall layer. Caller gates visibility (master switch, cover
  * flow switch for the main layer in landscape cover flow); [paused]
@@ -271,8 +326,15 @@ fun WinterSnowfall(
     tiltEnabled: Boolean,
     paused: Boolean = false,
     modifier: Modifier = Modifier,
+    // Landscape cover flow: its own switch gates the snow and
+    // gravity never applies there (iOS spec), enforced here so a
+    // caller cannot accidentally tilt / snow cover flow by passing
+    // the plain tilt flag. Callers over cover flow pass true.
+    coverFlow: Boolean = false,
 ) {
     if (!settings.winterSnowfall) return
+    if (coverFlow && !settings.winterSnowfallCoverFlow) return
+    val effectiveTiltEnabled = tiltEnabled && !coverFlow
     val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current.density
@@ -296,16 +358,46 @@ fun WinterSnowfall(
     var frame by remember(layer) { mutableLongStateOf(0L) }
     val consumer = remember(layer) { Any() }
 
-    DisposableEffect(consumer, tiltEnabled, paused) {
-        SnowTiltMonitor.setConsumer(context, consumer, tiltEnabled && !paused)
+    // Background gate: composition (and DisposableEffect) survives
+    // Home / screen-off, so without this the gravity sensor stayed
+    // registered and the 30 fps tick kept running unseen. Only a
+    // RESUMED host snows; ON_PAUSE unregisters the sensor via the
+    // consumer effect below and stops the tick effect.
+    val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(
+            lifecycleOwner?.lifecycle?.currentState
+                ?.isAtLeast(Lifecycle.State.RESUMED) ?: true,
+        )
+    }
+    DisposableEffect(lifecycleOwner) {
+        val owner = lifecycleOwner ?: return@DisposableEffect onDispose { }
+        val observer = LifecycleEventObserver { _, _ ->
+            isResumed = owner.lifecycle.currentState
+                .isAtLeast(Lifecycle.State.RESUMED)
+        }
+        owner.lifecycle.addObserver(observer)
+        // Re-sync in case the state moved between composition and
+        // this effect running.
+        isResumed = owner.lifecycle.currentState
+            .isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(consumer, effectiveTiltEnabled, paused, isResumed) {
+        SnowTiltMonitor.setConsumer(
+            context, consumer, effectiveTiltEnabled && !paused && isResumed,
+        )
         onDispose { SnowTiltMonitor.setConsumer(context, consumer, false) }
     }
 
     LaunchedEffect(
-        layer, paused, sizeMultiplier, countMultiplier,
-        speedMultiplier, tiltEnabled, tiltIntensity,
+        layer, paused, isResumed, sizeMultiplier, countMultiplier,
+        speedMultiplier, effectiveTiltEnabled, tiltIntensity,
     ) {
-        if (paused) return@LaunchedEffect
+        if (paused || !isResumed) return@LaunchedEffect
+        // Resume after background: do not let the first tick jump.
+        simulation.lastTickMs = null
         var lastFrameMs = 0L
         while (true) {
             withFrameMillis { nowMs ->
@@ -321,7 +413,7 @@ fun WinterSnowfall(
                     sizeMultiplier = sizeMultiplier,
                     countMultiplier = countMultiplier,
                     speedMultiplier = speedMultiplier,
-                    tiltEnabled = tiltEnabled,
+                    tiltEnabled = effectiveTiltEnabled,
                     tiltIntensity = tiltIntensity,
                     displayRotation = view.display?.rotation ?: Surface.ROTATION_0,
                 )
@@ -354,8 +446,15 @@ fun WinterSnowfall(
         // Settled grains: whole grain above the top edge, bottom
         // touching it, same size as when it fell (iOS).
         val nowMs = System.currentTimeMillis()
-        for (box in SnowLandingRegistry.boxes) {
-            if (box.layer != layer || !box.isVisible || !box.isEnabled) continue
+        // One surface per frame: a card and its inner pill can both
+        // register the same top edge (GlassPill + caller modifier);
+        // drawing / landing on both would double the grains.
+        val drawBoxes = SnowLandingRegistry.boxes
+            .filter { it.layer == layer && it.isVisible && it.isEnabled }
+            .distinctBy {
+                Triple(it.left.roundToInt(), it.top.roundToInt(), it.width.roundToInt())
+            }
+        for (box in drawBoxes) {
             if (box.grains.isEmpty()) continue
             val topY = box.top - simulation.canvasTop
             if (topY <= 0f || topY >= size.height) continue
@@ -372,6 +471,129 @@ fun WinterSnowfall(
                     ),
                 )
             }
+        }
+    }
+}
+
+/**
+ * AlertDialog-shaped dialog with the winter snowfall layer over the
+ * whole card (iOS 设置内弹窗下雪; a stock AlertDialog window cannot
+ * host the overlay). Same shape / colours / paddings / text styles
+ * as Material3 AlertDialog, and the same parameter shape, so call
+ * sites swap by name. The snow canvas never intercepts touches, so
+ * fields and buttons under it stay usable. Master switch and tilt
+ * follow settings, exactly like the page layer.
+ *
+ * [settings] may be omitted where the caller has none in scope: the
+ * dialog then reads a fresh [AppSettings] from prefs (same fallback
+ * PluginsPage uses). That snapshot is taken when the dialog opens,
+ * which is the only moment its snow settings can matter — the
+ * snowfall switches live on the settings page behind it.
+ */
+@Composable
+fun SnowfallAlertDialog(
+    settings: AppSettings? = null,
+    onDismissRequest: () -> Unit,
+    title: @Composable () -> Unit,
+    text: (@Composable () -> Unit)? = null,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val fallbackSettings = remember(context) { AppSettings(context) }
+    val resolvedSettings = settings ?: fallbackSettings
+    Dialog(onDismissRequest = onDismissRequest) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box {
+                CompositionLocalProvider(
+                    LocalSnowLayer provides SnowLayer.SHEET,
+                ) {
+                    // Scrollable like stock AlertDialog's text area:
+                    // edit dialogs in landscape must not clip their
+                    // buttons off the bottom of the window.
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(24.dp),
+                    ) {
+                        ProvideTextStyle(
+                            MaterialTheme.typography.headlineSmall.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                        ) {
+                            title()
+                        }
+                        if (text != null) {
+                            Spacer(Modifier.height(16.dp))
+                            ProvideTextStyle(
+                                MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                ),
+                            ) {
+                                text()
+                            }
+                        }
+                        Spacer(Modifier.height(24.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(
+                                8.dp,
+                                Alignment.End,
+                            ),
+                        ) {
+                            dismissButton?.invoke()
+                            confirmButton()
+                        }
+                    }
+                }
+                WinterSnowfall(
+                    settings = resolvedSettings,
+                    layer = SnowLayer.SHEET,
+                    tiltEnabled = resolvedSettings.winterSnowfallTilt,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * DropdownMenu with the snowfall layer over the menu card. The menu
+ * content keeps its own column (items, intrinsic width and the
+ * menu's scrolling are untouched); the snow canvas is a
+ * match-parent overlay inside the same box, so it neither widens
+ * the menu nor intercepts item taps. Settings resolve like
+ * [SnowfallAlertDialog].
+ */
+@Composable
+fun SnowfallDropdownMenu(
+    settings: AppSettings? = null,
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val context = LocalContext.current
+    val fallbackSettings = remember(context) { AppSettings(context) }
+    val resolvedSettings = settings ?: fallbackSettings
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
+        Box {
+            CompositionLocalProvider(
+                LocalSnowLayer provides SnowLayer.SHEET,
+            ) {
+                Column(content = content)
+            }
+            WinterSnowfall(
+                settings = resolvedSettings,
+                layer = SnowLayer.SHEET,
+                tiltEnabled = resolvedSettings.winterSnowfallTilt,
+                modifier = Modifier.matchParentSize(),
+            )
         }
     }
 }
@@ -445,9 +667,14 @@ private fun tickSnow(
     }
     if (dt <= 0f) return
 
-    // Default ~140 flakes on screen (base = old 50% effect), scaled
-    // by the count setting (iOS targetFlakeCount).
-    val targetCount = Math.round(140f * countMultiplier)
+    // Default ~140 flakes on a phone screen (base = old 50%
+    // effect), scaled by the count setting (iOS targetFlakeCount)
+    // and by canvas area, so a small dialog canvas does not get a
+    // full-screen blizzard packed into it.
+    val areaScale = ((width / density) * (height / density) /
+        (390f * 844f)).coerceIn(0.08f, 1f)
+    val targetCount = Math.round(140f * countMultiplier * areaScale)
+        .coerceAtLeast(8)
     if (!simulation.seeded) {
         // Snow is already in the air on entry; card tops start clean
         // and only collect what actually lands.
@@ -470,6 +697,10 @@ private fun tickSnow(
     // highest first (first one crossed wins).
     val surfaces = SnowLandingRegistry.boxes
         .filter { it.layer == layer && it.isVisible && it.isEnabled }
+        // Same-frame duplicates (card + inner pill) land once.
+        .distinctBy {
+            Triple(it.left.roundToInt(), it.top.roundToInt(), it.width.roundToInt())
+        }
         .map { box ->
             val frameLeft = box.left - simulation.canvasLeft
             val frameTop = box.top - simulation.canvasTop
@@ -478,12 +709,31 @@ private fun tickSnow(
             // edge; normal cards stay inside their width, clear of
             // the rounded corners (iOS accept range).
             val expands = box.isFullWidthCard && frameLeft < 60f * density
+            // Round buttons (search / collapsed tab, 46–54dp) curve
+            // away from their top edge, so the flat 10dp inset would
+            // leave grains floating beside the circle. Narrow the
+            // accept range towards the crown on small surfaces.
+            val sideInset = if (box.width < 80f * density) {
+                box.width * 0.32f
+            } else {
+                10f * density
+            }
             LandingSurface(
                 box = box,
                 frameLeft = frameLeft,
                 frameTop = frameTop,
-                acceptMinX = if (expands) 26f * density else frameLeft + 10f * density,
-                acceptMaxX = if (expands) width - 26f * density else frameRight - 10f * density,
+                // Clip to the canvas: a shelf card half off the
+                // side must not spend its grain capacity off-screen.
+                acceptMinX = (if (expands) {
+                    26f * density
+                } else {
+                    frameLeft + sideInset
+                }).coerceAtLeast(6f * density),
+                acceptMaxX = (if (expands) {
+                    width - 26f * density
+                } else {
+                    frameRight - sideInset
+                }).coerceAtMost(width - 6f * density),
             )
         }
         .filter {

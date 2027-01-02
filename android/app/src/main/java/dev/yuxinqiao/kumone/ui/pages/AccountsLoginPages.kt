@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -69,8 +68,10 @@ import dev.yuxinqiao.kumone.data.AccountSlot
 import dev.yuxinqiao.kumone.data.LocalStore
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.PlatformClient
+import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.plugins.PluginManager
 import dev.yuxinqiao.kumone.ui.t
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
 import dev.yuxinqiao.kumone.data.netease.NeteaseAccountStore
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.qq.QQQRLogin
@@ -176,6 +177,9 @@ fun AccountsPage(
             MusicPlatform.NETEASE -> neteaseStore.setActiveAccount(slot.id)
         }
         store.setActiveAccount(slot.id, slot.platform)
+        // iOS profileStore.select: the tapped platform becomes the
+        // 「我的」header display account too.
+        store.selectedAccountPlatform = slot.platform
         reload()
     }
 
@@ -276,7 +280,7 @@ fun AccountsPage(
     }
 
     pendingDeletion?.let { slot ->
-        AlertDialog(
+        SnowfallAlertDialog(
             onDismissRequest = { pendingDeletion = null },
             title = {
                 Text("删除${slot.platform.displayName}账号「${slot.displayName}」？")
@@ -306,7 +310,6 @@ fun AccountsPage(
             PageCaption(
                 "长按任意账号可以编辑资料（头像和昵称），只在本机生效，不会上传到平台；「我的」里的账号同步显示。",
             )
-            PageCaption(t("网易云 / QQ音乐 / 汽水音乐扫码登录"))
         }
         MusicPlatform.entries.forEach { platform ->
             val platformSlots = slots.filter { it.platform == platform }
@@ -318,7 +321,9 @@ fun AccountsPage(
                     platformSlots.forEachIndexed { index, slot ->
                         AccountRow(
                             slot = slot,
-                            showDivider = index < platformSlots.lastIndex,
+                            // iOS List separator also sits between the
+                            // last account and the 添加账号 row.
+                            showDivider = true,
                             onClick = { select(slot) },
                             onLongPress = { editing = slot },
                             onDelete = { pendingDeletion = slot },
@@ -332,8 +337,10 @@ fun AccountsPage(
                             else -> t("汽水音乐登录")
                         },
                         glyph = when (platform) {
-                            MusicPlatform.NETEASE -> PinelyGlyph.Person
-                            MusicPlatform.QQ -> PinelyGlyph.Search
+                            // iOS icons: person.crop.circle.badge.plus /
+                            // qrcode / drop.fill.
+                            MusicPlatform.NETEASE -> PinelyGlyph.PersonPlus
+                            MusicPlatform.QQ -> PinelyGlyph.QrCode
                             MusicPlatform.SODA -> PinelyGlyph.Droplet
                         },
                         showDivider = false,
@@ -345,18 +352,31 @@ fun AccountsPage(
                             }
                         },
                     )
-                }
-                if (platform == MusicPlatform.SODA && platformSlots.isEmpty()) {
-                    PageCaption(t("汽水扫码登录"))
-                }
-                if (platform == MusicPlatform.QQ && platformSlots.isEmpty()) {
-                    // iOS caption, 钥匙串 adapted to 本机 on Android.
-                    PageCaption(
-                        t(
-                            "使用 QQ 扫码登录，用于解析会员歌曲；" +
-                                "登录态只保存在本机，不会上传，也不会提供给插件",
-                        ),
-                    )
+                    // iOS: the empty-platform caption is a row inside
+                    // the same section card, under the login row.
+                    if (platformSlots.isEmpty() &&
+                        platform != MusicPlatform.NETEASE
+                    ) {
+                        PageDivider(startIndent = 58)
+                        Text(
+                            text = if (platform == MusicPlatform.SODA) {
+                                t("汽水扫码登录")
+                            } else {
+                                // iOS caption, 钥匙串 adapted to 本机.
+                                t(
+                                    "使用 QQ 扫码登录，用于解析会员歌曲；" +
+                                        "登录态只保存在本机，不会上传，也不会提供给插件",
+                                )
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp, vertical = 10.dp,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -402,8 +422,9 @@ fun AccountsPage(
                         ) {
                             PinelyIcon(
                                 glyph = PinelyGlyph.Layers,
+                                // iOS: enabled plugin icon is updateBlue.
                                 color = if (plugin.isEnabled) {
-                                    MaterialTheme.colorScheme.onSurface
+                                    PinelyColors.SpecifiedBlue
                                 } else {
                                     MaterialTheme.colorScheme
                                         .onSurfaceVariant
@@ -454,17 +475,22 @@ fun AccountsPage(
                                 .padding(horizontal = 16.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            // iOS NavigationLink label takes the blue tint.
+                            PinelyIcon(
+                                glyph = PinelyGlyph.Queue,
+                                color = PinelyColors.SpecifiedBlue,
+                                size = 20.dp,
+                            )
+                            Spacer(Modifier.width(12.dp))
                             Text(
                                 text = t("管理插件"),
                                 fontSize = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = PinelyColors.SpecifiedBlue,
                             )
                         }
                     }
                 }
             }
-            // iOS LoginCenterView footer, 钥匙串 adapted to 本机.
-            PageCaption(t("登录态只保存在本机，不会上传，也不会提供给插件"))
         }
     }
 }
@@ -489,6 +515,7 @@ private fun AddAccountRow(
                 glyph = glyph,
                 color = PinelyColors.SpecifiedBlue,
                 size = 21.dp,
+                cutout = MaterialTheme.colorScheme.surface,
             )
             Spacer(Modifier.width(14.dp))
             Text(
@@ -570,7 +597,7 @@ private fun AccountRow(
                     .padding(horizontal = 16.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AccountAvatar(slot = slot, sizeDp = 38)
+                AccountAvatar(slot = slot, sizeDp = 44)
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -598,7 +625,7 @@ private fun AccountRow(
                 }
             }
         }
-        if (showDivider) PageDivider(startIndent = 76)
+        if (showDivider) PageDivider(startIndent = 72)
     }
 }
 
@@ -611,7 +638,8 @@ private fun accountSubtitle(slot: AccountSlot): String =
 
 /** Custom avatar is a local file; AvatarImage only loads http covers. */
 @Composable
-private fun AccountAvatar(slot: AccountSlot, sizeDp: Int) {
+/** Shared with the「我的」expanded account switcher rows. */
+fun AccountAvatar(slot: AccountSlot, sizeDp: Int) {
     val localBitmap = rememberLocalAvatar(slot.customAvatarUri)
     if (localBitmap != null) {
         Image(
@@ -712,7 +740,7 @@ private fun AccountProfileEditDialog(
         },
     )
 
-    AlertDialog(
+    SnowfallAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(t("编辑资料")) },
         text = {
@@ -1068,6 +1096,13 @@ fun SodaLoginPage(
     // 2046 in-page verification rendering inside the login WebView:
     // expand it from 1dp hidden to a usable verify surface.
     var challengeVisible by remember { mutableStateOf(false) }
+    var challengeDeepLink by remember { mutableStateOf(false) }
+    // True when challengeUrl came from the pack flow, whose
+    // polling page installed __pinelyVerifyDone and must be
+    // signalled (and can refuse a stale/premature tap). The
+    // challenge2046 verifyUrl fallback has no such handler:
+    // dismissing it just returns to plain polling.
+    var challengeUrlNeedsSignal by remember { mutableStateOf(false) }
     // Login WebView handle at page level so the pack verify page's
     // 已完成验证 tap can signal completion back into the polling
     // page (which then resends with biz_params + verify_ticket).
@@ -1085,8 +1120,43 @@ fun SodaLoginPage(
         challenge2046 = false
         challengeUrl = null
         challengeVisible = false
+        challengeDeepLink = false
+        challengeUrlNeedsSignal = false
         pendingResetDevice = resetDevice
         session += 1
+    }
+
+    // Signals manual verification completion into the polling
+    // page and only treats it as done when the page accepts:
+    // __pinelyVerifyDone returns true for this round's open
+    // page/deep link, "already-done" for a repeat tap, and
+    // false for a stale/premature/expired tap. Previously the
+    // result was ignored and the UI declared 验证完成 even when
+    // nothing was signalled. Real completion is still detected
+    // server-side by the poll (still-2046 resets + re-packs).
+    fun signalVerifyDone(onAccepted: () -> Unit) {
+        val webView = loginWebView
+        if (webView == null) {
+            status = "验证还没打开或已过期，请刷新二维码重试"
+            statusIsError = true
+            return
+        }
+        webView.evaluateJavascript(
+            "window.__pinelyVerifyDone && " +
+                "window.__pinelyVerifyDone()",
+        ) { result ->
+            mainHandler.post {
+                if (result == "true" ||
+                    result == "\"already-done\""
+                ) {
+                    onAccepted()
+                } else {
+                    status = "验证还没打开或已过期，" +
+                        "请等验证页出现后再点，或刷新二维码重试"
+                    statusIsError = true
+                }
+            }
+        }
     }
 
     Column(
@@ -1120,6 +1190,10 @@ fun SodaLoginPage(
                                         status = ""
                                         statusIsError = false
                                         challenge2046 = false
+                                        challengeUrl = null
+                                        challengeUrlNeedsSignal = false
+                                        challengeDeepLink = false
+                                        challengeVisible = false
                                     }
                                 }
 
@@ -1198,10 +1272,32 @@ fun SodaLoginPage(
                                         qrUrl = null
                                         challenge2046 = true
                                         challengeVisible = false
+                                        challengeUrlNeedsSignal = true
                                         challengeUrl = url
                                         status = "汽水要求安全验证，" +
                                             "请在下方完成验证，完成后点" +
                                             "「已完成验证」会自动继续登录"
+                                        statusIsError = false
+                                    }
+                                }
+
+                                override fun onChallengeDeepLink(
+                                    opened: Boolean,
+                                ) {
+                                    mainHandler.post {
+                                        qrUrl = null
+                                        challenge2046 = true
+                                        challengeDeepLink = true
+                                        status = if (opened) {
+                                            "已打开官方App验证，" +
+                                                "完成后回来点" +
+                                                "「已完成验证」"
+                                        } else {
+                                            "官方App深链打不开，" +
+                                                "先打开汽水音乐App" +
+                                                "完成验证，再回来点" +
+                                                "「已完成验证」"
+                                        }
                                         statusIsError = false
                                     }
                                 }
@@ -1219,6 +1315,7 @@ fun SodaLoginPage(
                                         // the user verifies.
                                         qrUrl = null
                                         challenge2046 = true
+                                        challengeUrlNeedsSignal = false
                                         challengeUrl = verifyUrl
                                         status = if (verifyUrl != null) {
                                             "汽水要求身份验证，请在下方完成验证，" +
@@ -1285,17 +1382,40 @@ fun SodaLoginPage(
                 ChallengeWebView(
                     url = challengeUrl!!,
                     onDone = {
-                        challengeUrl = null
-                        status = "验证完成，正在继续登录…"
-                        statusIsError = false
-                        // Signal the polling page: next
-                        // check_qrconnect resends with biz_params
-                        // + verify_ticket + isResend=true.
+                        if (challengeUrlNeedsSignal) {
+                            // Pack flow: only dismiss once the
+                            // polling page accepts the signal
+                            // (next check_qrconnect then resends
+                            // with biz_params + verify_ticket +
+                            // isResend=true). A refused tap keeps
+                            // the page up with an honest status.
+                            signalVerifyDone {
+                                challengeUrl = null
+                                challengeUrlNeedsSignal = false
+                                status = "验证完成，正在继续登录…"
+                                statusIsError = false
+                            }
+                        } else {
+                            challengeUrl = null
+                            status = "验证完成，正在继续登录…"
+                            statusIsError = false
+                        }
+                    },
+                    onBlocked = {
+                        // Verify page tried to leave the
+                        // allowlist: reset the in-page state so
+                        // the next 2046 re-packs a fresh ticket
+                        // instead of waiting on a blocked page.
                         loginWebView?.evaluateJavascript(
-                            "window.__pinelyVerifyDone && " +
-                                "window.__pinelyVerifyDone()",
+                            "window.__pinelyVerifyReset && " +
+                                "window.__pinelyVerifyReset()",
                             null,
                         )
+                        challengeUrl = null
+                        challengeUrlNeedsSignal = false
+                        status = "验证页跳到了不允许的地址，已拦截。" +
+                            "请点「清隔离并换新PC设备重试」"
+                        statusIsError = true
                     },
                 )
             } else {
@@ -1342,6 +1462,24 @@ fun SodaLoginPage(
                     modifier = Modifier.padding(top = 8.dp, start = 32.dp, end = 32.dp),
                 )
             }
+            if (challengeDeepLink) {
+                Text(
+                    text = t("已完成验证"),
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PinelyColors.SpecifiedBlue,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            signalVerifyDone {
+                                challengeDeepLink = false
+                                status = "验证完成，正在继续登录…"
+                                statusIsError = false
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
             Spacer(Modifier.height(16.dp))
             if (challenge2046) {
                 // 2046 retry: fresh isolation (every restart wipes
@@ -1376,21 +1514,139 @@ fun SodaLoginPage(
 /**
  * 2046 identity-verification page. Shares the process cookie jar
  * with the hidden login WebView (never wiped here), so completing
- * verification is visible to the still-polling check_qrconnect.
+ * verification is visible to the still-polling check_qrconnect —
+ * Android has no per-WebView cookie store, so that sharing is
+ * bounded instead: EVERY main-frame navigation (not just the
+ * first, natively validated URL) must stay on allowlisted
+ * ByteDance https hosts, http is upgraded, app deep links must
+ * match the exact-scheme allowlist and are pinned to the
+ * official package, and everything else (arbitrary https,
+ * intent/file/content/javascript schemes, lookalike deep links)
+ * is blocked and reported via [onBlocked]. File/content access
+ * is off, mixed content is never allowed, and SSL errors cancel.
  */
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "Deprecated")
 @Composable
-private fun ChallengeWebView(url: String, onDone: () -> Unit) {
+private fun ChallengeWebView(
+    url: String,
+    onDone: () -> Unit,
+    onBlocked: () -> Unit,
+) {
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    // Non-state holder: written from AndroidView factory/update.
+    val loadedUrl = remember { arrayOfNulls<String>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            // Stop/destroy only — never wipe cookies here, the
+            // jar is shared with the still-polling login page.
+            webViewRef?.let { webView ->
+                runCatching {
+                    webView.stopLoading()
+                    webView.destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.userAgentString =
-                        dev.yuxinqiao.kumone.data.soda.SodaHttp.PC_USER_AGENT
-                    webViewClient = WebViewClient()
+                    webViewRef = this
+                    with(settings) {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = false
+                        userAgentString =
+                            dev.yuxinqiao.kumone.data.soda
+                                .SodaHttp.PC_USER_AGENT
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        allowFileAccessFromFileURLs = false
+                        allowUniversalAccessFromFileURLs = false
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(false)
+                        mediaPlaybackRequiresUserGesture = true
+                        mixedContentMode = android.webkit.WebSettings
+                            .MIXED_CONTENT_NEVER_ALLOW
+                        cacheMode = android.webkit.WebSettings
+                            .LOAD_NO_CACHE
+                    }
+                    android.webkit.CookieManager.getInstance()
+                        .setAcceptThirdPartyCookies(this, true)
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView,
+                            request:
+                                android.webkit.WebResourceRequest,
+                        ): Boolean {
+                            val target =
+                                request.url?.toString().orEmpty()
+                            return handleChallengeNavigation(
+                                view, target, onBlocked,
+                            )
+                        }
+
+                        // Redirects and POST navigations can
+                        // bypass shouldOverrideUrlLoading; catch
+                        // a main frame that lands off-allowlist.
+                        override fun onPageStarted(
+                            view: WebView,
+                            pageUrl: String?,
+                            favicon: android.graphics.Bitmap?,
+                        ) {
+                            val target = pageUrl.orEmpty()
+                            if (target.isEmpty() ||
+                                target == "about:blank" ||
+                                SodaPcLoginHelper
+                                    .isAllowedVerifyUrl(target)
+                            ) {
+                                return
+                            }
+                            if (target.startsWith(
+                                    "http://", ignoreCase = true,
+                                )
+                            ) {
+                                val upgraded =
+                                    "https://" + target.substring(7)
+                                if (SodaPcLoginHelper
+                                        .isAllowedVerifyUrl(upgraded)
+                                ) {
+                                    view.stopLoading()
+                                    view.loadUrl(upgraded)
+                                    return
+                                }
+                            }
+                            RunLog.warn(
+                                "qishui",
+                                "汽水2046验证页跳转到不允许地址，已拦截：" +
+                                    SodaPcLoginHelper
+                                        .verifyUrlForLog(target),
+                            )
+                            view.stopLoading()
+                            onBlocked()
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView,
+                            handler:
+                                android.webkit.SslErrorHandler,
+                            error: android.net.http.SslError,
+                        ) {
+                            handler.cancel()
+                        }
+                    }
+                    loadedUrl[0] = url
                     loadUrl(url)
+                }
+            },
+            update = { webView ->
+                // A fresh challenge round replaces the URL while
+                // this composable stays up; factory alone would
+                // keep showing the previous round's page.
+                if (loadedUrl[0] != url) {
+                    loadedUrl[0] = url
+                    webView.loadUrl(url)
                 }
             },
             modifier = Modifier
@@ -1410,4 +1666,48 @@ private fun ChallengeWebView(url: String, onDone: () -> Unit) {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         )
     }
+}
+
+/**
+ * One main-frame navigation from the 2046 verify page. Returns
+ * true when the WebView must not load [target] itself.
+ */
+private fun handleChallengeNavigation(
+    view: WebView,
+    target: String,
+    onBlocked: () -> Unit,
+): Boolean {
+    if (target == "about:blank") return false
+    if (SodaPcLoginHelper.isAllowedVerifyUrl(target)) return false
+    // Cleartext bounce to an allowlisted host: upgrade instead
+    // of sending the shared session cookies over http.
+    if (target.startsWith("http://", ignoreCase = true)) {
+        val upgraded = "https://" + target.substring(7)
+        if (SodaPcLoginHelper.isAllowedVerifyUrl(upgraded)) {
+            view.loadUrl(upgraded)
+            return true
+        }
+    }
+    // Verify pages often bounce to the official app; exact
+    // scheme + pinned package only, never arbitrary schemes.
+    if (SodaPcLoginHelper.isAllowedDeepLink(target)) {
+        val opened = SodaPcLoginHelper
+            .openDeepLink(view.context, target)
+        RunLog.info(
+            "qishui",
+            "汽水2046验证页深链=" +
+                SodaPcLoginHelper.verifyUrlForLog(target) +
+                "，打开=" + opened,
+        )
+        return true
+    }
+    RunLog.warn(
+        "qishui",
+        "汽水2046验证页拦截不允许跳转：" +
+            SodaPcLoginHelper.verifyUrlForLog(target) +
+            "，拒因=" +
+            SodaPcLoginHelper.verifyRejectReason(target),
+    )
+    onBlocked()
+    return true
 }

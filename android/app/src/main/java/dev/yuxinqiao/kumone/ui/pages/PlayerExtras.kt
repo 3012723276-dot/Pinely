@@ -91,6 +91,8 @@ import dev.yuxinqiao.kumone.ui.PinelyColors
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
+import dev.yuxinqiao.kumone.ui.SnowLayer
+import dev.yuxinqiao.kumone.ui.WinterSnowfall
 import dev.yuxinqiao.kumone.ui.t
 import kotlin.math.PI
 import kotlin.math.sin
@@ -224,301 +226,310 @@ fun PlayerMoreMenu(
         containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp),
-        ) {
-            // Header: cover + title/artists, like the iOS menu's track context.
-            Row(
+        // 冬季下雪盖住整张菜单表（雪画布不拦截触摸，滚动/点按照常）。
+        Box {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp),
             ) {
-                RemoteCover(
-                    url = track.coverUrl,
-                    modifier = Modifier.size(46.dp),
-                    cornerRadius = 8.dp,
-                    shadowElevation = 0.dp,
-                )
-                Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title.ifBlank { t("未知歌曲") },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = listOf(track.artists, track.album)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" · ")
-                            .ifBlank { track.platform.displayName },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    text = track.platform.badge,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                // Header: cover + title/artists, like the iOS menu's track context.
+                Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            MenuDivider()
-
-            // 收藏 (red heart; stays open so the state flip is visible).
-            MenuRow(
-                title = if (isFavorite) t("取消收藏") else t("收藏"),
-                glyph = PinelyGlyph.Heart,
-                glyphColor = if (isFavorite) {
-                    PinelyColors.FavoriteRed
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                onClick = onToggleFavorite,
-            )
-            MenuDivider()
-
-            // 播放源 (iOS NowPlayingSourceMenu).
-            MenuRow(
-                title = t("播放源"),
-                glyph = PinelyGlyph.Swap,
-                value = when {
-                    matching -> t("音源匹配中")
-                    currentSourceName != null -> currentSourceName
-                    else -> track.platform.displayName
-                },
-                expanded = expanded == PlayerMenuSection.SOURCE,
-                onClick = { toggleSection(PlayerMenuSection.SOURCE) },
-            )
-            if (expanded == PlayerMenuSection.SOURCE) {
-                MusicPlatform.entries.forEach { platform ->
-                    MenuOptionRow(
-                        title = platform.displayName,
-                        selected = currentSourceName == null &&
-                            platform == track.platform,
-                        matching = matching && matchingName == platform.displayName,
-                        enabled = !matching,
-                        onClick = {
-                            if (platform != track.platform ||
-                                currentSourceName != null
-                            ) {
-                                onSwitchSource(platform)
-                            }
-                            onDismiss()
-                        },
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RemoteCover(
+                        url = track.coverUrl,
+                        modifier = Modifier.size(46.dp),
+                        cornerRadius = 8.dp,
+                        shadowElevation = 0.dp,
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title.ifBlank { t("未知歌曲") },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = listOf(track.artists, track.album)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                                .ifBlank { track.platform.displayName },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = track.platform.badge,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
-                if (pluginOptions.isEmpty()) {
-                    MenuOptionRow(
-                        title = t("插件"),
-                        selected = false,
-                        enabled = !matching,
-                        onClick = {
-                            onDismiss()
-                            message(t("没有已启用的插件音源，去插件页打开一个再试"))
-                        },
-                    )
-                } else {
-                    pluginOptions.forEach { option ->
+                Spacer(Modifier.height(10.dp))
+                MenuDivider()
+
+                // 收藏 (red heart; stays open so the state flip is visible).
+                MenuRow(
+                    title = if (isFavorite) t("取消收藏") else t("收藏"),
+                    glyph = PinelyGlyph.Heart,
+                    glyphColor = if (isFavorite) {
+                        PinelyColors.FavoriteRed
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    onClick = onToggleFavorite,
+                )
+                MenuDivider()
+
+                // 播放源 (iOS NowPlayingSourceMenu).
+                MenuRow(
+                    title = t("播放源"),
+                    glyph = PinelyGlyph.Swap,
+                    value = when {
+                        matching -> t("音源匹配中")
+                        currentSourceName != null -> currentSourceName
+                        else -> track.platform.displayName
+                    },
+                    expanded = expanded == PlayerMenuSection.SOURCE,
+                    onClick = { toggleSection(PlayerMenuSection.SOURCE) },
+                )
+                if (expanded == PlayerMenuSection.SOURCE) {
+                    MusicPlatform.entries.forEach { platform ->
                         MenuOptionRow(
-                            title = option.name,
-                            selected = currentSourceName == option.name,
-                            badge = t("插件"),
-                            matching = matching && matchingName == option.name,
+                            title = platform.displayName,
+                            selected = currentSourceName == null &&
+                                platform == track.platform,
+                            matching = matching && matchingName == platform.displayName,
+                            enabled = !matching,
+                            onClick = {
+                                if (platform != track.platform ||
+                                    currentSourceName != null
+                                ) {
+                                    onSwitchSource(platform)
+                                }
+                                onDismiss()
+                            },
+                        )
+                    }
+                    if (pluginOptions.isEmpty()) {
+                        MenuOptionRow(
+                            title = t("插件"),
+                            selected = false,
                             enabled = !matching,
                             onClick = {
                                 onDismiss()
-                                if (onSwitchPluginSource != null) {
-                                    onSwitchPluginSource(option)
-                                } else {
-                                    switchToPluginSource(
-                                        pluginManager = pluginManager,
-                                        enabledPlugins = enabledPlugins,
-                                        option = option,
-                                        settings = settings,
-                                        message = message,
-                                    )
-                                }
+                                message(t("没有已启用的插件音源，去插件页打开一个再试"))
+                            },
+                        )
+                    } else {
+                        pluginOptions.forEach { option ->
+                            MenuOptionRow(
+                                title = option.name,
+                                selected = currentSourceName == option.name,
+                                badge = t("插件"),
+                                matching = matching && matchingName == option.name,
+                                enabled = !matching,
+                                onClick = {
+                                    onDismiss()
+                                    if (onSwitchPluginSource != null) {
+                                        onSwitchPluginSource(option)
+                                    } else {
+                                        switchToPluginSource(
+                                            pluginManager = pluginManager,
+                                            enabledPlugins = enabledPlugins,
+                                            option = option,
+                                            settings = settings,
+                                            message = message,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                MenuDivider()
+
+                // 音质 (iOS NowPlayingQualityMenu, eight tiers, QQ tiers labelled).
+                MenuRow(
+                    title = t("音质"),
+                    glyph = PinelyGlyph.Wave,
+                    value = qualityName(track.platform, settings.audioQuality),
+                    expanded = expanded == PlayerMenuSection.QUALITY,
+                    onClick = { toggleSection(PlayerMenuSection.QUALITY) },
+                )
+                if (expanded == PlayerMenuSection.QUALITY) {
+                    AudioQuality.entries.forEach { quality ->
+                        MenuOptionRow(
+                            title = qualityName(track.platform, quality),
+                            selected = quality == settings.audioQuality,
+                            badge = if (quality.isQqOnlyTier) t("QQ专属") else null,
+                            onClick = {
+                                settings.updateAudioQuality(quality)
+                                onDismiss()
+                            },
+                        )
+                    }
+                    // iOS verbatim caption from NowPlayingQualityMenu.
+                    Text(
+                        text = t("切换音质后对下一首与预取生效，当前歌曲不中断"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            start = 58.dp, end = 20.dp, top = 6.dp, bottom = 10.dp,
+                        ),
+                    )
+                }
+                MenuDivider()
+
+                // 歌曲评论 (iOS SongCommentsColumn entry).
+                MenuRow(
+                    title = t("歌曲评论"),
+                    customIcon = { color -> CommentIcon(color = color) },
+                    onClick = {
+                        onDismiss()
+                        onOpenComments()
+                    },
+                )
+                MenuDivider()
+                if (onOpenRoam != null) {
+                    MenuRow(
+                        title = t("漫游"),
+                        glyph = PinelyGlyph.Roam,
+                        onClick = { onDismiss(); onOpenRoam() },
+                    )
+                    MenuDivider()
+                }
+                if (onVolume != null) {
+                    MenuRow(
+                        title = t("音量"),
+                        glyph = PinelyGlyph.Wave,
+                        onClick = { onDismiss(); onVolume() },
+                    )
+                    MenuDivider()
+                }
+                if (onToggleQueue != null) {
+                    MenuRow(
+                        title = t("播放队列"),
+                        glyph = PinelyGlyph.Queue,
+                        onClick = { onDismiss(); onToggleQueue() },
+                    )
+                    MenuDivider()
+                }
+
+                // 下载 (iOS TrackDownloadActions entry; state variants such as
+                // 移除下载/暂停下载 are the caller's download manager concern).
+                MenuRow(
+                    title = t("下载"),
+                    glyph = PinelyGlyph.DownloadCircle,
+                    onClick = {
+                        onDismiss()
+                        onDownload()
+                    },
+                )
+                MenuDivider()
+
+                // 睡眠定时 (iOS SleepTimerMenu: 15/30/45/60/90 分钟 +
+                // 当前歌曲结束时停止 + 取消睡眠定时）.
+                MenuRow(
+                    title = t("睡眠定时"),
+                    glyph = PinelyGlyph.Clock,
+                    value = when (val picked = pickedSleep) {
+                        null, 0 -> null
+                        SLEEP_TIMER_END_OF_TRACK -> t("本曲结束")
+                        else -> "$picked 分钟"
+                    },
+                    expanded = expanded == PlayerMenuSection.SLEEP,
+                    onClick = { toggleSection(PlayerMenuSection.SLEEP) },
+                )
+                if (expanded == PlayerMenuSection.SLEEP) {
+                    sleepTimerOptions().filter { it > 0 }.forEach { minutes ->
+                        MenuOptionRow(
+                            title = "$minutes 分钟",
+                            selected = pickedSleep == minutes,
+                            onClick = {
+                                pickedSleep = minutes
+                                onSleepTimer(minutes)
+                                onDismiss()
+                                message("睡眠定时：$minutes 分钟")
+                            },
+                        )
+                    }
+                    MenuOptionRow(
+                        title = t("当前歌曲结束时停止"),
+                        selected = pickedSleep == SLEEP_TIMER_END_OF_TRACK,
+                        onClick = {
+                            pickedSleep = SLEEP_TIMER_END_OF_TRACK
+                            onSleepTimer(SLEEP_TIMER_END_OF_TRACK)
+                            onDismiss()
+                            // iOS verbatim status line from SleepTimerMenu.
+                            message(t("将在当前歌曲结束时停止"))
+                        },
+                    )
+                    MenuOptionRow(
+                        title = t("取消睡眠定时"),
+                        selected = pickedSleep == 0,
+                        titleColor = MaterialTheme.colorScheme.error,
+                        onClick = {
+                            pickedSleep = 0
+                            onSleepTimer(0)
+                            onDismiss()
+                            message(t("已取消睡眠定时"))
+                        },
+                    )
+                }
+                MenuDivider()
+
+                // 播放页模式 (iOS NowPlayingModeMenu; same storage as 设置）.
+                MenuRow(
+                    title = t("播放页模式"),
+                    glyph = PinelyGlyph.Layers,
+                    value = settings.nowPlayingMode.displayName,
+                    expanded = expanded == PlayerMenuSection.MODE,
+                    onClick = { toggleSection(PlayerMenuSection.MODE) },
+                )
+                if (expanded == PlayerMenuSection.MODE) {
+                    NowPlayingMode.entries.forEach { mode ->
+                        MenuOptionRow(
+                            title = mode.displayName,
+                            selected = mode == settings.nowPlayingMode,
+                            onClick = {
+                                settings.updateNowPlayingMode(mode)
+                                onDismiss()
                             },
                         )
                     }
                 }
-            }
-            MenuDivider()
-
-            // 音质 (iOS NowPlayingQualityMenu, eight tiers, QQ tiers labelled).
-            MenuRow(
-                title = t("音质"),
-                glyph = PinelyGlyph.Wave,
-                value = qualityName(track.platform, settings.audioQuality),
-                expanded = expanded == PlayerMenuSection.QUALITY,
-                onClick = { toggleSection(PlayerMenuSection.QUALITY) },
-            )
-            if (expanded == PlayerMenuSection.QUALITY) {
-                AudioQuality.entries.forEach { quality ->
-                    MenuOptionRow(
-                        title = qualityName(track.platform, quality),
-                        selected = quality == settings.audioQuality,
-                        badge = if (quality.isQqOnlyTier) t("QQ专属") else null,
-                        onClick = {
-                            settings.updateAudioQuality(quality)
-                            onDismiss()
-                        },
-                    )
-                }
-                // iOS verbatim caption from NowPlayingQualityMenu.
-                Text(
-                    text = t("切换音质后对下一首与预取生效，当前歌曲不中断"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(
-                        start = 58.dp, end = 20.dp, top = 6.dp, bottom = 10.dp,
-                    ),
-                )
-            }
-            MenuDivider()
-
-            // 歌曲评论 (iOS SongCommentsColumn entry).
-            MenuRow(
-                title = t("歌曲评论"),
-                customIcon = { color -> CommentIcon(color = color) },
-                onClick = {
-                    onDismiss()
-                    onOpenComments()
-                },
-            )
-            MenuDivider()
-            if (onOpenRoam != null) {
-                MenuRow(
-                    title = t("漫游"),
-                    glyph = PinelyGlyph.Roam,
-                    onClick = { onDismiss(); onOpenRoam() },
-                )
                 MenuDivider()
-            }
-            if (onVolume != null) {
-                MenuRow(
-                    title = t("音量"),
-                    glyph = PinelyGlyph.Wave,
-                    onClick = { onDismiss(); onVolume() },
-                )
-                MenuDivider()
-            }
-            if (onToggleQueue != null) {
-                MenuRow(
-                    title = t("播放队列"),
-                    glyph = PinelyGlyph.Queue,
-                    onClick = { onDismiss(); onToggleQueue() },
-                )
-                MenuDivider()
-            }
 
-            // 下载 (iOS TrackDownloadActions entry; state variants such as
-            // 移除下载/暂停下载 are the caller's download manager concern).
-            MenuRow(
-                title = t("下载"),
-                glyph = PinelyGlyph.DownloadCircle,
-                onClick = {
-                    onDismiss()
-                    onDownload()
-                },
-            )
-            MenuDivider()
-
-            // 睡眠定时 (iOS SleepTimerMenu: 15/30/45/60/90 分钟 +
-            // 当前歌曲结束时停止 + 取消睡眠定时）.
-            MenuRow(
-                title = t("睡眠定时"),
-                glyph = PinelyGlyph.Clock,
-                value = when (val picked = pickedSleep) {
-                    null, 0 -> null
-                    SLEEP_TIMER_END_OF_TRACK -> t("本曲结束")
-                    else -> "$picked 分钟"
-                },
-                expanded = expanded == PlayerMenuSection.SLEEP,
-                onClick = { toggleSection(PlayerMenuSection.SLEEP) },
-            )
-            if (expanded == PlayerMenuSection.SLEEP) {
-                sleepTimerOptions().filter { it > 0 }.forEach { minutes ->
-                    MenuOptionRow(
-                        title = "$minutes 分钟",
-                        selected = pickedSleep == minutes,
-                        onClick = {
-                            pickedSleep = minutes
-                            onSleepTimer(minutes)
-                            onDismiss()
-                            message("睡眠定时：$minutes 分钟")
-                        },
-                    )
-                }
-                MenuOptionRow(
-                    title = t("当前歌曲结束时停止"),
-                    selected = pickedSleep == SLEEP_TIMER_END_OF_TRACK,
+                // 分享 (system share sheet with plain text).
+                MenuRow(
+                    title = t("分享"),
+                    customIcon = { color -> ShareIcon(color = color) },
                     onClick = {
-                        pickedSleep = SLEEP_TIMER_END_OF_TRACK
-                        onSleepTimer(SLEEP_TIMER_END_OF_TRACK)
                         onDismiss()
-                        // iOS verbatim status line from SleepTimerMenu.
-                        message(t("将在当前歌曲结束时停止"))
-                    },
-                )
-                MenuOptionRow(
-                    title = t("取消睡眠定时"),
-                    selected = pickedSleep == 0,
-                    titleColor = MaterialTheme.colorScheme.error,
-                    onClick = {
-                        pickedSleep = 0
-                        onSleepTimer(0)
-                        onDismiss()
-                        message(t("已取消睡眠定时"))
+                        shareTrackText(context, track, message)
                     },
                 )
             }
-            MenuDivider()
-
-            // 播放页模式 (iOS NowPlayingModeMenu; same storage as 设置）.
-            MenuRow(
-                title = t("播放页模式"),
-                glyph = PinelyGlyph.Layers,
-                value = settings.nowPlayingMode.displayName,
-                expanded = expanded == PlayerMenuSection.MODE,
-                onClick = { toggleSection(PlayerMenuSection.MODE) },
-            )
-            if (expanded == PlayerMenuSection.MODE) {
-                NowPlayingMode.entries.forEach { mode ->
-                    MenuOptionRow(
-                        title = mode.displayName,
-                        selected = mode == settings.nowPlayingMode,
-                        onClick = {
-                            settings.updateNowPlayingMode(mode)
-                            onDismiss()
-                        },
-                    )
-                }
-            }
-            MenuDivider()
-
-            // 分享 (system share sheet with plain text).
-            MenuRow(
-                title = t("分享"),
-                customIcon = { color -> ShareIcon(color = color) },
-                onClick = {
-                    onDismiss()
-                    shareTrackText(context, track, message)
-                },
+            WinterSnowfall(
+                settings = settings,
+                layer = SnowLayer.SHEET,
+                tiltEnabled = settings.winterSnowfallTilt,
+                modifier = Modifier.matchParentSize(),
             )
         }
     }

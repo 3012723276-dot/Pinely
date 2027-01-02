@@ -1,13 +1,19 @@
 package dev.yuxinqiao.kumone.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -41,18 +47,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -84,6 +87,7 @@ import androidx.compose.ui.unit.Velocity
 import android.content.res.Configuration
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -95,7 +99,6 @@ import dev.yuxinqiao.kumone.core.FfiSearchTrack
 import dev.yuxinqiao.kumone.core.FfiUserProfile
 import dev.yuxinqiao.kumone.data.AccountSlot
 import dev.yuxinqiao.kumone.data.AppSettings
-import dev.yuxinqiao.kumone.data.NowPlayingMode
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.AudioSourceItem
 import dev.yuxinqiao.kumone.data.LocalStore
@@ -114,7 +117,9 @@ import dev.yuxinqiao.kumone.data.PlatformClients
 import dev.yuxinqiao.kumone.data.Playlist
 import dev.yuxinqiao.kumone.data.QrLoginSession
 import dev.yuxinqiao.kumone.data.Track
+import dev.yuxinqiao.kumone.data.compareAppVersions
 import dev.yuxinqiao.kumone.data.userFacingMessage
+import dev.yuxinqiao.kumone.data.netease.NeteaseAccountStore
 import dev.yuxinqiao.kumone.data.netease.NeteaseRoamingMode
 import dev.yuxinqiao.kumone.data.netease.NeteaseToplist
 import dev.yuxinqiao.kumone.data.netease.NeteaseRoamingProvider
@@ -128,7 +133,6 @@ import dev.yuxinqiao.kumone.data.plugins.AudioSourceScheduler
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceStore
 import dev.yuxinqiao.kumone.data.plugins.LambdaGreySource
 import dev.yuxinqiao.kumone.data.plugins.PluginAudioSources
-import dev.yuxinqiao.kumone.data.plugins.PluginCapability
 import dev.yuxinqiao.kumone.data.plugins.PluginManager
 import dev.yuxinqiao.kumone.data.plugins.PluginQuality
 import dev.yuxinqiao.kumone.data.plugins.PluginRuntime
@@ -140,6 +144,7 @@ import dev.yuxinqiao.kumone.data.soda.SodaArtist
 import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
 import dev.yuxinqiao.kumone.data.soda.SodaSearchCategory
 import dev.yuxinqiao.kumone.playback.PlayerEngine
+import dev.yuxinqiao.kumone.ui.pages.AccountAvatar
 import dev.yuxinqiao.kumone.ui.pages.AccountsPage
 import dev.yuxinqiao.kumone.ui.pages.AudioSourcesPage
 import dev.yuxinqiao.kumone.ui.pages.CommentsPage
@@ -158,25 +163,24 @@ import dev.yuxinqiao.kumone.ui.pages.ListeningReportPage
 import dev.yuxinqiao.kumone.ui.pages.LocalMusicPage
 import dev.yuxinqiao.kumone.ui.pages.LocalPlaylistsPage
 import dev.yuxinqiao.kumone.ui.pages.OnboardingPage
-import dev.yuxinqiao.kumone.ui.pages.PlayerInteractionBar
 import dev.yuxinqiao.kumone.ui.pages.PlayerMoreMenu
 import dev.yuxinqiao.kumone.ui.pages.PluginsPage
 import dev.yuxinqiao.kumone.ui.pages.QQBrowsePage
 import dev.yuxinqiao.kumone.ui.pages.RecentPlaysPage
-import dev.yuxinqiao.kumone.ui.pages.SLEEP_TIMER_END_OF_TRACK
 import dev.yuxinqiao.kumone.ui.pages.SettingsPage
 import dev.yuxinqiao.kumone.ui.pages.SodaScenesPage
 import dev.yuxinqiao.kumone.ui.pages.SourceSwitchBanner
-import dev.yuxinqiao.kumone.ui.pages.VinylDisc
 import dev.yuxinqiao.kumone.ui.pages.loadExploreCategories
 import dev.yuxinqiao.kumone.ui.pages.loadExplorePlaylists
-import dev.yuxinqiao.kumone.playback.RepeatMode
+import java.io.File
 import java.util.Calendar
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -347,6 +351,9 @@ private class PinelyEnv(
     val message: (String) -> Unit,
     val openSettings: () -> Unit,
     val openAccounts: () -> Unit,
+    /** 「我的」展开账号行点选切换 (iOS AccountSwitcherHeader.select). */
+    /** 返回是否真切成功，失败时调用方别收起展开行。 */
+    val selectAccount: (AccountSlot) -> Boolean,
     val openSubPage: (SubPage) -> Unit,
     val openComments: (Track) -> Unit,
     val switchSource: (Track, MusicPlatform) -> Unit,
@@ -390,12 +397,24 @@ private fun humanError(fallback: String, error: Throwable?): String {
     return fallback
 }
 
+/**
+ * Real installed versionName (build.gradle.kts kumoneVersion, injected by
+ * the build workflow). About/settings/feedback and the update check must
+ * read this instead of a hardcoded string — the old "0.1.1-Beta1" literal
+ * stayed on screen through Beta11.
+ */
+private fun currentVersionName(context: Context): String =
+    runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "未知"
+
 @Composable
 fun PinelyApp(settings: AppSettings) {
     // In-app language (iOS AppLanguage): follow the persisted choice;
     // t() reads I18n.current, so switching re-localizes in place.
     SideEffect { I18n.sync(settings) }
     val context = LocalContext.current
+    val appVersionName = remember { currentVersionName(context) }
     val repository = remember { NeteaseRepository(context) }
     val store = remember { LocalStore(context) }
     // Process-wide engine: Activity recreation (rotation, dark-mode or
@@ -490,7 +509,6 @@ fun PinelyApp(settings: AppSettings) {
     var sourceBanner by remember { mutableStateOf<String?>(null) }
     var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
     var updateInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var showChangelog by remember { mutableStateOf(false) }
     // rememberSaveable：旋转已由 manifest configChanges 挡住不重建，
     // 但深色模式/字体/进程被杀重建时仍要停在播放页，别被关掉。
     var playerExpanded by rememberSaveable(key = "nav-player") { mutableStateOf(false) }
@@ -509,6 +527,9 @@ fun PinelyApp(settings: AppSettings) {
         mutableStateOf<SubPage?>(null)
     }
     var playerReturnSearch by rememberSaveable(key = "nav-return-search") { mutableStateOf(false) }
+    // 播放页内专辑/歌手浮层横屏封面流：SHEET 雪层照封面流开关门控
+    // 且不受倾斜（与资料库封面流同一规矩），状态由浮层报上来。
+    var playerCoverFlowActive by remember { mutableStateOf(false) }
     fun expandPlayer() {
         playerReturnTab = tab
         playerReturnDetail = detailPlaylist
@@ -519,6 +540,7 @@ fun PinelyApp(settings: AppSettings) {
     }
     fun closePlayer() {
         playerExpanded = false
+        playerCoverFlowActive = false
         tab = playerReturnTab
         detailPlaylist = playerReturnDetail
         trackListRoute = playerReturnRoute
@@ -538,6 +560,17 @@ fun PinelyApp(settings: AppSettings) {
     // 设置里打开的账号/插件/查看音源照 iOS 设置 sheet 锁竖屏；
     // 从我的页直接打开账号是推入页，放行。
     var settingsChildPortraitLock by remember { mutableStateOf(false) }
+    // 平台账号页切网易云只翻两处 active 标记、不换共享 jar，而
+    // repository.syncAccountSlot 见 active id 已一致就跳过换 jar，
+    // 结果界面是新账号、请求还是旧账号。记住上次已知网易云
+    // active id，accountsChanged 时发现变了就在 PinelyApp 这边
+    // 补 switchAccount 真换 jar（见 env.accountsChanged）。
+    var lastKnownNeteaseActiveId by remember {
+        mutableStateOf(
+            store.accountSlots(MusicPlatform.NETEASE)
+                .firstOrNull { it.active }?.id,
+        )
+    }
     // 底栏收起（照 iOS 26 tabBarMinimizeBehavior(.onScrollDown)）：
     // 内容快速上滑（向下滚动）时四 tab 胶囊收成当前 tab 圆钮，
     // 迷你播放条落到同一排中间，搜索圆钮在右（截图形态）；
@@ -760,10 +793,11 @@ fun PinelyApp(settings: AppSettings) {
             RunLog.info("player", "播放：${track.title} - ${track.artists}（${track.platform.displayName}）")
             store.recordRecent(track)
             LibraryData.recent(context).record(track)
-            if (track.durationMs > 0) {
-                LibraryData.stats(context)
-                    .record(track, (track.durationMs / 1000L).toInt().coerceAtLeast(1))
-            }
+            // 本机统计 is NOT recorded here: recording the full track
+            // length at start counted a song skipped after two
+            // seconds as a full listen, inflating total/ranked
+            // seconds. It settles in onTrackFinished below with the
+            // actual seconds listened.
             // Play reporting per original platform (iOS PlaybackReporter).
             scope.launch {
                 runCatching {
@@ -842,11 +876,19 @@ fun PinelyApp(settings: AppSettings) {
             }
         }
         engine.onTrackFinished = { track, seconds, finished ->
+            // 本机统计 settlement: actual seconds listened this
+            // session (pause/buffering excluded by the engine), so a
+            // skip counts only what was heard, never the full track
+            // length. seconds > 0 is guaranteed by settleSession;
+            // a sub-second skip records nothing. Tracks with unknown
+            // duration now count too — actual time needs no length.
+            LibraryData.stats(context).record(track, seconds)
             // Duration+count settlement per original platform.
             // QQ/Soda reporters enqueue to a persistent outbox first,
             // so a failed upload retries on the next play instead of
             // being lost; NetEase weblog is fire-and-forget like iOS
-            // (failures swallowed inside sendWeblog, no retry queue).
+            // (no retry queue; failures are logged inside sendWeblog
+            // and never reach the onFailure below).
             scope.launch {
                 runCatching {
                     when (val c = clients[track.platform]) {
@@ -1053,6 +1095,7 @@ fun PinelyApp(settings: AppSettings) {
                 ),
             )
             store.setActiveAccount(slotId, MusicPlatform.NETEASE)
+            lastKnownNeteaseActiveId = slotId
             accountsVersion += 1
             refreshVersion += 1
             RunLog.info("login", "网易云登录成功")
@@ -1060,10 +1103,29 @@ fun PinelyApp(settings: AppSettings) {
         }
     }
 
+    fun setSubPage(page: SubPage?) {
+        // 设置子页链（账号/插件/查看音源互相跳转）保持锁竖屏；
+        // 一旦离开这条链（回根页/进设置/去其他子页）立刻清标志，
+        // 免得下次从我的页直达同名页还串着上次的锁。设置里打开
+        // 子页时 onSettingsChildOpened 先置 true 再走这里，子页
+        // 之间跳转不清，所以链内一直锁、链外不串。
+        if (page != SubPage.Accounts && page != SubPage.Plugins &&
+            page != SubPage.AudioSources
+        ) {
+            settingsChildPortraitLock = false
+        }
+        subPage = page
+    }
+
+    fun resetBottomBarMinimized() {
+        bottomBarMinimized = false
+        bottomBarScrollAccum = 0f
+    }
+
     fun clearSubPages() {
         detailPlaylist = null
         trackListRoute = null
-        subPage = null
+        setSubPage(null)
         showSearch = false
         commentsTrack = null
     }
@@ -1077,14 +1139,29 @@ fun PinelyApp(settings: AppSettings) {
                     )
                 }
                 .getOrNull()
+            // latestRelease() 只认 android-v 标签（iOS 的 v* 正式版
+            // 不参与比较），这里再用 URL 的 /tag/ 段兜底挡一层。
+            // 版本做语义比较而不是 !=：内部 Beta 包比已发布标签新
+            // 时不许报"更新"降级，正式版同基线仍大于 Beta 照常报。
             val version = latest?.version.orEmpty()
                 .removePrefix("android-v").removePrefix("v")
-            if (version.isNotBlank() && version != "0.1.1-Beta1" &&
-                latest?.version.orEmpty().startsWith("android-v")
+            val isAndroidRelease = latest?.url.orEmpty()
+                .contains("/releases/tag/android-v")
+            if (version.isNotBlank() && isAndroidRelease &&
+                compareAppVersions(version, appVersionName) > 0
             ) {
                 updateInfo = version to (latest?.url ?: "")
             } else if (manual) {
-                showMessage(t("已是最新版本"))
+                // 请求失败别假报已是最新。
+                showMessage(
+                    t(
+                        if (latest == null) {
+                            "检查更新失败，请稍后重试"
+                        } else {
+                            "已是最新版本"
+                        },
+                    ),
+                )
             }
         }
     }
@@ -1094,6 +1171,12 @@ fun PinelyApp(settings: AppSettings) {
         if (settings.autoCheckUpdates && settings.hasSeenOnboarding) {
             checkUpdate(manual = false)
         }
+    }
+    // 切 tab / 进出搜索都复位底栏收起：收起形态没有 tab 可点，
+    // 但漫游入口、搜索圆钮、播放页关闭恢复 tab 都能换页，旧页
+    // 的收起状态和滚动累计不能串到新页。
+    LaunchedEffect(tab, showSearch) {
+        resetBottomBarMinimized()
     }
     LaunchedEffect(sourceBanner) {
         if (sourceBanner != null) {
@@ -1273,6 +1356,7 @@ fun PinelyApp(settings: AppSettings) {
         openTrackList = { route -> trackListRoute = route },
         openRoam = {
             clearSubPages()
+            resetBottomBarMinimized()
             tab = PinelyTab.Roam
         },
         login = { loginVisible = true },
@@ -1283,14 +1367,60 @@ fun PinelyApp(settings: AppSettings) {
             store.accountSlots(MusicPlatform.NETEASE)
                 .filter { it.active }
                 .forEach { store.removeAccountSlot(it.id, it.platform) }
+            lastKnownNeteaseActiveId = null
             accountsVersion += 1
             refreshVersion += 1
             showMessage(t("已退出网易云登录"))
         },
         message = ::showMessage,
-        openSettings = { subPage = SubPage.Settings },
-        openAccounts = { settingsChildPortraitLock = false; subPage = SubPage.Accounts },
-        openSubPage = { page -> subPage = page },
+        openSettings = { setSubPage(SubPage.Settings) },
+        openAccounts = {
+            settingsChildPortraitLock = false
+            setSubPage(SubPage.Accounts)
+        },
+        selectAccount = { slot ->
+            // 三平台切换的真实结果必须看：QQ/网易云返回 Boolean，
+            // 汽水 setActiveAccount 是 Unit 且 id 不存在时静默
+            // no-op，要回读确认。失败就不动 UI active/展示平台，
+            // 免得界面切了、实际登录态还停在旧账号（假成功）。
+            val switched = when (slot.platform) {
+                MusicPlatform.QQ ->
+                    (clients[MusicPlatform.QQ] as? QQPlatformClientImpl)
+                        ?.switchAccount(slot.id) == true
+                MusicPlatform.SODA -> {
+                    val sodaStore = (clients[MusicPlatform.SODA]
+                        as? SodaPlatformClientImpl)?.sessionStore
+                    if (sodaStore == null ||
+                        sodaStore.accounts().none { it.id == slot.id }
+                    ) {
+                        false
+                    } else {
+                        sodaStore.setActiveAccount(slot.id)
+                        sodaStore.activeAccountId() == slot.id
+                    }
+                }
+                MusicPlatform.NETEASE -> repository.switchAccount(slot.id)
+            }
+            if (!switched) {
+                RunLog.warn(
+                    "login",
+                    "账号切换失败：${slot.platform.displayName}" +
+                        "账号没有可用的登录态",
+                )
+                accountsVersion += 1
+                showMessage(t("账号切换失败，请重新登录该账号"))
+            } else {
+                if (slot.platform == MusicPlatform.NETEASE) {
+                    lastKnownNeteaseActiveId = slot.id
+                }
+                store.setActiveAccount(slot.id, slot.platform)
+                store.selectedAccountPlatform = slot.platform
+                accountsVersion += 1
+                refreshVersion += 1
+            }
+            switched
+        },
+        openSubPage = { page -> setSubPage(page) },
         openComments = { track -> commentsTrack = track },
         switchSource = { track, platform ->
             scope.launch {
@@ -1315,7 +1445,50 @@ fun PinelyApp(settings: AppSettings) {
                 }
             }
         },
-        accountsChanged = { accountsVersion += 1 },
+        accountsChanged = {
+            // 平台账号页切网易云只翻 active 标记、不换共享 jar
+            // （见 lastKnownNeteaseActiveId 处注释）。发现网易云
+            // active id 变了就补 switchAccount 真换 jar；换不了
+            // （没存下 jar）就把 UI active 退回上一个并明说，
+            // 不留假成功。删掉 active（变 null）不处理，交给
+            // syncAccountSlot 清 jar；编辑资料/QQ汽水变动时 id
+            // 不变不触发，免得拿旧 jar 覆盖刚刷新的 session。
+            val neteaseActiveId = store.accountSlots(MusicPlatform.NETEASE)
+                .firstOrNull { it.active }?.id
+            if (neteaseActiveId != null &&
+                neteaseActiveId != lastKnownNeteaseActiveId
+            ) {
+                if (repository.switchAccount(neteaseActiveId)) {
+                    lastKnownNeteaseActiveId = neteaseActiveId
+                } else {
+                    val previousId = lastKnownNeteaseActiveId
+                    if (previousId != null &&
+                        store.accountSlots(MusicPlatform.NETEASE)
+                            .any { it.id == previousId }
+                    ) {
+                        store.setActiveAccount(
+                            previousId, MusicPlatform.NETEASE,
+                        )
+                        // 凭据侧 active 已被平台页翻到新 id，一并
+                        // 切回（jar 本来就还是旧账号的）。
+                        if (!repository.switchAccount(previousId)) {
+                            RunLog.warn(
+                                "login",
+                                "账号切换失败后切回旧账号也失败",
+                            )
+                        }
+                    }
+                    RunLog.warn(
+                        "login",
+                        "平台账号页切网易云失败：账号没有可用的登录态",
+                    )
+                    showMessage(t("账号切换失败，请重新登录该账号"))
+                }
+            } else if (neteaseActiveId == null) {
+                lastKnownNeteaseActiveId = null
+            }
+            accountsVersion += 1
+        },
         commonPlatformChanged = { commonVersion += 1 },
         refresh = { refreshVersion += 1 },
     )
@@ -1368,7 +1541,7 @@ fun PinelyApp(settings: AppSettings) {
             playerExpanded -> closePlayer()
             detailPlaylist != null -> detailPlaylist = null
             showSearch -> showSearch = false
-            subPage != null -> subPage = null
+            subPage != null -> setSubPage(null)
             trackListRoute != null -> trackListRoute = null
         }
     }
@@ -1385,6 +1558,19 @@ fun PinelyApp(settings: AppSettings) {
     // 观察不消费——内容上滑累计够阈值或快速上滑甩动收起，
     // 回滑展开。播放页/设置/评论/横屏封面流时底栏本就不显示，
     // 不参与；没歌不收。
+    // 阈值原是写死 px：160px 滚动累计 / 1200px/s 甩动 /
+    // 72px 底栏拖动。改 dp 等价（按 density=3 换算约
+    // 54dp / 400dp/s / 24dp），低密度机不再一滑就收、
+    // 高密度机不再滑半天；界面大小缩放也跟着走。
+    val bottomBarDensity = LocalDensity.current
+    val bottomBarScrollThreshold by rememberUpdatedState(
+        with(bottomBarDensity) { 54.dp.toPx() },
+    )
+    val bottomBarFlingThreshold by rememberUpdatedState(
+        with(bottomBarDensity) { 400.dp.toPx() },
+    )
+    val bottomBarDragThresholdPx =
+        with(bottomBarDensity) { 24.dp.toPx() }
     val bottomBarCanMinimize by rememberUpdatedState(
         currentTrack != null && !playerExpanded && commentsTrack == null &&
             subPage != SubPage.Settings && !libraryCoverFlowActive,
@@ -1404,11 +1590,11 @@ fun PinelyApp(settings: AppSettings) {
                 }
                 bottomBarScrollAccum += dy
                 when {
-                    bottomBarScrollAccum < -160f -> {
+                    bottomBarScrollAccum < -bottomBarScrollThreshold -> {
                         bottomBarMinimized = true
                         bottomBarScrollAccum = 0f
                     }
-                    bottomBarScrollAccum > 160f -> {
+                    bottomBarScrollAccum > bottomBarScrollThreshold -> {
                         bottomBarMinimized = false
                         bottomBarScrollAccum = 0f
                     }
@@ -1420,8 +1606,10 @@ fun PinelyApp(settings: AppSettings) {
                 if (bottomBarCanMinimize) {
                     // 快速上滑甩动立刻收，快速下滑立刻展开。
                     when {
-                        available.y < -1_200f -> bottomBarMinimized = true
-                        available.y > 1_200f -> bottomBarMinimized = false
+                        available.y < -bottomBarFlingThreshold ->
+                            bottomBarMinimized = true
+                        available.y > bottomBarFlingThreshold ->
+                            bottomBarMinimized = false
                     }
                     bottomBarScrollAccum = 0f
                 }
@@ -1453,7 +1641,7 @@ fun PinelyApp(settings: AppSettings) {
                 subPage != null -> SubPageContent(
                     env = env,
                     page = subPage!!,
-                    onBack = { subPage = null },
+                    onBack = { setSubPage(null) },
                     onCheckUpdate = { checkUpdate(manual = true) },
                     onLibraryCoverFlowActiveChanged = {
                         libraryCoverFlowActive = it
@@ -1531,14 +1719,16 @@ fun PinelyApp(settings: AppSettings) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .pointerInput(Unit) {
+                            .pointerInput(bottomBarDragThresholdPx) {
                                 detectVerticalDragGestures(
                                     onDragStart = { dragTotal = 0f },
                                     onVerticalDrag = { _, dragAmount ->
                                         dragTotal += dragAmount
                                     },
                                     onDragEnd = {
-                                        if (dragTotal > 72f) {
+                                        if (dragTotal >
+                                            bottomBarDragThresholdPx
+                                        ) {
                                             bottomBarMinimized = false
                                         }
                                     },
@@ -1565,6 +1755,7 @@ fun PinelyApp(settings: AppSettings) {
                             size = 54.dp,
                             onClick = {
                                 clearSubPages()
+                                resetBottomBarMinimized()
                                 showSearch = true
                             },
                         )
@@ -1592,12 +1783,18 @@ fun PinelyApp(settings: AppSettings) {
                             PinelyTabBar(
                                 selected = if (showSearch) null else tab,
                                 onSelect = { selected ->
+                                    if (selected != tab) {
+                                        resetBottomBarMinimized()
+                                    }
                                     tab = selected
                                     clearSubPages()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .pointerInput(currentTrack != null) {
+                                    .pointerInput(
+                                        currentTrack != null,
+                                        bottomBarDragThresholdPx,
+                                    ) {
                                         if (currentTrack == null) {
                                             return@pointerInput
                                         }
@@ -1607,7 +1804,9 @@ fun PinelyApp(settings: AppSettings) {
                                                 tabDragTotal += dragAmount
                                             },
                                             onDragEnd = {
-                                                if (tabDragTotal < -72f) {
+                                                if (tabDragTotal <
+                                                    -bottomBarDragThresholdPx
+                                                ) {
                                                     bottomBarMinimized = true
                                                 }
                                             },
@@ -1619,6 +1818,7 @@ fun PinelyApp(settings: AppSettings) {
                                 active = showSearch,
                                 onClick = {
                                     clearSubPages()
+                                    resetBottomBarMinimized()
                                     showSearch = true
                                 },
                             )
@@ -1644,8 +1844,9 @@ fun PinelyApp(settings: AppSettings) {
                     !libraryCoverFlowActive,
                 paused = playerExpanded || commentsTrack != null ||
                     loginVisible || showOnboarding ||
-                    updateInfo != null || showChangelog,
+                    updateInfo != null,
                 modifier = Modifier.fillMaxSize(),
+                coverFlow = libraryCoverFlowActive,
             )
         }
 
@@ -1657,17 +1858,24 @@ fun PinelyApp(settings: AppSettings) {
                 .background(MaterialTheme.colorScheme.background)
                 .pointerInput(Unit) { detectTapGestures { } },
           ) {
-            FullPlayerScreen(
-                env = env,
-                track = currentTrack,
-                lyrics = if (lyricsKey == currentTrack.key) lyrics else emptyList(),
-                lyricsLoading = lyricsLoading && lyricsKey == currentTrack.key,
-                sourceBanner = sourceBanner,
-                onClose = { closePlayer() },
-                onSleepTimer = { minutes ->
-                    sleepMinutes = minutes
-                },
-            )
+            CompositionLocalProvider(
+                LocalSnowLayer provides SnowLayer.SHEET,
+            ) {
+                FullPlayerScreen(
+                    env = env,
+                    track = currentTrack,
+                    lyrics = if (lyricsKey == currentTrack.key) lyrics else emptyList(),
+                    lyricsLoading = lyricsLoading && lyricsKey == currentTrack.key,
+                    sourceBanner = sourceBanner,
+                    onClose = { closePlayer() },
+                    onSleepTimer = { minutes ->
+                        sleepMinutes = minutes
+                    },
+                    onCoverFlowActiveChanged = {
+                        playerCoverFlowActive = it
+                    },
+                )
+            }
             // 播放页下雪 (iOS nowPlayingPresentation sheetSnowfall):
             // own layer over the player, main layer paused beneath.
             WinterSnowfall(
@@ -1676,6 +1884,8 @@ fun PinelyApp(settings: AppSettings) {
                 tiltEnabled = settings.winterSnowfallTilt,
                 paused = commentsTrack != null,
                 modifier = Modifier.fillMaxSize(),
+                // 专辑/歌手浮层横屏封面流时照封面流开关门控、不受倾斜。
+                coverFlow = playerCoverFlowActive,
             )
           }
         }
@@ -1692,12 +1902,16 @@ fun PinelyApp(settings: AppSettings) {
                     .navigationBarsPadding()
                     .pointerInput(Unit) { detectTapGestures { } },
             ) {
-                CommentsPage(
-                    track = comments,
-                    clients = clients,
-                    onBack = { commentsTrack = null },
-                    message = ::showMessage,
-                )
+                CompositionLocalProvider(
+                    LocalSnowLayer provides SnowLayer.SHEET,
+                ) {
+                    CommentsPage(
+                        track = comments,
+                        clients = clients,
+                        onBack = { commentsTrack = null },
+                        message = ::showMessage,
+                    )
+                }
                 WinterSnowfall(
                     settings = settings,
                     layer = SnowLayer.SHEET,
@@ -1708,23 +1922,11 @@ fun PinelyApp(settings: AppSettings) {
         }
 
         updateInfo?.let { (version, url) ->
-            AlertDialog(
+            SnowfallAlertDialog(
+                settings = settings,
                 onDismissRequest = { updateInfo = null },
                 title = { Text(t("发现新版本 %@", version)) },
-                text = {
-                    Column {
-                        Text(t("下载 APK 安装更新，登录状态与设置保留。"))
-                        TextButton(onClick = {
-                            updateInfo = null
-                            showChangelog = true
-                        }) {
-                            Text(
-                                t("查看更新日志"),
-                                color = PinelyColors.SpecifiedBlue,
-                            )
-                        }
-                    }
-                },
+                text = { Text(t("下载 APK 安装更新，登录状态与设置保留。")) },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -1746,26 +1948,6 @@ fun PinelyApp(settings: AppSettings) {
                     TextButton(onClick = { updateInfo = null }) { Text(t("以后再说")) }
                 },
             )
-        }
-
-        if (showChangelog) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-            ) {
-                dev.yuxinqiao.kumone.ui.pages.ChangelogPage(
-                    onBack = { showChangelog = false },
-                )
-                WinterSnowfall(
-                    settings = settings,
-                    layer = SnowLayer.SHEET,
-                    tiltEnabled = settings.winterSnowfallTilt,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
         }
 
         banner?.let { text ->
@@ -1801,8 +1983,12 @@ fun PinelyApp(settings: AppSettings) {
                     .statusBarsPadding()
                     .navigationBarsPadding(),
             ) {
-                OnboardingPage(settings = settings) {
-                    showOnboarding = false
+                CompositionLocalProvider(
+                    LocalSnowLayer provides SnowLayer.SHEET,
+                ) {
+                    OnboardingPage(settings = settings) {
+                        showOnboarding = false
+                    }
                 }
                 WinterSnowfall(
                     settings = settings,
@@ -1882,6 +2068,8 @@ private fun GroupedCard(content: @Composable () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
+            // 冬季积雪：分组卡顶边接雪（照 PageKit.PageCard）。
+            .snowLandingSurface(fullWidthCard = true)
             .shadow(elevation = 2.dp, shape = RoundedCornerShape(16.dp), clip = false)
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface),
@@ -2014,6 +2202,7 @@ private fun CompactShelfCard(
 ) {
     Column(
         modifier = modifier
+            .snowLandingSurface()
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick)
@@ -2720,7 +2909,7 @@ private fun RoamScreen(env: PinelyEnv) {
                                 size = 14.dp,
                             )
                         }
-                        DropdownMenu(
+                        SnowfallDropdownMenu(
                             expanded = modeMenuOpen,
                             onDismissRequest = { modeMenuOpen = false },
                         ) {
@@ -2766,7 +2955,7 @@ private fun RoamScreen(env: PinelyEnv) {
                                 size = 15.dp,
                             )
                         }
-                        DropdownMenu(
+                        SnowfallDropdownMenu(
                             expanded = platformMenuOpen,
                             onDismissRequest = { platformMenuOpen = false },
                         ) {
@@ -4198,78 +4387,124 @@ private fun SearchScreen(env: PinelyEnv, onBack: () -> Unit, onCoverFlowActiveCh
 // 我的
 // ---------------------------------------------------------------------------
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MineScreen(
     env: PinelyEnv,
     onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
-    val activeSlot = env.accountSlots.firstOrNull {
+    // iOS AccountSwitcherHeader: display account is the persisted
+    // selected platform's active account, falling back to the common
+    // platform, then any active account. Expanded rows list every
+    // signed-in account in NetEase / QQ / Soda order.
+    val allAccountSlots = remember(env.accountSlots) {
+        env.accountSlots.sortedBy { it.platform.ordinal }
+    }
+    val activeSlot = env.store.selectedAccountPlatform?.let { selected ->
+        allAccountSlots.firstOrNull { it.platform == selected && it.active }
+    } ?: allAccountSlots.firstOrNull {
         it.platform == env.commonPlatform && it.active
-    } ?: env.accountSlots.firstOrNull { it.active }
+    } ?: allAccountSlots.firstOrNull { it.active }
+    var accountsExpanded by remember { mutableStateOf(false) }
+    // 展开账号行长按编辑（头像+昵称，只存本机，三平台都行，
+    // 与平台账号页长按同一套保存逻辑）。
+    var editingSlot by remember { mutableStateOf<AccountSlot?>(null) }
     val favoritesCount = env.favoriteKeys.size
     val recent = remember(env.currentKey) { env.store.recentPlays() }
     val nickname = activeSlot?.displayName ?: env.profile?.nickname
     val avatarUrl = activeSlot?.customAvatarUri ?: activeSlot?.avatarUrl ?: env.profile?.avatarUrl
-    // Membership badge for the displayed account (iOS: badge follows the
-    // header account, gated by 设置 → 显示会员标识）. Level comes from the
-    // platform (NetEase vip/info redVipLevel, QQ vip_login_base, Soda
-    // profile); profile vipType alone only proves 黑胶VIP/SVIP, no level).
-    var membership by remember(activeSlot?.platform, activeSlot?.id, env.profile?.userId) {
-        mutableStateOf<MembershipBadgeInfo?>(
-            when (activeSlot?.platform) {
-                MusicPlatform.QQ -> (env.clients[MusicPlatform.QQ] as? QQPlatformClientImpl)
-                    ?.membership()?.let { qq ->
-                        MembershipBadgeInfo(
-                            when (qq.kind) {
-                                QQMembership.SVIP -> MembershipKind.QQ_SVIP
-                                QQMembership.LUXURY_GREEN_DIAMOND ->
-                                    MembershipKind.QQ_LUXURY_GREEN_DIAMOND
-                                QQMembership.GREEN_DIAMOND -> MembershipKind.QQ_GREEN_DIAMOND
-                            },
-                            qq.level,
-                        )
+    // Membership badges keyed "PLATFORM:id" for the header and every
+    // expanded row (iOS: badge follows each account, gated by
+    // 设置 → 显示会员标识）. Only each platform's *active* account can
+    // be queried (NetEase vip/info, QQ vip_login_base, Soda profile);
+    // a non-active same-platform account shows no badge rather than a
+    // fabricated level.
+    fun badgeKey(slot: AccountSlot) = "${slot.platform.name}:${slot.id}"
+    var memberships by remember(env.accountSlots, env.profile?.userId) {
+        mutableStateOf<Map<String, MembershipBadgeInfo>>(
+            buildMap {
+                allAccountSlots.filter { it.active }.forEach { slot ->
+                    val badge = when (slot.platform) {
+                        MusicPlatform.QQ ->
+                            (env.clients[MusicPlatform.QQ] as? QQPlatformClientImpl)
+                                ?.membership()?.let { qq ->
+                                    MembershipBadgeInfo(
+                                        when (qq.kind) {
+                                            QQMembership.SVIP ->
+                                                MembershipKind.QQ_SVIP
+                                            QQMembership.LUXURY_GREEN_DIAMOND ->
+                                                MembershipKind.QQ_LUXURY_GREEN_DIAMOND
+                                            QQMembership.GREEN_DIAMOND ->
+                                                MembershipKind.QQ_GREEN_DIAMOND
+                                        },
+                                        qq.level,
+                                    )
+                                }
+                        MusicPlatform.SODA -> null
+                        MusicPlatform.NETEASE ->
+                            if (env.profile?.userId?.toString() == slot.id) {
+                                MembershipBadgeInfo.netease(
+                                    env.profile?.vipType ?: 0L,
+                                )
+                            } else {
+                                null
+                            }
                     }
-                MusicPlatform.SODA -> null
-                else -> MembershipBadgeInfo.netease(env.profile?.vipType ?: 0L)
+                    if (badge != null) put(badgeKey(slot), badge)
+                }
             },
         )
     }
-    LaunchedEffect(activeSlot?.platform, activeSlot?.id, env.profile?.userId) {
-        when (activeSlot?.platform) {
-            MusicPlatform.QQ -> {
-                val qq = env.clients[MusicPlatform.QQ] as? QQPlatformClientImpl
-                if (membership == null && qq != null) {
-                    runCatching { qq.refreshProfile() }.getOrNull()?.membership?.let { info ->
-                        membership = MembershipBadgeInfo(
-                            when (info.kind) {
-                                QQMembership.SVIP -> MembershipKind.QQ_SVIP
-                                QQMembership.LUXURY_GREEN_DIAMOND ->
-                                    MembershipKind.QQ_LUXURY_GREEN_DIAMOND
-                                QQMembership.GREEN_DIAMOND -> MembershipKind.QQ_GREEN_DIAMOND
-                            },
-                            info.level,
-                        )
+    LaunchedEffect(env.accountSlots, env.profile?.userId) {
+        val fetched = memberships.toMutableMap()
+        allAccountSlots.filter { it.active }.forEach { slot ->
+            val key = badgeKey(slot)
+            when (slot.platform) {
+                MusicPlatform.QQ -> {
+                    if (key !in fetched) {
+                        val qq = env.clients[MusicPlatform.QQ]
+                            as? QQPlatformClientImpl
+                        runCatching { qq?.refreshProfile() }
+                            .getOrNull()?.membership?.let { info ->
+                                fetched[key] = MembershipBadgeInfo(
+                                    when (info.kind) {
+                                        QQMembership.SVIP ->
+                                            MembershipKind.QQ_SVIP
+                                        QQMembership.LUXURY_GREEN_DIAMOND ->
+                                            MembershipKind.QQ_LUXURY_GREEN_DIAMOND
+                                        QQMembership.GREEN_DIAMOND ->
+                                            MembershipKind.QQ_GREEN_DIAMOND
+                                    },
+                                    info.level,
+                                )
+                            }
                     }
                 }
-            }
-            MusicPlatform.SODA -> {
-                val soda = env.clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
-                runCatching { soda?.accountProfile() }.getOrNull()?.let { profile ->
-                    if (profile.isVip || (profile.vipLevel ?: 0) > 0) {
-                        membership = MembershipBadgeInfo(
-                            MembershipKind.SODA_VIP, profile.vipLevel,
-                        )
-                    }
+                MusicPlatform.SODA -> {
+                    val soda = env.clients[MusicPlatform.SODA]
+                        as? SodaPlatformClientImpl
+                    runCatching { soda?.accountProfile() }
+                        .getOrNull()?.let { profile ->
+                            if (profile.isVip ||
+                                (profile.vipLevel ?: 0) > 0
+                            ) {
+                                fetched[key] = MembershipBadgeInfo(
+                                    MembershipKind.SODA_VIP,
+                                    profile.vipLevel,
+                                )
+                            }
+                        }
                 }
-            }
-            else -> {
-                // NetEase (or no slot but a NetEase profile): level from
-                // vip/info; keep the vipType fallback when it has no answer.
-                if (env.profile != null) {
-                    env.repository.vipMembership()?.let { membership = it }
+                MusicPlatform.NETEASE -> {
+                    if (env.profile?.userId?.toString() == slot.id) {
+                        env.repository.vipMembership()?.let {
+                            fetched[key] = it
+                        }
+                    }
                 }
             }
         }
+        if (fetched != memberships) memberships = fetched
     }
     // 我的歌单 (bottom section): local playlists always first, then
     // every signed-in account's playlists across all three platforms
@@ -4351,6 +4586,61 @@ private fun MineScreen(
     }
     SideEffect { onCoverFlowActiveChanged(false) }
 
+    editingSlot?.let { slot ->
+        MineAccountEditDialog(
+            slot = slot,
+            onDismiss = { editingSlot = null },
+            onSave = { nickname, avatarPath, clearAvatar ->
+                // 本机编辑同时写凭据侧 store 和 UI slot 列表，
+                // 与平台账号页长按编辑完全一致，免得两边漂移。
+                val customAvatarUri =
+                    if (clearAvatar) null
+                    else avatarPath ?: slot.customAvatarUri
+                when (slot.platform) {
+                    MusicPlatform.QQ ->
+                        (env.clients[MusicPlatform.QQ]
+                            as? QQPlatformClientImpl)
+                            ?.setCustomProfile(
+                                slot.id, nickname, customAvatarUri,
+                            )
+                    MusicPlatform.SODA ->
+                        (env.clients[MusicPlatform.SODA]
+                            as? SodaPlatformClientImpl)
+                            ?.sessionStore?.setCustomProfile(
+                                slot.id, nickname, customAvatarUri,
+                            )
+                    MusicPlatform.NETEASE ->
+                        NeteaseAccountStore(mineContext)
+                            .setCustomProfile(
+                                slot.id, nickname, customAvatarUri,
+                            )
+                }
+                if (clearAvatar) {
+                    // editAccountProfile 清不掉头像（null=保留），
+                    // 直接 upsert。
+                    val current = env.store.accountSlots(slot.platform)
+                        .firstOrNull { it.id == slot.id } ?: slot
+                    env.store.upsertAccountSlot(
+                        current.copy(
+                            customNickname = nickname,
+                            customAvatarUri = null,
+                        ),
+                    )
+                } else {
+                    env.store.editAccountProfile(
+                        id = slot.id,
+                        platform = slot.platform,
+                        nickname = nickname,
+                        avatarUri = avatarPath,
+                    )
+                }
+                editingSlot = null
+                env.accountsChanged()
+            },
+            message = env.message,
+        )
+    }
+
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item {
             // 设置齿轮必须在右上角（截图位置），在大标题上方。
@@ -4385,64 +4675,218 @@ private fun MineScreen(
         }
         item {
             Spacer(Modifier.height(10.dp))
-            // 账号大卡：圆头像 + 昵称 + SVIP 金徽章 + 下拉箭头。
+            // 账号大卡 (iOS AccountSwitcherHeader): 点卡展开全部
+            // 已登录账号 (头像+昵称+徽章+右侧平台名), 点行切换并
+            // 收起, 末行蓝色「添加账号」进平台账号页; 再点卡头
+            // 收起, 箭头在昵称/徽章后旋转。未登录保持登录入口。
             GroupedCard {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = env.openAccounts)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.animateContentSize(
+                        animationSpec = tween(250),
+                    ),
                 ) {
-                    AvatarImage(url = avatarUrl, size = 44.dp)
-                    Spacer(Modifier.width(10.dp))
-                    if (nickname != null) {
-                      Row(
-                        modifier = Modifier.weight(1f),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (nickname != null &&
+                                    allAccountSlots.isNotEmpty()
+                                ) {
+                                    accountsExpanded = !accountsExpanded
+                                } else {
+                                    env.openAccounts()
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                      ) {
-                        Text(
-                            text = nickname,
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        val badge = membership
-                        if (badge != null && env.settings.showMembershipBadge) {
-                            Spacer(Modifier.width(6.dp))
-                            MembershipBadge(info = badge)
+                    ) {
+                        if (activeSlot != null) {
+                            AccountAvatar(slot = activeSlot, sizeDp = 52)
+                        } else {
+                            AvatarImage(url = avatarUrl, size = 52.dp)
                         }
-                      }
-                        Spacer(Modifier.width(8.dp))
-                        PinelyIcon(
-                            glyph = PinelyGlyph.ChevronDown,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            size = 15.dp,
-                        )
-                    } else {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Spacer(Modifier.width(14.dp))
+                        if (nickname != null) {
                             Text(
-                                text = t("未登录"),
-                                fontSize = 15.5.sp,
+                                text = nickname,
+                                fontSize = 17.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = t("网易云 / QQ音乐 / 汽水音乐扫码登录"),
-                                style = MaterialTheme.typography.bodySmall,
+                            val badge = activeSlot?.let {
+                                memberships[badgeKey(it)]
+                            }
+                            if (badge != null &&
+                                env.settings.showMembershipBadge
+                            ) {
+                                Spacer(Modifier.width(6.dp))
+                                MembershipBadge(info = badge)
+                            }
+                            if (allAccountSlots.isNotEmpty()) {
+                                Spacer(Modifier.width(6.dp))
+                                PinelyIcon(
+                                    glyph = PinelyGlyph.ChevronDown,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    size = 14.dp,
+                                    modifier = Modifier.rotate(
+                                        if (accountsExpanded) 180f else 0f,
+                                    ),
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                        } else {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = t("登录音乐账号"),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = t(
+                                        "网易云 / QQ音乐 / 汽水音乐扫码登录",
+                                    ),
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    if (accountsExpanded && nickname != null) {
+                        allAccountSlots.forEach { slot ->
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 80.dp),
+                                thickness = 0.5.dp,
                                 color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
+                                    .outlineVariant,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(
+                                        onClick = {
+                                            // 切失败不收起，留在
+                                            // 展开行能马上重选。
+                                            if (env.selectAccount(slot)) {
+                                                accountsExpanded = false
+                                            }
+                                        },
+                                        onLongClick = {
+                                            editingSlot = slot
+                                        },
+                                    )
+                                    .padding(
+                                        horizontal = 14.dp,
+                                        vertical = 8.dp,
+                                    ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                            ) {
+                                AccountAvatar(slot = slot, sizeDp = 40)
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    text = slot.displayName,
+                                    fontSize = 15.5.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(
+                                        1f, fill = false,
+                                    ),
+                                )
+                                val badge = memberships[badgeKey(slot)]
+                                if (badge != null &&
+                                    env.settings.showMembershipBadge
+                                ) {
+                                    Spacer(Modifier.width(6.dp))
+                                    MembershipBadge(info = badge)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Spacer(Modifier.width(8.dp))
+                                // 当前标记照平台账号页口径：
+                                // slot.active = 该平台当前账号。
+                                // 黑白随深浅，不占蓝色例外。
+                                if (slot.active) {
+                                    PinelyIcon(
+                                        glyph = PinelyGlyph.Check,
+                                        color = MaterialTheme
+                                            .colorScheme.onSurface,
+                                        size = 15.dp,
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = t("当前"),
+                                        fontSize = 13.sp,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text(
+                                    text = t(slot.platform.displayName),
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 66.dp),
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme
+                                .outlineVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = env.openAccounts)
+                                .padding(
+                                    horizontal = 14.dp, vertical = 10.dp,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(40.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            PinelyColors.SpecifiedBlue,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    PinelyIcon(
+                                        glyph = PinelyGlyph.Plus,
+                                        color = Color.White,
+                                        size = 15.dp,
+                                        cutout = PinelyColors
+                                            .SpecifiedBlue,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = t("添加账号"),
+                                fontSize = 15.5.sp,
+                                color = PinelyColors.SpecifiedBlue,
                             )
                         }
-                        PinelyIcon(
-                            glyph = PinelyGlyph.ChevronRight,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                            size = 15.dp,
-                        )
                     }
                 }
             }
@@ -4740,6 +5184,150 @@ private fun TrackListScreen(env: PinelyEnv, route: TrackListRoute, onBack: () ->
             }
         }
     }
+}
+
+/**
+ * 「我的」展开账号行长按编辑：头像+昵称只存本机。平台账号页的
+ * AccountProfileEditDialog 是 private 拿不到，这里照同一形状
+ * 在 PinelyApp 内补一份，保存口径与那边一致（见调用处）。
+ */
+@Composable
+private fun MineAccountEditDialog(
+    slot: AccountSlot,
+    onDismiss: () -> Unit,
+    onSave: (nickname: String?, avatarPath: String?, clearAvatar: Boolean) -> Unit,
+    message: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var nickname by remember(slot.id, slot.platform) {
+        mutableStateOf(slot.customNickname ?: slot.nickname)
+    }
+    var pickedAvatarPath by remember(slot.id, slot.platform) {
+        mutableStateOf<String?>(null)
+    }
+    var clearAvatar by remember(slot.id, slot.platform) {
+        mutableStateOf(false)
+    }
+
+    val picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val path = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.filesDir, "account-avatars")
+                        .apply { mkdirs() }
+                    val target = File(
+                        dir,
+                        "${slot.platform.name}-${slot.id}-" +
+                            "${System.currentTimeMillis()}.img",
+                    )
+                    context.contentResolver.openInputStream(uri)?.use {
+                        input ->
+                        target.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: error("unreadable")
+                    // Validate it decodes before keeping it.
+                    if (BitmapFactory.decodeFile(
+                            target.absolutePath,
+                        ) == null
+                    ) {
+                        target.delete()
+                        error("undecodable")
+                    }
+                    target.absolutePath
+                }.getOrNull()
+            }
+            if (path == null) {
+                message(t("这张图片读不了，换一张试试"))
+            } else {
+                pickedAvatarPath = path
+                clearAvatar = false
+            }
+        }
+    }
+
+    val previewSlot = slot.copy(
+        customAvatarUri = when {
+            clearAvatar -> null
+            pickedAvatarPath != null -> pickedAvatarPath
+            else -> slot.customAvatarUri
+        },
+    )
+
+    SnowfallAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(t("编辑资料")) },
+        text = {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { picker.launch("image/*") }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AccountAvatar(slot = previewSlot, sizeDp = 38)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = t("更换头像"),
+                        fontSize = 15.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                if (slot.customAvatarUri != null && !clearAvatar) {
+                    TextButton(
+                        onClick = {
+                            clearAvatar = true
+                            pickedAvatarPath = null
+                        },
+                    ) {
+                        Text(
+                            t("恢复默认头像"),
+                            color = PinelyColors.FavoriteRed,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = nickname,
+                    onValueChange = { nickname = it },
+                    singleLine = true,
+                    label = { Text(t("昵称")) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = t(
+                        "只在本机保存和显示，不会上传到平台；" +
+                            "「我的」里的账号同步更新。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(
+                        nickname.trim().takeIf {
+                            it.isNotBlank() && it != slot.nickname
+                        },
+                        pickedAvatarPath,
+                        clearAvatar,
+                    )
+                },
+            ) { Text(t("保存")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(t("取消")) }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5113,12 +5701,14 @@ private fun SubPageContent(
     onDownloadTasksSelectedChanged: (Boolean) -> Unit = {},
     onSettingsChildOpened: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val appVersionName = remember { currentVersionName(context) }
     when (page) {
         SubPage.Settings -> SettingsPage(
             settings = env.settings,
             store = env.store,
             pluginManager = env.pluginManager,
-            versionName = "0.1.1-Beta1",
+            versionName = appVersionName,
             onBack = onBack,
             onOpenAccounts = { onSettingsChildOpened(); env.openSubPage(SubPage.Accounts) },
             onOpenPlugins = { onSettingsChildOpened(); env.openSubPage(SubPage.Plugins) },
@@ -5515,6 +6105,7 @@ private fun SearchRoundButton(
     Box(
         modifier = Modifier
             .size(size)
+            .snowLandingSurface()
             .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(
@@ -5554,6 +6145,7 @@ private fun SelectedTabRoundButton(
     Box(
         modifier = Modifier
             .size(54.dp)
+            .snowLandingSurface()
             .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))
@@ -5651,6 +6243,7 @@ private fun FullPlayerScreen(
     sourceBanner: String?,
     onClose: () -> Unit,
     onSleepTimer: (Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val engine = env.engine
     val context = LocalContext.current
@@ -5683,6 +6276,7 @@ private fun FullPlayerScreen(
                 env.openRoam()
             },
             queueToggleSignal = queueToggleSignal,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
             onVolume = {
                 val audio = context.getSystemService(
                     android.content.Context.AUDIO_SERVICE,

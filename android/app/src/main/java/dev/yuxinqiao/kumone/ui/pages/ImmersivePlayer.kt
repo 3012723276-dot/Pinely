@@ -52,6 +52,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -208,6 +209,9 @@ fun ImmersivePlayerScreen(
     resolvingSourceName: String? = null,
     lyricsLoading: Boolean = false,
     queueToggleSignal: Int = 0,
+    // 专辑/歌手浮层横屏封面流是否在屏：协调者据此门控播放页雪层
+    // （封面流开关 + 不受倾斜），与资料库封面流同一规矩。
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val mode = settings.nowPlayingMode
     // iOS: onAppear / mode 变化时 showLyrics = (mode == .immersive)，队列关闭；
@@ -230,6 +234,15 @@ fun ImmersivePlayerScreen(
     var artistData by remember { mutableStateOf<ArtistPageData?>(null) }
     var artistLoading by remember { mutableStateOf(false) }
     var artistError by remember { mutableStateOf<String?>(null) }
+    // 两浮层封面流状态分开记、聚合上报：一层关掉不能把另一层
+    // 还开着的封面流误报成已退出。
+    var albumCoverFlowActive by remember { mutableStateOf(false) }
+    var artistCoverFlowActive by remember { mutableStateOf(false) }
+    SideEffect {
+        onCoverFlowActiveChanged(
+            albumCoverFlowActive || artistCoverFlowActive,
+        )
+    }
     var prompt by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -549,6 +562,9 @@ fun ImmersivePlayerScreen(
                 currentKey = track.key,
                 onClose = { showAlbum = false },
                 onPlayTrack = ::playOverlayTracks,
+                onCoverFlowActiveChanged = {
+                    albumCoverFlowActive = it
+                },
             )
         }
 
@@ -562,6 +578,9 @@ fun ImmersivePlayerScreen(
                 currentKey = track.key,
                 onClose = { artistTarget = null },
                 onPlayTrack = ::playOverlayTracks,
+                onCoverFlowActiveChanged = {
+                    artistCoverFlowActive = it
+                },
             )
         }
     }
@@ -3172,6 +3191,7 @@ private fun AlbumOverlay(
     currentKey: String,
     onClose: () -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     // 专辑内搜索（iOS AlbumDetailView 在专辑内查找）：原文 +
     // 拼音首字母 + 全拼；搜索开着时不进横屏封面流（iOS 同），
@@ -3199,6 +3219,7 @@ private fun AlbumOverlay(
     // 专辑里横屏封面流（播放页本就无底栏/迷你条）。
     if (data != null && !showSearch && LandscapeTrackCoverFlow(
             data.name, data.tracks, onPlayTrack, onClose,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     ) return
     Column(
@@ -3777,10 +3798,12 @@ private fun ArtistOverlay(
     currentKey: String,
     onClose: () -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
+    onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     // 歌手里横屏封面流（iOS 歌手主页横屏同；播放页本就无底栏）。
     if (data != null && LandscapeTrackCoverFlow(
             data.name, data.tracks, onPlayTrack, onClose,
+            onCoverFlowActiveChanged = onCoverFlowActiveChanged,
         )
     ) return
     Column(

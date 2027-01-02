@@ -35,8 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -82,7 +80,11 @@ import dev.yuxinqiao.kumone.ui.I18n
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.t
 import dev.yuxinqiao.kumone.ui.PinelyIcon
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
+import dev.yuxinqiao.kumone.ui.SnowfallDropdownMenu
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -100,7 +102,7 @@ import kotlinx.coroutines.withContext
  * [AppSettings]; the coordinator consumes them in the main UI.
  */
 
-private enum class SettingsSubPage { MAIN, STORAGE, ABOUT, RUN_LOG, CHANGELOG, ONBOARDING, BUG_REPORT, SUPPORT }
+private enum class SettingsSubPage { MAIN, STORAGE, ABOUT, RUN_LOG, ONBOARDING, BUG_REPORT, SUPPORT }
 
 @Composable
 fun SettingsPage(
@@ -145,9 +147,6 @@ fun SettingsPage(
             onOpenRunLog = { subPage = SettingsSubPage.RUN_LOG },
             message = message,
         )
-        SettingsSubPage.CHANGELOG -> ChangelogPage(
-            onBack = { subPage = SettingsSubPage.MAIN },
-        )
         SettingsSubPage.RUN_LOG -> RunLogPage(
             onBack = { subPage = SettingsSubPage.MAIN },
             message = message,
@@ -162,6 +161,7 @@ fun SettingsPage(
             message = message,
         )
         SettingsSubPage.SUPPORT -> SupportAuthorPage(
+            settings = settings,
             versionName = versionName,
             onBack = { subPage = SettingsSubPage.MAIN },
             message = message,
@@ -206,7 +206,7 @@ private fun <T> OptionRow(
             showDivider = showDivider,
             onClick = { expanded = true },
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        SnowfallDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { (value, label) ->
                 DropdownMenuItem(
                     text = {
@@ -271,17 +271,37 @@ private fun systemDefaultLanguage(): AppLanguage {
 // Main settings list (iOS SettingsView order)
 // ---------------------------------------------------------------------------
 
+/** Read at most [limit] bytes; null as soon as the stream passes it
+ *  (feedback attachments were readBytes() unbounded, up to six). */
+private fun InputStream.readBytesLimited(limit: Int): ByteArray? {
+    val out = ByteArrayOutputStream(minOf(limit, 64 * 1024))
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > limit) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
 /**
  * iOS PercentSliderRow (SettingsView): title + percent value on one
  * line (long-press either to edit the number in a dialog, clamped to
- * the range), slider 50%–200% in 1% steps, range ends underneath.
- * Used by all four winter snowfall sliders, same as iOS.
+ * the range), slider in 1% steps, range ends underneath. Used by
+ * all four winter snowfall sliders (50%–200%) and 背景色强度
+ * (50%–150%), same as iOS.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SnowfallPercentSliderRow(
+private fun PercentSliderRow(
+    settings: AppSettings,
     title: String,
     value: Float,
+    minPercent: Int,
+    maxPercent: Int,
     onValueChange: (Float) -> Unit,
 ) {
     var editing by remember { mutableStateOf(false) }
@@ -319,9 +339,10 @@ private fun SnowfallPercentSliderRow(
         Slider(
             value = value,
             onValueChange = { onValueChange(it) },
-            valueRange = AppSettings.SNOWFALL_MIN..AppSettings.SNOWFALL_MAX,
-            // 50%–200% in 1% steps (149 intermediate ticks, iOS step 0.01).
-            steps = 149,
+            valueRange = (minPercent / 100f)..(maxPercent / 100f),
+            // 1% steps (iOS step 0.01): 149 ticks for 50%–200%,
+            // 99 for 50%–150%.
+            steps = maxPercent - minPercent - 1,
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.onSurface,
                 activeTrackColor = MaterialTheme.colorScheme.onSurface,
@@ -330,14 +351,14 @@ private fun SnowfallPercentSliderRow(
         )
         Row {
             Text(
-                text = "50%",
+                text = "$minPercent%",
                 style = MaterialTheme.typography.bodySmall,
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "200%",
+                text = "$maxPercent%",
                 style = MaterialTheme.typography.bodySmall,
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -345,7 +366,8 @@ private fun SnowfallPercentSliderRow(
         }
     }
     if (editing) {
-        AlertDialog(
+        SnowfallAlertDialog(
+            settings = settings,
             onDismissRequest = { editing = false },
             title = { Text(title) },
             text = {
@@ -354,7 +376,7 @@ private fun SnowfallPercentSliderRow(
                     OutlinedTextField(
                         value = editText,
                         onValueChange = { editText = it },
-                        placeholder = { Text("50–200") },
+                        placeholder = { Text("$minPercent–$maxPercent") },
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Number,
                         ),
@@ -371,7 +393,10 @@ private fun SnowfallPercentSliderRow(
                             .replace("%", "")
                             .toDoubleOrNull()
                         if (percent != null) {
-                            val clamped = percent.coerceIn(50.0, 200.0)
+                            val clamped = percent.coerceIn(
+                                minPercent.toDouble(),
+                                maxPercent.toDouble(),
+                            )
                             onValueChange(
                                 (Math.round(clamped) / 100f),
                             )
@@ -494,8 +519,11 @@ private fun SettingsMainPage(
                     // Gravity intensity only while tilt is on (iOS).
                     if (settings.winterSnowfallTilt) {
                         PageDivider()
-                        SnowfallPercentSliderRow(
+                        PercentSliderRow(
+                            settings = settings,
                             title = t("重力感应强度"),
+                            minPercent = 50,
+                            maxPercent = 200,
                             value = settings.winterSnowfallTiltIntensity,
                             onValueChange = {
                                 settings.updateWinterSnowfallTiltIntensity(it)
@@ -503,20 +531,29 @@ private fun SettingsMainPage(
                         )
                     }
                     PageDivider()
-                    SnowfallPercentSliderRow(
+                    PercentSliderRow(
+                        settings = settings,
                         title = t("雪花大小"),
+                        minPercent = 50,
+                        maxPercent = 200,
                         value = settings.winterSnowfallSize,
                         onValueChange = { settings.updateWinterSnowfallSize(it) },
                     )
                     PageDivider()
-                    SnowfallPercentSliderRow(
+                    PercentSliderRow(
+                        settings = settings,
                         title = t("雪花数量"),
+                        minPercent = 50,
+                        maxPercent = 200,
                         value = settings.winterSnowfallCount,
                         onValueChange = { settings.updateWinterSnowfallCount(it) },
                     )
                     PageDivider()
-                    SnowfallPercentSliderRow(
+                    PercentSliderRow(
+                        settings = settings,
                         title = t("雪花速度"),
+                        minPercent = 50,
+                        maxPercent = 200,
                         value = settings.winterSnowfallSpeed,
                         onValueChange = { settings.updateWinterSnowfallSpeed(it) },
                     )
@@ -779,54 +816,19 @@ private fun SettingsMainPage(
                     onCheckedChange = { settings.updateShowMainWindowAmbientBackground(it) },
                 )
                 if (settings.showMainWindowAmbientBackground) {
-                    Column(
-                        modifier = Modifier.padding(
-                            start = 14.dp, end = 14.dp, top = 6.dp, bottom = 9.dp,
-                        ),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = t("背景色强度"),
-                                fontSize = 14.sp,
-                                lineHeight = 18.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "${(settings.mainWindowAmbientBackgroundIntensity * 100).toInt()}%",
-                                fontSize = 12.5.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Slider(
-                            value = settings.mainWindowAmbientBackgroundIntensity,
-                            onValueChange = {
-                                settings.updateMainWindowAmbientBackgroundIntensity(it)
-                            },
-                            valueRange = 0.5f..1.5f,
-                            steps = 9,
-                            colors = SliderDefaults.colors(
-                                thumbColor = MaterialTheme.colorScheme.onSurface,
-                                activeTrackColor = MaterialTheme.colorScheme.onSurface,
-                                inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant,
-                            ),
-                        )
-                        Row {
-                            Text(
-                                text = "50%",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "150%",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                    // 背景色强度照 iOS: 50%–150%, 1% 步进 (was 10%),
+                    // 长按标题/数值手动编辑, 同款小字提示.
+                    PercentSliderRow(
+                        settings = settings,
+                        title = t("背景色强度"),
+                        value = settings.mainWindowAmbientBackgroundIntensity,
+                        minPercent = 50,
+                        maxPercent = 150,
+                        onValueChange = {
+                            settings.updateMainWindowAmbientBackgroundIntensity(it)
+                        },
+                    )
+                    InCardCaption(t("长按数值可手动编辑"))
                 }
             }
         }
@@ -900,11 +902,6 @@ private fun SettingsMainPage(
                     title = t("运行日志"),
                     glyph = PinelyGlyph.Queue,
                     onClick = { openSubPage(SettingsSubPage.RUN_LOG) },
-                )
-                PageRow(
-                    title = t("更新日志"),
-                    glyph = PinelyGlyph.Queue,
-                    onClick = { openSubPage(SettingsSubPage.CHANGELOG) },
                 )
                 PageRow(
                     title = t("检查更新"),
@@ -1600,6 +1597,7 @@ private fun openMailtoFallback(
 
 @Composable
 private fun SupportAuthorPage(
+    settings: AppSettings,
     versionName: String,
     onBack: () -> Unit,
     message: (String) -> Unit,
@@ -1895,7 +1893,8 @@ private fun SupportAuthorPage(
     }
 
     qrMenuFor?.let { (assetName, fileName) ->
-        AlertDialog(
+        SnowfallAlertDialog(
+            settings = settings,
             onDismissRequest = { qrMenuFor = null },
             title = { Text(t("赞赏码")) },
             text = { Text(t("保存到相册后，可在微信 / 钱包里选相册图片扫码。")) },
@@ -2134,7 +2133,8 @@ private fun BugReportPage(
                         val mime = context.contentResolver.getType(uri)
                             ?: "application/octet-stream"
                         val data = context.contentResolver.openInputStream(uri)
-                            ?.use { it.readBytes() } ?: return@runCatching null
+                            ?.use { it.readBytesLimited(16 * 1024 * 1024) }
+                            ?: return@runCatching null
                         FeedbackBackend.Attachment(name, mime, data)
                     }.getOrNull()
                 }

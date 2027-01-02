@@ -64,6 +64,23 @@ class LocalStore(context: Context) {
             prefs.edit().putString(KEY_COMMON_PLATFORM, value.name).apply()
         }
 
+    /** 「我的」账号卡当前显示的平台 (iOS selectedPlatformID):
+     *  tapping an account in the expanded switcher / 平台账号页
+     *  persists it; null falls back to [commonPlatform]. Separate
+     *  from 常用音乐软件, which must not be hijacked by switching. */
+    var selectedAccountPlatform: MusicPlatform?
+        get() = runCatching {
+            MusicPlatform.valueOf(
+                prefs.getString(KEY_SELECTED_ACCOUNT_PLATFORM, null) ?: "",
+            )
+        }.getOrNull()
+        set(value) {
+            prefs.edit().apply {
+                if (value == null) remove(KEY_SELECTED_ACCOUNT_PLATFORM)
+                else putString(KEY_SELECTED_ACCOUNT_PLATFORM, value.name)
+            }.apply()
+        }
+
     fun audioSources(): List<AudioSourceItem> {
         val raw = prefs.getString(KEY_AUDIO_SOURCES, null)
         if (raw == null) {
@@ -76,21 +93,65 @@ class LocalStore(context: Context) {
             }
             return AudioSources.defaults
         }
-        val saved = runCatching {
-            val array = JSONArray(raw)
-            List(array.length()) { i ->
-                val obj = array.getJSONObject(i)
-                AudioSourceItem(
-                    id = obj.getString("id"),
-                    name = obj.getString("name"),
-                    // iOS v0.1.9: QQ/汽水/pyncmd unlocked; ignore saved locked.
-                    locked = false,
-                    enabled = obj.optBoolean("enabled", true),
-                    note = obj.optString("note").takeIf { it.isNotBlank() },
-                )
+        // Parse row by row: one corrupt row must not throw away the
+        // whole saved (possibly hand-sorted) list and fall back to
+        // defaults over the user's order. Salvaged rows keep their
+        // exact order; missing default rows are merged back below.
+        val array = runCatching { JSONArray(raw) }.getOrNull()
+        var droppedRows = 0
+        val parsed = if (array == null) {
+            emptyList()
+        } else {
+            buildList {
+                for (i in 0 until array.length()) {
+                    val row = runCatching {
+                        val obj = array.getJSONObject(i)
+                        AudioSourceItem(
+                            id = obj.getString("id"),
+                            name = obj.getString("name"),
+                            // iOS v0.1.9: QQ/汽水/pyncmd unlocked;
+                            // ignore saved locked.
+                            locked = false,
+                            enabled = obj.optBoolean("enabled", true),
+                            note = obj.optString("note")
+                                .takeIf { it.isNotBlank() },
+                        )
+                    }.getOrNull()
+                    if (row == null || row.id.isBlank()) {
+                        droppedRows++
+                    } else {
+                        add(row)
+                    }
+                }
             }
-        }.getOrDefault(emptyList())
-        if (saved.isEmpty()) return AudioSources.defaults
+        }
+        // Duplicate ids are corruption too: keep the first occurrence
+        // (its position/state) and drop later copies.
+        val saved = parsed.distinctBy { it.id }
+        if (saved.size != parsed.size) droppedRows++
+        if (saved.isEmpty()) {
+            // Corrupt / empty archive: defaults are shown, but the
+            // migration flag MUST be set here. Leaving it unset meant
+            // the next list the user saved by hand (e.g. sorted into
+            // the old default order on purpose) still looked like an
+            // unmigrated old default and got reordered under them.
+            // The corrupt raw value is left in place until the user
+            // actually changes something (saveAudioSources overwrites).
+            if (!prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) {
+                prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+            }
+            return AudioSources.defaults
+        }
+        if (droppedRows > 0 &&
+            !prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)
+        ) {
+            // Partially corrupt archive: the salvaged order is the
+            // user's, never migration material — a dropped row could
+            // otherwise make a hand-sorted list look exactly like the
+            // old default. Setting the flag makes
+            // migrateBundledDefaultOrderOnce a no-op below.
+            prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
+        }
         // Merge in any default rows the saved list lacks (added by a
         // newer build), mirroring iOS `normalizedAudioSourceOrder`:
         // saved rows keep their exact order/state — a user-sorted list
@@ -114,28 +175,49 @@ class LocalStore(context: Context) {
     /**
      * One-time default-order migration (2027-01-02): the bundled
      * default moved from QQ / 汽水 / pyncmd / Dialen / 星海 / 酷狗·酷我
-     * to QQ / 汽水 / 星海 / Dialen / pyncmd / 酷狗·酷我. Only a saved
-     * list that is *exactly* the old default — same six rows, same
-     * order, nothing imported, nothing dragged — is reordered, with
-     * each row's switch state carried over. Any other saved order is
-     * treated as the user's own sorting and left completely alone
-     * (including an order that merely has Dialen above 星海 somewhere
-     * in it). The flag is set either way, so manually recreating the
-     * old order later is never swapped back.
+     * to QQ / 汽水 / 星海 / Dialen / pyncmd / 酷狗·酷我.
+     *
+     * A saved list migrates only when its *bundled* rows are exactly
+     * the old default in relative order — same six rows, same order,
+     * nothing dragged. Imported-plugin rows (any id outside the six)
+     * do not block migration: importing a plugin is not hand-sorting
+     * the bundled rows, and requiring an exact six-row list left
+     * those users stuck on the old default forever. Imported rows
+     * keep their exact slots; the six bundled rows are refilled into
+     * the bundled slots in the new order, each row's switch state
+     * carried over. (Obsolete bundled rows from older builds count
+     * as imported here and likewise keep their slot.)
+     *
+     * Any other bundled order — hand-sorted, a bundled row missing,
+     * duplicates already deduped by the caller — is treated as the
+     * user's own sorting and left completely alone. The flag is set
+     * either way, so manually recreating the old order later is
+     * never swapped back.
      */
     private fun migrateBundledDefaultOrderOnce(
         saved: List<AudioSourceItem>,
     ): List<AudioSourceItem> {
         if (prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) return saved
-        if (saved.map { it.id } != OLD_DEFAULT_AUDIO_SOURCE_IDS) {
+        val bundledIds = saved.map { it.id }
+            .filter { it in OLD_DEFAULT_AUDIO_SOURCE_ID_SET }
+        if (bundledIds != OLD_DEFAULT_AUDIO_SOURCE_IDS) {
             prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
             return saved
         }
         val byId = saved.associateBy { it.id }
-        val reordered = NEW_DEFAULT_AUDIO_SOURCE_IDS.mapNotNull { byId[it] }
-        if (reordered.size != saved.size) {
+        val reorderedBundled = ArrayDeque(
+            NEW_DEFAULT_AUDIO_SOURCE_IDS.mapNotNull { byId[it] },
+        )
+        if (reorderedBundled.size != OLD_DEFAULT_AUDIO_SOURCE_IDS.size) {
             prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
             return saved
+        }
+        val reordered = saved.map { row ->
+            if (row.id in OLD_DEFAULT_AUDIO_SOURCE_ID_SET) {
+                reorderedBundled.removeFirst()
+            } else {
+                row
+            }
         }
         saveAudioSources(reordered)
         prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
@@ -154,7 +236,18 @@ class LocalStore(context: Context) {
                     .put("note", item.note ?: ""),
             )
         }
-        prefs.edit().putString(KEY_AUDIO_SOURCES, array.toString()).apply()
+        // Any explicit save is the user (or plugin reconcile acting
+        // on a list audioSources() already returned) touching the
+        // list: mark the one-time default-order migration done so a
+        // hand-sorted order saved from here on can never be mistaken
+        // for an unmigrated old default and reordered. Callers all
+        // read audioSources() before saving, so migration has had
+        // its chance by the time this runs; the migration's own save
+        // sets the same flag.
+        prefs.edit()
+            .putString(KEY_AUDIO_SOURCES, array.toString())
+            .putBoolean(KEY_AUDIO_ORDER_MIGRATED, true)
+            .apply()
     }
 
     // ---- account slots ----
@@ -284,6 +377,7 @@ class LocalStore(context: Context) {
         const val KEY_QUEUE = "queue"
         const val KEY_QUEUE_INDEX = "queue_index"
         const val KEY_COMMON_PLATFORM = "common_platform"
+        const val KEY_SELECTED_ACCOUNT_PLATFORM = "selected_account_platform"
         const val KEY_AUDIO_SOURCES = "audio_sources"
         const val KEY_AUDIO_ORDER_MIGRATED =
             "audio_sources_default_order_xinghai_dialen_20270102"
@@ -307,6 +401,8 @@ class LocalStore(context: Context) {
             "builtin:pyncmd",
             AudioSources.KUGOU_KUWO_ID,
         )
+        val OLD_DEFAULT_AUDIO_SOURCE_ID_SET =
+            OLD_DEFAULT_AUDIO_SOURCE_IDS.toSet()
         const val KEY_ACCOUNTS = "account_slots"
     }
 }
