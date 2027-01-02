@@ -359,7 +359,6 @@ enum AggregatePlatformService {
         return tracks
     }
 
-    @MainActor
     private static func validatedDetail(
         _ result: PlatformPlaylistResult,
         ref: PlatformPlaylistRef
@@ -443,7 +442,7 @@ enum AggregatePlatformService {
                     expectedAccountID: ref.extra?["accountID"]),
                 ref: ref)
         }
-        guard let plugin = PluginManager.shared.plugin(id: ref.platformID),
+        guard let plugin = await PluginManager.shared.plugin(id: ref.platformID),
               plugin.isEnabled else {
             throw QQMusicClient.ClientError.badResponse
         }

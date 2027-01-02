@@ -332,7 +332,7 @@ actor AudioCache {
         if completed.reduce(Int64(0), { $0 + $1.metadata.byteCount }) <= maximumBytes {
             return
         }
-        let entries = completed.map { entry in
+        let entries = try completed.map { entry in
             (entry, try allocatedSize(of: entry.fileURL), try modificationDate(of: entry.fileURL))
         }
         var bytes = entries.reduce(into: Int64(0)) { $0 += $1.1 }
