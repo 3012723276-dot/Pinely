@@ -507,6 +507,18 @@ class LocalAggregatePlaylistStore(context: Context) {
         }
     }
 
+    /** 批量移除: one mutation for the whole selection. */
+    fun removeEntries(entryIds: Set<String>, playlistId: String): Int {
+        if (entryIds.isEmpty()) return 0
+        var removed = 0
+        mutate(playlistId) { playlist ->
+            val kept = playlist.entries.filterNot { it.id in entryIds }
+            removed = playlist.entries.size - kept.size
+            playlist.copy(entries = kept)
+        }
+        return removed
+    }
+
     /** Manual reorder: move the entry at [fromIndex] to [toIndex]. */
     fun moveEntry(playlistId: String, fromIndex: Int, toIndex: Int) {
         mutate(playlistId) { playlist ->
@@ -514,6 +526,24 @@ class LocalAggregatePlaylistStore(context: Context) {
             if (fromIndex !in entries.indices) return@mutate playlist
             val entry = entries.removeAt(fromIndex)
             entries.add(toIndex.coerceIn(0, entries.size), entry)
+            playlist.copy(entries = entries)
+        }
+    }
+
+    /**
+     * Drag-reorder step by entry id: the index is resolved fresh
+     * inside the mutation because rows move under the finger and a
+     * captured index goes stale between drag steps.
+     */
+    fun moveEntryById(playlistId: String, entryId: String, delta: Int) {
+        mutate(playlistId) { playlist ->
+            val entries = playlist.entries.toMutableList()
+            val fromIndex = entries.indexOfFirst { it.id == entryId }
+            if (fromIndex < 0) return@mutate playlist
+            val toIndex = fromIndex + delta
+            if (toIndex !in entries.indices) return@mutate playlist
+            val entry = entries.removeAt(fromIndex)
+            entries.add(toIndex, entry)
             playlist.copy(entries = entries)
         }
     }

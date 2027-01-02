@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,7 +74,10 @@ import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -660,6 +664,82 @@ private fun coverSampleSize(outWidth: Int, outHeight: Int): Int {
 private val coverLoadLocks = ConcurrentHashMap<String, Any>()
 
 /**
+ * Disk cover cache (memory LRU alone meant every process restart /
+ * app update re-downloaded every avatar and playlist cover, leaving
+ * music-note placeholders for seconds). Raw CDN bytes keyed by
+ * sha256(normalized URL) under cacheDir/covers, capped and trimmed
+ * oldest-first. Set from composition; loads before that just skip it.
+ */
+@Volatile
+private var coverDiskDir: File? = null
+private const val MAX_COVER_DISK_BYTES = 128L * 1024 * 1024
+private val coverDiskWrites = AtomicInteger(0)
+
+/** Bounded download concurrency: a shelf composing dozens of covers
+ *  used to fire dozens of simultaneous CDN requests that throttled
+ *  each other; eight in flight fills the pipe without stampeding. */
+private val coverDownloadPermits = Semaphore(8)
+
+private fun coverDiskFile(url: String): File? {
+    val dir = coverDiskDir ?: return null
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(url.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    return File(dir, digest)
+}
+
+private fun decodeCoverBytes(bytes: ByteArray): ImageBitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val options = BitmapFactory.Options()
+        .apply { inSampleSize = coverSampleSize(bounds.outWidth, bounds.outHeight) }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+}
+
+private fun readCoverDisk(url: String): ImageBitmap? {
+    val file = coverDiskFile(url) ?: return null
+    return runCatching {
+        if (!file.isFile || file.length() !in 1..MAX_COVER_BYTES.toLong()) {
+            null
+        } else {
+            val decoded = decodeCoverBytes(file.readBytes())
+            if (decoded != null) file.setLastModified(System.currentTimeMillis())
+            else file.delete()
+            decoded
+        }
+    }.getOrNull()
+}
+
+private fun writeCoverDisk(url: String, bytes: ByteArray) {
+    val file = coverDiskFile(url) ?: return
+    runCatching {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(file)) {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+        if (coverDiskWrites.incrementAndGet() % 32 == 0) trimCoverDisk()
+    }
+}
+
+private fun trimCoverDisk() {
+    val dir = coverDiskDir ?: return
+    runCatching {
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_COVER_DISK_BYTES) return
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= MAX_COVER_DISK_BYTES * 3 / 4) break
+            total -= file.length()
+            file.delete()
+        }
+    }
+}
+
+/**
  * Platform cover URLs are often plain http (NetEase picUrl, QQ pic) or
  * protocol-relative; the network security config blocks cleartext, so
  * covers silently failed. All three CDNs serve https on the same host.
@@ -712,6 +792,11 @@ fun RemoteCover(
     // by the raw (often http) URL while storing under the normalized
     // https one missed on every fresh composition, so scrolling a
     // shelf repainted the gradient and re-downloaded every cover.
+    val context = LocalContext.current
+    remember(context) {
+        coverDiskDir = File(context.cacheDir, "covers")
+        true
+    }
     val target = remember(url) {
         url?.takeIf { it.isNotBlank() }?.let(::normalizeCoverUrl)
     }
@@ -821,10 +906,15 @@ private fun loadCoverBitmap(url: String): ImageBitmap? {
         }
         return decoded
     }
+    // Seen before (even in a previous process): disk hit, no network.
+    readCoverDisk(url)?.let { return it }
     // Host only in the log — never the full cover URL.
     val host = runCatching { URL(url).host }.getOrNull() ?: "未知域名"
     var connection: HttpURLConnection? = null
+    coverDownloadPermits.acquire()
     return try {
+        // Another cover may have filled the disk while we queued.
+        readCoverDisk(url)?.let { return it }
         connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
@@ -858,12 +948,8 @@ private fun loadCoverBitmap(url: String): ImageBitmap? {
             return null
         }
         // Downsample big covers so list scrolling stays cheap.
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val sampleSize = coverSampleSize(bounds.outWidth, bounds.outHeight)
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded =
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+        val decoded = decodeCoverBytes(bytes)
+        if (decoded != null) writeCoverDisk(url, bytes)
         if (decoded == null) {
             RunLog.logThrottled(
                 RunLog.Level.WARN, "cover", "cover-decode",
@@ -879,6 +965,7 @@ private fun loadCoverBitmap(url: String): ImageBitmap? {
         null
     } finally {
         connection?.disconnect()
+        coverDownloadPermits.release()
     }
 }
 
@@ -1092,6 +1179,8 @@ fun BatchAddSelectionBar(
     onAdd: () -> Unit,
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
+    actionText: String = "添加到歌单",
+    destructive: Boolean = false,
 ) {
     Row(
         modifier = modifier
@@ -1126,10 +1215,11 @@ fun BatchAddSelectionBar(
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
                 .background(
-                    if (selectedCount > 0) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
+                    when {
+                        selectedCount == 0 ->
+                            MaterialTheme.colorScheme.surfaceVariant
+                        destructive -> Color(0xFFFF3B30)
+                        else -> MaterialTheme.colorScheme.onSurface
                     },
                 )
                 .then(
@@ -1142,11 +1232,15 @@ fun BatchAddSelectionBar(
                 .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Text(
-                text = t("添加到歌单"),
+                text = t(actionText),
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (selectedCount > 0) {
-                    MaterialTheme.colorScheme.surface
+                    if (destructive) {
+                        Color.White
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    }
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                         .copy(alpha = 0.5f)
@@ -1664,7 +1758,7 @@ fun GlassPill(
             // scrolling underneath （抖音收藏文字/图标） bled through
             // the tab capsule, and the 14dp shadow showed as a black
             // blob at the pill corners.
-            .shadow(elevation = 6.dp, shape = shape, clip = false)
+            .shadow(elevation = if (LocalCustomBackground.current != null) 0.dp else 6.dp, shape = shape, clip = false)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.97f))
             .border(

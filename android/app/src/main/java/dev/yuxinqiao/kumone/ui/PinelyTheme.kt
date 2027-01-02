@@ -41,6 +41,32 @@ import kotlinx.coroutines.withContext
 /** Opaque page background for overlay pages (playlist detail/player/comments/onboarding). With a custom background image colorScheme.background is Transparent so the image shows through base pages; an overlay using it would show the covered page bleeding through (歌单页与我的页重叠). Overlays must use this instead. */
 val LocalOpaquePageBackground = compositionLocalOf { Color(0xFFF2EDF0) }
 
+/** Custom background image + readability scrim, for overlay pages that
+ * must cover the page beneath yet still show the user's background
+ * (歌单详情整页深色实底、背景图没了). Null = no custom background. */
+val LocalCustomBackground = compositionLocalOf<ImageBitmap?> { null }
+val LocalCustomBackgroundScrim = compositionLocalOf { Color.Transparent }
+
+/** Paints the custom background image + scrim filling [modifier];
+ * draws nothing when no custom background is set. */
+@Composable
+fun CustomBackgroundBackdrop(modifier: Modifier = Modifier) {
+    val bitmap = LocalCustomBackground.current ?: return
+    Box(modifier = modifier) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(LocalCustomBackgroundScrim.current),
+        )
+    }
+}
+
 object PinelyColors {
     /** 收藏爱心 / 「我喜欢的音乐」. */
     val FavoriteRed: Color = Color(0xFFFF2D55)
@@ -247,6 +273,10 @@ fun PinelyTheme(
     CompositionLocalProvider(
         LocalDensity provides scaledDensity,
         LocalOpaquePageBackground provides ambientBackground,
+        LocalCustomBackground provides customBackground,
+        LocalCustomBackgroundScrim provides baseColors.background.copy(
+            alpha = if (darkTheme) 0.62f else 0.55f,
+        ),
     ) {
         MaterialTheme(
             // With a custom image the page background must be transparent

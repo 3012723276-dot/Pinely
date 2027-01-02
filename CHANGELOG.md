@@ -29,6 +29,52 @@ The above is only an introduction to the general content of this update. Please 
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 
+### Android 0.1.3
+
+### **Added**
+
+·Added many unknown bugs.
+·Added batch removal for local playlists from the three-dot menu.
+
+### **Fixed**
+
+·Fixed roaming playing the wrong version of a song, such as live or cover versions; playback now requires the matching version and switches audio sources when one cannot play it.
+·Fixed the dark red container and duplicated delete icon in local playlists with a custom background.
+·Fixed the custom background image not showing on playlist pages.
+·Fixed a darker inner block appearing inside translucent cards with a custom background.
+
+### **Improved**
+
+·Improved cover loading with a disk cache, so previously seen covers and avatars open instantly after restarting.
+·Improved local playlists with long-press drag sorting and swipe-to-delete.
+·Improved the local playlist page layout to match iOS.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.3
+
+### **新增**
+
+·新增许多未知Bug。
+·新增本地歌单右上角三点菜单批量移除。
+
+### **修复**
+
+·修复漫游播错版本，如 live 版或翻唱版；现在要求版本对应，播不了就换音源。
+·修复自定义背景时本地歌单暗红容器和删除图标重影。
+·修复歌单页不显示自定义背景图。
+·修复自定义背景时透明卡片里面还有一层更深的方块。
+
+### **改进**
+
+·改进封面加载，加入磁盘缓存，看过的封面和头像重启后秒开。
+·改进本地歌单，改为长按拖动排序、左滑删除。
+·改进本地歌单页布局，尽量照 iOS 的样子。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ### Android 0.1.2
 
 ### **Added**

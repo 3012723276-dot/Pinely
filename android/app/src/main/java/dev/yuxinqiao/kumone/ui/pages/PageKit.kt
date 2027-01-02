@@ -114,6 +114,9 @@ fun PageScaffold(
     // instead of restoring whichever list sat at this position.
     listState: LazyListState? = null,
     scrollKey: String? = null,
+    // 本地歌单详情照 iOS: 返回圆钮+标题居中+编辑胶囊+三点圆钮,
+    // 整行顶栏由调用方给, 其余页面走默认 PageHeader 不变。
+    header: @Composable (() -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
     val effectiveListState = when {
@@ -139,7 +142,7 @@ fun PageScaffold(
                 .fillMaxWidth()
                 .weight(1f),
         ) {
-            PageHeader(title = title, onBack = onBack, trailing = trailing)
+            if (header != null) header() else PageHeader(title = title, onBack = onBack, trailing = trailing)
             LazyColumn(state = effectiveListState, modifier = Modifier.fillMaxSize()) {
                 content()
                 item(key = "page-bottom-space") {

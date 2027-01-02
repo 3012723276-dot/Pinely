@@ -25,7 +25,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -64,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -662,7 +665,9 @@ private fun LibSwipeToDeleteRow(
     val deleteWidthPx = with(density) { 88.dp.toPx() }
     var offsetX by remember { mutableFloatStateOf(0f) }
     Box(modifier = Modifier.fillMaxWidth()) {
-        Box(
+        // 自定义背景时卡片半透明: 没滑开绝不能把红色删除层
+        // 垫在行底下, 否则整卡透成暗红、删除图标文字重影。
+        if (offsetX < 0f) Box(
             modifier = Modifier
                 .matchParentSize()
                 .background(PinelyColors.FavoriteRed),
@@ -695,7 +700,16 @@ private fun LibSwipeToDeleteRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.roundToInt(), 0) }
-                .background(MaterialTheme.colorScheme.surface)
+                // 没滑开不叠第二层 surface, 只留 PageCard 一层
+                // 半透明透背景 (照其他卡片); 滑开时行身不透明,
+                // 免得红底从整行透出来。
+                .background(
+                    if (offsetX == 0f) {
+                        Color.Transparent
+                    } else {
+                        MaterialTheme.colorScheme.surface.copy(alpha = 1f)
+                    },
+                )
                 .pointerInput(onDelete) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
@@ -844,6 +858,7 @@ private fun LibPillButton(
     filled: Boolean = false,
     enabled: Boolean = true,
     textColor: Color? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val content = textColor ?: if (filled) {
@@ -852,7 +867,7 @@ private fun LibPillButton(
         MaterialTheme.colorScheme.onSurface
     }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(50))
             .background(
                 if (filled) {
@@ -862,8 +877,9 @@ private fun LibPillButton(
                 },
             )
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
         if (glyph != null) {
             PinelyIcon(
@@ -980,13 +996,57 @@ private fun LibTrackRow(
     // the caller routes onClick to toggling instead of playing.
     selecting: Boolean = false,
     selected: Boolean = false,
+    // 本地歌单照 iOS: 歌手后跟平台徽标 (QQ音乐/网易云...),
+    // 不再拼进副标题文字; 右侧只留时长, 不做爱心。
+    platformBadge: Boolean = false,
+    // 本地歌单长按拖动排序: 非空时行内同时跑点按播放与
+    // 长按后竖拖, 拖满一行高回调一次 ±1 步 (调用方按 id
+    // 解析当前下标再移动)。搜索/多选时调用方传 null 禁用。
+    onDragStep: ((Int) -> Unit)? = null,
 ) {
+    // 拖动中每移动一步列表就重组、回调 lambda 换新: 手势不能
+    // 跟着重启 (会断拖), 回调走 updatedState 拿最新一份。
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnDragStep by rememberUpdatedState(onDragStep)
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
                     when {
+                        onDragStep != null -> Modifier.pointerInput(
+                            track.key,
+                        ) {
+                            coroutineScope {
+                                launch {
+                                    detectTapGestures(
+                                        onTap = { currentOnClick?.invoke() },
+                                    )
+                                }
+                                launch {
+                                    var dragAccum = 0f
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = { dragAccum = 0f },
+                                        onDragEnd = { dragAccum = 0f },
+                                        onDragCancel = { dragAccum = 0f },
+                                    ) { change, dragAmount ->
+                                        change.consume()
+                                        dragAccum += dragAmount.y
+                                        // 行高: 封面 46dp + 上下
+                                        // padding 各 7dp。
+                                        val step = 60.dp.toPx()
+                                        while (dragAccum > step) {
+                                            currentOnDragStep?.invoke(1)
+                                            dragAccum -= step
+                                        }
+                                        while (dragAccum < -step) {
+                                            currentOnDragStep?.invoke(-1)
+                                            dragAccum += step
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         onClick != null && onLongClick != null -> Modifier.combinedClickable(
                             onClick = onClick,
                             onLongClick = onLongClick,
@@ -1019,16 +1079,32 @@ private fun LibTrackRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    text = subtitle ?: listOf(track.artists, track.album)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" · ")
-                        .ifBlank { track.platform.displayName },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (platformBadge) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = subtitle ?: track.artists
+                                .ifBlank { track.platform.displayName },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        SourceBadge(track.platform)
+                    }
+                } else {
+                    Text(
+                        text = subtitle ?: listOf(track.artists, track.album)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                            .ifBlank { track.platform.displayName },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (trailingText != null) {
                 Spacer(Modifier.width(8.dp))
@@ -5102,7 +5178,7 @@ private fun LibCommentRow(comment: SongComment) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun LibPlaylistCover(playlist: LocalAggregatePlaylist, size: Int = 52) {
+private fun LibPlaylistCover(playlist: LocalAggregatePlaylist, size: Int = 52, cornerRadius: Int = 8) {
     val bitmap = remember(playlist.id, playlist.coverData?.size) {
         playlist.coverData?.let { bytes ->
             libDecodeCoverBitmap(bytes)
@@ -5115,13 +5191,13 @@ private fun LibPlaylistCover(playlist: LocalAggregatePlaylist, size: Int = 52) {
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(size.dp)
-                .clip(RoundedCornerShape(8.dp)),
+                .clip(RoundedCornerShape(cornerRadius.dp)),
         )
     } else {
         RemoteCover(
             url = playlist.entries.firstOrNull()?.track?.coverUrl,
             modifier = Modifier.size(size.dp),
-            cornerRadius = 8.dp,
+            cornerRadius = cornerRadius.dp,
             shadowElevation = 3.dp,
         )
     }
@@ -6284,6 +6360,9 @@ private fun LibLocalPlaylistRow(
     onDelete: () -> Unit,
     selecting: Boolean = false,
     selected: Boolean = false,
+    // 本地歌单照 iOS: 歌手后跟平台徽标 (QQ音乐/网易云...),
+    // 不再拼进副标题文字; 右侧只留时长, 不做爱心。
+    platformBadge: Boolean = false,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Column {
@@ -6632,6 +6711,8 @@ private fun LibLocalPlaylistDetail(
         "scroll-local-detail-${playlist.id}",
     )
     var selecting by remember(playlist.id) { mutableStateOf(false) }
+    // 同一套多选两种用途: 批量添加 (默认) / 批量移除 (右上菜单进)。
+    var removingMode by remember(playlist.id) { mutableStateOf(false) }
     var selectedEntryIds by remember(playlist.id) {
         mutableStateOf<Set<String>>(emptySet())
     }
@@ -6660,6 +6741,7 @@ private fun LibLocalPlaylistDetail(
         )
         pickerOpen = false
         selecting = false
+        removingMode = false
         selectedEntryIds = emptySet()
     }
     // 歌单内搜索 (iOS 2026-12-27): 原文 + 拼音首字母/全拼
@@ -6672,6 +6754,7 @@ private fun LibLocalPlaylistDetail(
     PinelyBackHandler(enabled = adding) { adding = false }
     PinelyBackHandler(enabled = !adding && selecting) {
         selecting = false
+        removingMode = false
         selectedEntryIds = emptySet()
     }
     PinelyBackHandler(enabled = !adding && !selecting && showSearch) {
@@ -6745,9 +6828,99 @@ private fun LibLocalPlaylistDetail(
         title = playlist.name.ifBlank { t("本地歌单") },
         onBack = onBack,
         listState = detailListState,
-        trailing = {
-            Box {
-                LibIconButton(glyph = PinelyGlyph.More) { menuOpen = true }
+        header = {
+            // 照 iOS 本地歌单顶栏: 返回圆钮 + 标题居中 +
+            // 「编辑」胶囊 + 三点圆钮 (毛玻璃底)。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.55f),
+                        )
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.outlineVariant
+                                .copy(alpha = 0.6f),
+                            CircleShape,
+                        )
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PinelyIcon(
+                        glyph = PinelyGlyph.ChevronLeft,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        size = 20.dp,
+                    )
+                }
+                Text(
+                    text = playlist.name.ifBlank { t("本地歌单") },
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.55f),
+                        )
+                        .border(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.outlineVariant
+                                .copy(alpha = 0.6f),
+                            RoundedCornerShape(50),
+                        )
+                        .clickable { onEdit() }
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = t("编辑"),
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant
+                                    .copy(alpha = 0.55f),
+                            )
+                            .border(
+                                0.5.dp,
+                                MaterialTheme.colorScheme.outlineVariant
+                                    .copy(alpha = 0.6f),
+                                CircleShape,
+                            )
+                            .clickable { menuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PinelyIcon(
+                            glyph = PinelyGlyph.More,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            size = 20.dp,
+                        )
+                    }
                 SnowfallDropdownMenu(
                     expanded = menuOpen,
                     onDismissRequest = { menuOpen = false },
@@ -6764,6 +6937,22 @@ private fun LibLocalPlaylistDetail(
                             text = { Text(t("批量添加")) },
                             onClick = {
                                 menuOpen = false
+                                removingMode = false
+                                selectedEntryIds = emptySet()
+                                selecting = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    t("批量移除"),
+                                    color = Color(0xFFFF3B30),
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                removingMode = true
+                                selectedEntryIds = emptySet()
                                 selecting = true
                             },
                         )
@@ -6796,6 +6985,7 @@ private fun LibLocalPlaylistDetail(
                             onDelete()
                         },
                     )
+                    }
                 }
             }
         },
@@ -6831,43 +7021,60 @@ private fun LibLocalPlaylistDetail(
             }
         }
         item {
+            // 照 iOS 头部: 封面左, 歌单名 + 首数在右;
+            // 播放全部宽钮 + 添加歌曲。
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Spacer(Modifier.height(8.dp))
-                LibPlaylistCover(playlist, size = 120)
-                if (playlist.intro.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = playlist.intro,
-                        fontSize = 12.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
+                Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.Top) {
+                    LibPlaylistCover(playlist, size = 128, cornerRadius = 12)
+                    Spacer(Modifier.width(16.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = playlist.name.ifBlank { t("本地歌单") },
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "${playlist.trackCount} 首 · 仅保存在本机",
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (playlist.intro.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = playlist.intro,
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "${playlist.trackCount} 首 · 仅保存在本机",
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(16.dp))
-                Row {
+                Spacer(Modifier.height(18.dp))
+                Row(modifier = Modifier.fillMaxWidth()) {
                     LibPillButton(
                         text = "播放全部 (${playlist.trackCount})",
                         glyph = PinelyGlyph.Play,
                         filled = true,
                         enabled = tracks.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
                     ) { play(tracks, 0) }
                     Spacer(Modifier.width(10.dp))
                     LibPillButton(text = t("添加歌曲"), glyph = PinelyGlyph.Plus) {
                         adding = true
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
             }
         }
         if (isFiltering) {
@@ -6888,7 +7095,8 @@ private fun LibLocalPlaylistDetail(
                 )
             }
             else -> item {
-                PageCard {
+                // 照 iOS: 歌曲行无大卡容器, 直接排在背景上。
+                Column {
                     shownEntries.forEachIndexed { index, entry ->
                         // 左滑删除按 entry.id 删: 搜索过滤后 index
                         // 是显示列表下标, 拿去索引原 entries 会
@@ -6906,13 +7114,9 @@ private fun LibLocalPlaylistDetail(
                             ) {
                                 LibTrackRow(
                                     track = entry.track,
-                                    subtitle = listOf(
-                                        entry.track.artists,
-                                        entry.track.platform.displayName,
-                                    ).filter { it.isNotBlank() }
-                                        .joinToString(" · "),
-                                    showDivider =
-                                        index != shownEntries.lastIndex,
+                                    subtitle = entry.track.artists,
+                                    platformBadge = true,
+                                    showDivider = false,
                                     selecting = selecting,
                                     selected = entry.id in
                                         effectiveSelectedEntryIds,
@@ -6926,67 +7130,23 @@ private fun LibLocalPlaylistDetail(
                                             play(shownTracks, index)
                                         }
                                     },
-                                    onLongClick = {
-                                        if (!selecting) {
-                                            selecting = true
-                                            selectedEntryIds =
-                                                setOf(entry.id)
-                                        }
-                                    },
-                                    trailing = if (selecting) {
+                                    // 长按拖动排序 (删上下箭头);
+                                    // 搜索时禁用 (iOS moveDisabled:
+                                    // 过滤后下标对不上原顺序),
+                                    // 多选时禁用; 左滑删除照常,
+                                    // 常驻删除图标已删。批量添加
+                                    // 入口在右上菜单。
+                                    onDragStep = if (
+                                        selecting || isFiltering
+                                    ) {
                                         null
                                     } else {
-                                        {
-                                        // 搜索时排序禁用 (iOS
-                                        // moveDisabled): 过滤后下标
-                                        // 对不上原顺序, 上/下移按钮
-                                        // 直接不出现; 左滑删除照常。
-                                        if (!isFiltering) {
-                                            LibIconButton(
-                                                glyph = PinelyGlyph.ArrowUp,
-                                                color = MaterialTheme
-                                                    .colorScheme
-                                                    .onSurfaceVariant,
-                                                size = 17,
-                                            ) {
-                                                if (index > 0) {
-                                                    playlistStore.moveEntry(
-                                                        playlist.id,
-                                                        index,
-                                                        index - 1,
-                                                    )
-                                                }
-                                            }
-                                            LibIconButton(
-                                                glyph = PinelyGlyph.ArrowDown,
-                                                color = MaterialTheme
-                                                    .colorScheme
-                                                    .onSurfaceVariant,
-                                                size = 17,
-                                            ) {
-                                                if (index <
-                                                    playlist.entries.lastIndex
-                                                ) {
-                                                    playlistStore.moveEntry(
-                                                        playlist.id,
-                                                        index,
-                                                        index + 1,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        LibIconButton(
-                                            glyph = PinelyGlyph.Trash,
-                                            color = MaterialTheme
-                                                .colorScheme.onSurfaceVariant,
-                                            size = 18,
-                                        ) {
-                                            playlistStore.removeEntry(
-                                                entry.id,
+                                        { delta ->
+                                            playlistStore.moveEntryById(
                                                 playlist.id,
+                                                entry.id,
+                                                delta,
                                             )
-                                            message(t("已从歌单移除"))
-                                        }
                                         }
                                     },
                                 )
@@ -7013,14 +7173,30 @@ private fun LibLocalPlaylistDetail(
                     effectiveSelectedEntryIds + shownIds
                 }
             },
-            onAdd = { pickerOpen = true },
+            onAdd = {
+                if (removingMode) {
+                    val removed = playlistStore.removeEntries(
+                        effectiveSelectedEntryIds,
+                        playlist.id,
+                    )
+                    message("已从歌单移除 $removed 首")
+                    selecting = false
+                    removingMode = false
+                    selectedEntryIds = emptySet()
+                } else {
+                    pickerOpen = true
+                }
+            },
             onDone = {
                 selecting = false
+                removingMode = false
                 selectedEntryIds = emptySet()
             },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = LocalBottomBarSpace.current + 8.dp),
+            actionText = if (removingMode) "移除" else "添加到歌单",
+            destructive = removingMode,
         )
     }
     }

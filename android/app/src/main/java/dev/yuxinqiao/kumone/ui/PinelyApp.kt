@@ -446,14 +446,56 @@ private fun artistTokens(artists: String): List<String> =
         .map { normalizeSongText(it.removeSuffix("feat.").removeSuffix("ft.")) }
         .filter { it.isNotEmpty() }
 
+private val versionMarkers = listOf(
+    "live", "现场", "演唱会", "翻唱", "cover", "伴奏", "instrumental",
+    "karaoke", "remix", "混音", "dj版", "加速", "慢速", "钢琴版",
+    "吉他版", "纯音乐", "片段", "试听", "demo", "清唱", "合唱版",
+    "女声版", "男声版", "童声版", "粤语版", "国语版", "日语版", "韩语版",
+)
+
 private fun sameSongCandidates(wanted: Track, candidates: List<Track>): List<Track> {
     val wantedTitle = normalizeSongText(wanted.title)
     if (wantedTitle.isEmpty()) return emptyList()
     val wantedArtists = artistTokens(wanted.artists)
+    val wantedText = normalizeSongText(
+        wanted.title + wanted.album + wanted.subtitle.orEmpty(),
+    )
+    val wantedAlbum = normalizeSongText(wanted.album)
+    fun score(candidate: Track): Int {
+        var value = 0
+        val candidateArtists = artistTokens(candidate.artists)
+        if (candidateArtists.toSet() == wantedArtists.toSet() &&
+            wantedArtists.isNotEmpty()
+        ) {
+            value += 100
+        } else if (wantedArtists.isNotEmpty() &&
+            wantedArtists.all { it in candidateArtists }
+        ) {
+            value += 60
+        }
+        if (wantedAlbum.isNotEmpty() &&
+            normalizeSongText(candidate.album) == wantedAlbum
+        ) {
+            value += 50
+        }
+        return value
+    }
     return candidates.filter { candidate ->
         if (normalizeSongText(candidate.title) != wantedTitle) return@filter false
-        // Artist must overlap when both sides name one; a candidate
-        // with no artist cannot be verified against a named wanted.
+        // 原版原唱：候选标题/专辑/副标题带 live、翻唱、伴奏等版本
+        // 标记而原曲没有的，一律不是原版，直接拒（同名同歌手
+        // 时长相近的 live 版以前就是这样混进来的）。
+        val candidateText = normalizeSongText(
+            candidate.title + candidate.album + candidate.subtitle.orEmpty(),
+        )
+        if (versionMarkers.any { marker ->
+                val normalizedMarker = normalizeSongText(marker)
+                normalizedMarker in candidateText &&
+                    normalizedMarker !in wantedText
+            }
+        ) {
+            return@filter false
+        }
         if (wantedArtists.isNotEmpty()) {
             val candidateArtists = artistTokens(candidate.artists)
             if (candidateArtists.isEmpty()) return@filter false
@@ -468,23 +510,22 @@ private fun sameSongCandidates(wanted: Track, candidates: List<Track>): List<Tra
             }
             if (!overlaps) return@filter false
         }
-        // Duration must agree when the wanted duration is known; an
-        // unknown candidate duration cannot be verified (preview
-        // cuts hide exactly there), so it does not pass.
         if (wanted.durationMs > 0) {
             if (candidate.durationMs <= 0) return@filter false
             val diffMs = kotlin.math.abs(candidate.durationMs - wanted.durationMs)
-            val toleranceMs = maxOf(15_000L, wanted.durationMs * 8 / 100)
+            val toleranceMs = maxOf(10_000L, wanted.durationMs * 5 / 100)
             if (diffMs > toleranceMs) return@filter false
         }
         true
-    }.sortedBy {
-        if (wanted.durationMs > 0 && it.durationMs > 0) {
-            kotlin.math.abs(it.durationMs - wanted.durationMs)
-        } else {
-            Long.MAX_VALUE
-        }
-    }
+    }.sortedWith(
+        compareByDescending<Track> { score(it) }.thenBy {
+            if (wanted.durationMs > 0 && it.durationMs > 0) {
+                kotlin.math.abs(it.durationMs - wanted.durationMs)
+            } else {
+                Long.MAX_VALUE
+            }
+        },
+    )
 }
 
 @Composable
@@ -2516,13 +2557,16 @@ private fun SubPageHeader(
 /** White grouped card on the pink-grey background (iOS grouped list). */
 @Composable
 private fun GroupedCard(content: @Composable () -> Unit) {
+    // 自定义背景时卡面半透明，阴影会透过卡面在内侧形成更深一层
+    // 方块（双层叠色）；此时去阴影，只留单层半透明。行本身无底色。
+    val elevation = if (LocalCustomBackground.current != null) 0.dp else 2.dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
             // 冬季积雪：分组卡顶边接雪（照 PageKit.PageCard）。
             .snowLandingSurface(fullWidthCard = true)
-            .shadow(elevation = 2.dp, shape = RoundedCornerShape(16.dp), clip = false)
+            .shadow(elevation = elevation, shape = RoundedCornerShape(16.dp), clip = false)
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface),
     ) {
@@ -5170,7 +5214,7 @@ private fun MineScreen(
                 Box(
                     modifier = Modifier
                         .size(34.dp)
-                        .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
+                        .shadow(elevation = if (LocalCustomBackground.current != null) 0.dp else 6.dp, shape = CircleShape, clip = false)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
                         .border(
@@ -6047,10 +6091,18 @@ private fun PlaylistDetailScreen(
         coverBytes = likedCoverKey?.let { likedCovers[it] },
         coverUrl = detailCover,
     )
+    // 自定义背景时详情页自己画背景图+遮罩盖住底下页面,
+    // 不再用封面染色实底把背景图吞掉; 没背景保持染色实底。
+    val hasCustomBackground = LocalCustomBackground.current != null
+    Box(modifier = Modifier.fillMaxSize()) {
+    CustomBackgroundBackdrop(modifier = Modifier.fillMaxSize())
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(detailBackground)
+            .background(
+                if (hasCustomBackground) Color.Transparent
+                else detailBackground,
+            )
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         SubPageHeader(
@@ -6427,6 +6479,7 @@ private fun PlaylistDetailScreen(
             )
         }
         }
+    }
     }
     if (pickerOpen) {
         val playlistStore = LibraryData.localPlaylists(context)
@@ -6872,7 +6925,7 @@ private fun SearchRoundButton(
         modifier = Modifier
             .size(size)
             .snowLandingSurface()
-            .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
+            .shadow(elevation = if (LocalCustomBackground.current != null) 0.dp else 6.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(
                 if (active) {
@@ -6912,7 +6965,7 @@ private fun SelectedTabRoundButton(
         modifier = Modifier
             .size(54.dp)
             .snowLandingSurface()
-            .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
+            .shadow(elevation = if (LocalCustomBackground.current != null) 0.dp else 6.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.97f))
             .border(

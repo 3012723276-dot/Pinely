@@ -58,6 +58,24 @@ private fun improved(vararg items: String) =
 /** 内嵌快照：离线兜底，联网拉到更新的安卓段后整表替换。 */
 private val androidChangelog: List<ChangelogRelease> = listOf(
     ChangelogRelease(
+        version = "0.1.3",
+        title = "v0.1.2 → v0.1.3",
+        sections = listOf(
+            added("新增本地歌单右上角三点菜单批量移除。"),
+            fixed(
+                "修复漫游播错版本，如 live 版或翻唱版；现在要求版本对应，播不了就换音源。",
+                "修复自定义背景时本地歌单暗红容器和删除图标重影。",
+                "修复歌单页不显示自定义背景图。",
+                "修复自定义背景时透明卡片里面还有一层更深的方块。",
+            ),
+            improved(
+                "改进封面加载，加入磁盘缓存，看过的封面和头像重启后秒开。",
+                "改进本地歌单，改为长按拖动排序、左滑删除。",
+                "改进本地歌单页布局，尽量照 iOS 的样子。",
+            ),
+        ),
+    ),
+    ChangelogRelease(
         version = "0.1.2",
         title = "v0.1.1 → v0.1.2",
         sections = listOf(

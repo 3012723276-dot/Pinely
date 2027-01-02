@@ -943,12 +943,14 @@ object PreviewDetector {
         return streamDurationMs < trackDurationMs * 85 / 100
     }
 
-    /** True when the stream is far *longer* than the track — a
-     *  wrong-song same-name match (medley, album rip), not this track. */
+    /** True when the stream duration disagrees with the track by
+     *  more than max(15 s, 8%): a same-name live/cover/other-version
+     *  match, not the original. The old rule only caught streams
+     *  60%+ longer, so a live cut 30 s off sailed through. */
     fun isDurationMismatch(trackDurationMs: Long, streamDurationMs: Long?): Boolean {
         if (streamDurationMs == null || streamDurationMs <= 0) return false
         if (trackDurationMs <= 0) return false
-        return streamDurationMs > trackDurationMs * 160 / 100 &&
-            streamDurationMs - trackDurationMs > 90_000
+        val diffMs = kotlin.math.abs(streamDurationMs - trackDurationMs)
+        return diffMs > maxOf(15_000L, trackDurationMs * 8 / 100)
     }
 }
