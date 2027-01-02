@@ -183,6 +183,7 @@ import dev.yuxinqiao.kumone.ui.pages.RecentPlaysPage
 import dev.yuxinqiao.kumone.ui.pages.SettingsPage
 import dev.yuxinqiao.kumone.ui.pages.SodaScenesPage
 import dev.yuxinqiao.kumone.ui.pages.SourceSwitchBanner
+import dev.yuxinqiao.kumone.ui.pages.UpdateChangelogDialog
 import dev.yuxinqiao.kumone.ui.pages.loadExploreCategories
 import dev.yuxinqiao.kumone.ui.pages.loadExplorePlaylists
 import java.io.File
@@ -629,6 +630,7 @@ fun PinelyApp(settings: AppSettings) {
     var sourceBanner by remember { mutableStateOf<String?>(null) }
     var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
     var updateInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var showUpdateChangelog by remember { mutableStateOf(false) }
     var updateProgress by remember { mutableStateOf<Int?>(null) }
     // rememberSaveable：旋转已由 manifest configChanges 挡住不重建，
     // 但深色模式/字体/进程被杀重建时仍要停在播放页，别被关掉。
@@ -2367,15 +2369,25 @@ fun PinelyApp(settings: AppSettings) {
                 onDismissRequest = { if (updateProgress == null) updateInfo = null },
                 title = { Text(t("发现新版本 %@", info.version)) },
                 text = {
-                    Text(
-                        t(
-                            if (updateProgress != null) {
-                                "正在下载更新 ${updateProgress}%，下载完自动打开安装，登录状态与设置保留。"
-                            } else {
-                                "应用内下载并覆盖安装，登录状态与设置保留，不用卸载。"
-                            },
-                        ),
-                    )
+                    Column {
+                        Text(
+                            t(
+                                if (updateProgress != null) {
+                                    "正在下载更新 ${updateProgress}%，下载完自动打开安装，登录状态与设置保留。"
+                                } else {
+                                    "应用内下载并覆盖安装，登录状态与设置保留，不用卸载。"
+                                },
+                            ),
+                        )
+                        if (updateProgress == null) {
+                            TextButton(
+                                onClick = { showUpdateChangelog = true },
+                                contentPadding = PaddingValues(0.dp),
+                            ) {
+                                Text(t("查看更新日志"), color = PinelyColors.SpecifiedBlue)
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(
@@ -2430,6 +2442,15 @@ fun PinelyApp(settings: AppSettings) {
                     ) { Text(t("以后再说")) }
                 },
             )
+        }
+
+        if (showUpdateChangelog) {
+            updateInfo?.let { info ->
+                UpdateChangelogDialog(
+                    version = info.version,
+                    onDismiss = { showUpdateChangelog = false },
+                )
+            }
         }
 
         banner?.let { text ->

@@ -35,6 +35,34 @@ The above is only an introduction to the general content of this update. Please 
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 
+### Android 0.1.5
+
+### **Added**
+
+·Added many unknown bugs.
+·Added a "View Changelog" button to the update dialog, so you can see what changed in the new version before updating.
+
+### **Fixed**
+
+·Fixed in-app update downloads wrongly reporting an invalid download address when the shared release page tag differs from the Android version.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.5
+
+### **新增**
+
+·新增许多未知Bug。
+·新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。
+
+### **修复**
+
+·修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ### Android 0.1.4
 
 ### **Added**

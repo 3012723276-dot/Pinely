@@ -35,6 +35,7 @@ object AppUpdater {
     private val VERSION_PATTERN =
         Regex("""\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?""")
     private val SHA256_PATTERN = Regex("""sha256:[0-9a-f]{64}""")
+    private val SHARED_TAG_PATTERN = Regex("""v\d+\.\d+\.\d+""")
 
     fun canInstall(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
@@ -146,10 +147,15 @@ object AppUpdater {
 
     /**
      * Only this repo's release-asset URLs, with the exact asset name
-     * for the version (shared formal page v<version>) or the legacy
-     * android-v<version> page names. The check in NeteaseRepository
-     * already enforces this; repeating it here means a stale or
-     * hand-built ReleaseInfo cannot point the downloader elsewhere.
+     * for the Android version. On a shared formal page the tag is
+     * the iOS version (e.g. v0.2.2) while the APK asset carries the
+     * Android version (Pinely-Android-0.1.4.apk) — the two differ by
+     * design, so the tag is only shape-checked as vX.Y.Z, never
+     * compared equal to the Android version. Legacy
+     * android-v<version> pages keep their exact tag. The check in
+     * NeteaseRepository already enforces this; repeating it here
+     * means a stale or hand-built ReleaseInfo cannot point the
+     * downloader elsewhere.
      */
     private fun isTrustedDownloadUrl(raw: String, version: String): Boolean {
         if (!raw.startsWith(RELEASE_DOWNLOAD_PREFIX)) return false
@@ -157,7 +163,8 @@ object AppUpdater {
         val parts = rest.split("/")
         if (parts.size != 2) return false
         val (tag, name) = parts
-        return (tag == "v$version" && name == "Pinely-Android-$version.apk") ||
+        return (tag.matches(SHARED_TAG_PATTERN) &&
+            name == "Pinely-Android-$version.apk") ||
             (tag == "android-v$version" &&
                 (name == "Pinely-Android-$version.apk" ||
                     name == "app-release.apk" ||

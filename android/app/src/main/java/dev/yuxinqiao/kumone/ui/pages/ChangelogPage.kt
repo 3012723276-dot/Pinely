@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.yuxinqiao.kumone.ui.PinelyColors
+import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
 import dev.yuxinqiao.kumone.ui.t
 import java.net.HttpURLConnection
 import java.net.URL
@@ -57,6 +60,16 @@ private fun improved(vararg items: String) =
 
 /** 内嵌快照：离线兜底，联网拉到更新的安卓段后整表替换。 */
 private val androidChangelog: List<ChangelogRelease> = listOf(
+    ChangelogRelease(
+        version = "0.1.5",
+        title = "v0.1.4 → v0.1.5",
+        sections = listOf(
+            added("新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。"),
+            fixed(
+                "修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。",
+            ),
+        ),
+    ),
     ChangelogRelease(
         version = "0.1.4",
         title = "v0.1.3 → v0.1.4",
@@ -303,4 +316,37 @@ fun ChangelogPage(onBack: () -> Unit) {
             }
         }
     }
+}
+
+/** 更新弹窗「查看更新日志」：只显示新版那一段，联网拉安卓段、离线用快照。 */
+@Composable
+fun UpdateChangelogDialog(version: String, onDismiss: () -> Unit) {
+    var releases by remember { mutableStateOf(androidChangelog) }
+    LaunchedEffect(Unit) { fetchAndroidChangelog()?.let { releases = it } }
+    val release = releases.firstOrNull { it.version == version } ?: releases.firstOrNull()
+    SnowfallAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(release?.title ?: t("更新日志")) },
+        text = {
+            Column {
+                if (release == null) {
+                    Text(t("更新日志加载失败，请稍后重试"))
+                } else {
+                    release.sections.forEachIndexed { index, section ->
+                        if (index > 0) Spacer(Modifier.height(16.dp))
+                        Text(t(section.heading), fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        section.items.forEach { item ->
+                            Text(item, modifier = Modifier.padding(bottom = 4.dp))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(t("完成"), color = PinelyColors.SpecifiedBlue)
+            }
+        },
+    )
 }
