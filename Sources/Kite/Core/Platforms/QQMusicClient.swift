@@ -1153,6 +1153,51 @@ enum QQMusicClient {
         }
     }
 
+    /// Add/remove a song in QQ「我喜欢」(dirId 201) via
+    /// PlaylistDetailWrite, mirroring Android Beta13. The write
+    /// needs QQ's numeric song id, not the mid; complete it
+    /// through song detail when the ref does not carry it.
+    /// Account-pinned: comm/authst/cookie all come from the
+    /// account active at tap time. Code 0 alone is not proof —
+    /// the caller reads the liked list back.
+    static func setLiked(ref: PlatformTrackRef,
+                         favorite: Bool) async throws {
+        guard let uin = PlatformAccountStore.storedQQUin else {
+            throw ClientError.badResponse
+        }
+        var songID = Int(ref.extra?["songID"] ?? "")
+        if songID == nil || songID! <= 0 {
+            let full = await songDetail(mid: ref.trackID)
+            songID = Int(full?.extra?["songID"] ?? "")
+        }
+        guard let songID, songID > 0 else {
+            throw ClientError.badResponse
+        }
+        let data = try await musicu(
+            module: "music.musicasset.PlaylistDetailWrite",
+            method: favorite ? "AddSonglist" : "DelSonglist",
+            param: ["dirId": 201,
+                    "v_songInfo": [["songType": 0,
+                                    "songId": songID]]],
+            expectedAccountID: uin)
+        let root = (try? jsonObject(data)) ?? [:]
+        let code = (dict(root["req_1"])["code"] as? NSNumber)?.intValue
+        if code != 0 { throw ClientError.apiCode(code ?? -1) }
+    }
+
+    /// Read-back for setLiked: is the song in the active
+    /// account's「我喜欢」right now? Throws when signed out or
+    /// the liked playlist cannot be found, so the caller never
+    /// mistakes "could not check" for "not there".
+    static func likedContains(trackID: String) async throws -> Bool {
+        let playlists = try await userPlaylists()
+        guard let liked = likedPlaylist(in: playlists) else {
+            throw ClientError.badResponse
+        }
+        let detail = try await playlistDetail(id: liked.playlistID)
+        return detail.tracks.contains { $0.trackID == trackID }
+    }
+
     /// Signed-in account profile (nickname/avatar/绿钻·SVIP level)
     /// for the account switcher. Nickname/avatar come from the
     /// musicu login-user-info module, falling back to the

@@ -12,6 +12,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -37,6 +38,9 @@ import kotlinx.coroutines.withContext
  *   「我的」已下载/资料库 row icons, 漫游「开始漫游」button, 添加账号,
  *   and active items in the player bottom bar. Nothing else may use blue.
  */
+/** Opaque page background for overlay pages (playlist detail/player/comments/onboarding). With a custom background image colorScheme.background is Transparent so the image shows through base pages; an overlay using it would show the covered page bleeding through (歌单页与我的页重叠). Overlays must use this instead. */
+val LocalOpaquePageBackground = compositionLocalOf { Color(0xFFF2EDF0) }
+
 object PinelyColors {
     /** 收藏爱心 / 「我喜欢的音乐」. */
     val FavoriteRed: Color = Color(0xFFFF2D55)
@@ -240,7 +244,10 @@ fun PinelyTheme(
         )
     }
     val customBackground by rememberCustomBackground(customBackgroundPath)
-    CompositionLocalProvider(LocalDensity provides scaledDensity) {
+    CompositionLocalProvider(
+        LocalDensity provides scaledDensity,
+        LocalOpaquePageBackground provides ambientBackground,
+    ) {
         MaterialTheme(
             // With a custom image the page background must be transparent
             // or every page's opaque background box would hide the image;

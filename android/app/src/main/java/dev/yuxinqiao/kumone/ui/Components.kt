@@ -1660,9 +1660,13 @@ fun GlassPill(
     Box(
         modifier = modifier
             .snowLandingSurface()
-            .shadow(elevation = 14.dp, shape = shape, clip = false)
+            // Near-opaque + light shadow: at 0.82 alpha the list row
+            // scrolling underneath （抖音收藏文字/图标） bled through
+            // the tab capsule, and the 14dp shadow showed as a black
+            // blob at the pill corners.
+            .shadow(elevation = 6.dp, shape = shape, clip = false)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.97f))
             .border(
                 width = 0.7.dp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),

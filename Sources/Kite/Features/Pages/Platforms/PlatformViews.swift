@@ -111,10 +111,10 @@ struct PlatformTrackRow: View {
     /// （播放/下载/下一首播放/添加到「我喜欢」/收藏到歌单…/
     /// 添加到本地歌单…/查看专辑/查看歌手/复制链接） for
     /// QQ音乐/汽水音乐/插件平台/聚合 rows. 我喜欢 is the
-    /// cross-platform favorites heart already on the row;
-    /// 收藏到歌单… and 添加到本地歌单… both open the local
-    /// playlist sheet (QQ/汽水 have no verified write API
-    /// for their own playlists yet — never fake a sync).
+    /// cross-platform favorites heart already on the row —
+    /// toggling it also syncs to that platform's own「我喜欢」
+    /// (CrossPlatformFavoritesStore); 收藏到歌单… and
+    /// 添加到本地歌单… both open the local playlist sheet.
     @ViewBuilder
     private var contextMenuItems: some View {
         Button("播放") {

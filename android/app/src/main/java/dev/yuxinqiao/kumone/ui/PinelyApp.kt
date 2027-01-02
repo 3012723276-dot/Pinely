@@ -2242,7 +2242,7 @@ fun PinelyApp(settings: AppSettings) {
           Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
+                .background(LocalOpaquePageBackground.current)
                 .pointerInput(Unit) { detectTapGestures { } },
           ) {
             CompositionLocalProvider(
@@ -2287,7 +2287,7 @@ fun PinelyApp(settings: AppSettings) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
+                    .background(LocalOpaquePageBackground.current)
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .pointerInput(Unit) { detectTapGestures { } },
@@ -2415,7 +2415,7 @@ fun PinelyApp(settings: AppSettings) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
+                    .background(LocalOpaquePageBackground.current)
                     .statusBarsPadding()
                     .navigationBarsPadding(),
             ) {
@@ -2461,7 +2461,11 @@ private fun LargeTitleHeader(title: String) {
 }
 
 @Composable
-private fun SubPageHeader(title: String, onBack: () -> Unit) {
+private fun SubPageHeader(
+    title: String,
+    onBack: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2495,7 +2499,9 @@ private fun SubPageHeader(title: String, onBack: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
+        trailing?.invoke()
     }
 }
 
@@ -5854,6 +5860,10 @@ private fun PlaylistDetailScreen(
     var loading by remember(playlist.id) { mutableStateOf(false) }
     var error by remember(playlist.id) { mutableStateOf<String?>(null) }
     var playlistQuery by remember(playlist.id) { mutableStateOf("") }
+    // 右上角三点菜单: 下载全部 / 导入到本地歌单 (原播放行两圆钮)。
+    var moreOpen by remember(playlist.id, playlist.platform) {
+        mutableStateOf(false)
+    }
     // 批量添加到歌单多选: long-press a track or tap 多选 to enter;
     // the target is always a local playlist, never a platform one.
     var selecting by remember(playlist.id, playlist.platform) {
@@ -6002,7 +6012,7 @@ private fun PlaylistDetailScreen(
     )
     val likedCovers by LibLikedCoverStore.covers.collectAsState()
     val detailBackground = rememberCoverTintedBackground(
-        base = MaterialTheme.colorScheme.background,
+        base = LocalOpaquePageBackground.current,
         darkTheme = androidx.compose.foundation.isSystemInDarkTheme(),
         coverBytes = likedCoverKey?.let { likedCovers[it] },
         coverUrl = detailCover,
@@ -6013,7 +6023,88 @@ private fun PlaylistDetailScreen(
             .background(detailBackground)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        SubPageHeader(title = t("歌单"), onBack = onBack)
+        SubPageHeader(
+            title = t("歌单"),
+            onBack = onBack,
+            trailing = {
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme.surface
+                                    .copy(alpha = 0.75f),
+                            )
+                            .border(
+                                width = 0.7.dp,
+                                color = MaterialTheme.colorScheme.onSurface
+                                    .copy(alpha = 0.08f),
+                                shape = CircleShape,
+                            )
+                            .clickable { moreOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PinelyIcon(
+                            glyph = PinelyGlyph.More,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            size = 18.dp,
+                        )
+                    }
+                    SnowfallDropdownMenu(
+                        expanded = moreOpen,
+                        onDismissRequest = { moreOpen = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(t("下载全部")) },
+                            leadingIcon = {
+                                PinelyIcon(
+                                    glyph = PinelyGlyph.DownloadCircle,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                    size = 17.dp,
+                                )
+                            },
+                            enabled = tracks.isNotEmpty(),
+                            onClick = {
+                                moreOpen = false
+                                LibraryData.downloads(context)
+                                    .enqueueAll(tracks)
+                                env.message(t("已加入下载"))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(t("导入到本地歌单")) },
+                            leadingIcon = {
+                                PinelyIcon(
+                                    glyph = PinelyGlyph.Plus,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                    size = 16.dp,
+                                )
+                            },
+                            enabled = tracks.isNotEmpty(),
+                            onClick = {
+                                moreOpen = false
+                                val (imported, count) = LibraryData
+                                    .localPlaylists(context)
+                                    .importAsLocalPlaylist(
+                                        name = detailName.ifBlank {
+                                            playlist.platform.displayName
+                                        },
+                                        intro = "从${playlist.platform.displayName}同步导入",
+                                        tracks = tracks,
+                                    )
+                                env.message(
+                                    "已导入到本地歌单「${imported.name}」" +
+                                        "（$count 首）",
+                                )
+                            },
+                        )
+                    }
+                }
+            },
+        )
         Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             item {
@@ -6126,63 +6217,6 @@ private fun PlaylistDetailScreen(
                             )
                             Spacer(Modifier.width(7.dp))
                             Text(t("随机播放"), style = MaterialTheme.typography.titleSmall)
-                        }
-                        // iOS PlatformViews header: download circle +
-                        // plus circle （收藏 = 导入到本地歌单）, 38dp,
-                        // primary at 6% on a circle.
-                        Spacer(Modifier.width(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    MaterialTheme.colorScheme.onSurface
-                                        .copy(alpha = 0.06f),
-                                )
-                                .clickable(enabled = tracks.isNotEmpty()) {
-                                    LibraryData.downloads(context)
-                                        .enqueueAll(tracks)
-                                    env.message(t("已加入下载"))
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            PinelyIcon(
-                                glyph = PinelyGlyph.DownloadCircle,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                size = 17.dp,
-                            )
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    MaterialTheme.colorScheme.onSurface
-                                        .copy(alpha = 0.06f),
-                                )
-                                .clickable(enabled = tracks.isNotEmpty()) {
-                                    val (imported, count) = LibraryData
-                                        .localPlaylists(context)
-                                        .importAsLocalPlaylist(
-                                            name = detailName.ifBlank {
-                                                playlist.platform.displayName
-                                            },
-                                            intro = "从${playlist.platform.displayName}同步导入",
-                                            tracks = tracks,
-                                        )
-                                    env.message(
-                                        "已导入到本地歌单「${imported.name}」" +
-                                            "（$count 首）",
-                                    )
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            PinelyIcon(
-                                glyph = PinelyGlyph.Plus,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                size = 16.dp,
-                            )
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -6808,13 +6842,13 @@ private fun SearchRoundButton(
         modifier = Modifier
             .size(size)
             .snowLandingSurface()
-            .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
+            .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
             .background(
                 if (active) {
                     MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f)
                 } else {
-                    MaterialTheme.colorScheme.surface.copy(alpha = 0.82f)
+                    MaterialTheme.colorScheme.surface.copy(alpha = 0.97f)
                 },
             )
             .border(
@@ -6848,9 +6882,9 @@ private fun SelectedTabRoundButton(
         modifier = Modifier
             .size(54.dp)
             .snowLandingSurface()
-            .shadow(elevation = 14.dp, shape = CircleShape, clip = false)
+            .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.82f))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.97f))
             .border(
                 width = 0.7.dp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),

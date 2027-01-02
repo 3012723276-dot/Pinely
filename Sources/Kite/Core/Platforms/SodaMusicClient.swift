@@ -3533,6 +3533,62 @@ enum SodaMusicClient {
         }
     }
 
+    /// Add/remove a song in 汽水「我喜欢」via the pc collection
+    /// endpoints, mirroring Android Beta13
+    /// (`pc/me/collection/media[/delete]`, JSON media list).
+    /// Account-pinned through fetch's expectedAccountID; a
+    /// status_code other than 0/absent is a failure, and the
+    /// caller still reads the liked list back — HTTP 200 alone
+    /// proves nothing.
+    static func setLiked(ref: PlatformTrackRef,
+                         favorite: Bool) async throws {
+        guard let accountID = PlatformAccountStore
+                .activeQishuiAccountID,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: accountID) != nil,
+              !ref.trackID.isEmpty
+        else { throw ClientError.playlistSyncUnavailable }
+        let path = favorite ? "pc/me/collection/media"
+            : "pc/me/collection/media/delete"
+        var components = URLComponents(
+            string: "https://api.qishui.com/luna/\(path)")!
+        components.queryItems = baseQueryItems()
+        var body: [String: Any] = ["media": [[
+            "id": ref.trackID,
+            "type": ref.extra?["mediaType"] ?? "track"]]]
+        if favorite { body["scene"] = "" }
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = "POST"
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: body)
+        let data = try await fetch(request,
+                                   expectedAccountID: accountID)
+        if let code = statusCode(data), code != 0 {
+            await logFailure(
+                "汽水收藏同步失败 status_code=\(code)")
+            throw ClientError.badResponse
+        }
+    }
+
+    /// Read-back for setLiked: is the song in the active
+    /// account's「我喜欢」right now? Throws when the liked
+    /// playlist cannot be loaded, so "could not check" is
+    /// never mistaken for "not there".
+    static func likedContains(ref: PlatformTrackRef) async throws -> Bool {
+        let playlists = try await userPlaylists()
+        guard let liked = likedPlaylist(in: playlists) else {
+            throw ClientError.playlistSyncUnavailable
+        }
+        let detail = try await playlistDetail(id: liked.playlistID)
+        let type = ref.extra?["mediaType"] ?? "track"
+        return detail.tracks.contains {
+            $0.trackID == ref.trackID
+                && ($0.extra?["mediaType"] ?? "track") == type
+        }
+    }
+
     /// Signed-in account profile (nickname/avatar/membership) for
     /// the account switcher. Luna has no documented profile
     /// endpoint and may demand request signing; when every
