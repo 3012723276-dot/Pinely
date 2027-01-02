@@ -1,9 +1,19 @@
 package dev.yuxinqiao.kumone.data
 
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.URI
+import java.security.KeyStore
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -129,7 +139,7 @@ internal object DurableStore {
     }
 
     /**
-     * Copy [file] to `<name>.corrupt-<hash8>` beside it (once per
+     * Copy [file] to `<name>.corrupt-<hash16>` beside it (once per
      * distinct content), fsynced. Returns the backup, or null when
      * there was nothing to back up / the copy failed.
      */
@@ -167,7 +177,7 @@ internal object DurableStore {
     ) {
         if (raw.isNullOrBlank() || raw.trim() == "[]") return
         val backupKey = "$key.corrupt-backup"
-        if (prefs.getString(backupKey, null) == raw) return
+        if (safeString(prefs, backupKey) == raw) return
         // commit: the backup must be durable before the caller
         // rewrites the salvaged value over the original.
         prefs.edit().putString(backupKey, raw).commit()
@@ -179,11 +189,19 @@ internal object DurableStore {
      * false (previous file untouched, temp kept for salvage) when
      * any step fails — never truncates [file] in place.
      */
-    fun writeTextAtomically(file: File, text: String): Boolean {
+    fun writeTextAtomically(file: File, text: String): Boolean =
+        synchronized(this) { writeTextAtomicallyLocked(file, text) }
+
+    private fun writeTextAtomicallyLocked(file: File, text: String): Boolean {
         val directory = file.parentFile ?: return false
         return runCatching {
             directory.mkdirs()
-            val tmp = File(directory, file.name + ".tmp")
+            // Unique temp name: a fixed `<name>.tmp` let concurrent
+            // writers truncate each other's temp file mid-write.
+            val tmp = File(
+                directory,
+                file.name + ".tmp-" + UUID.randomUUID().toString(),
+            )
             FileOutputStream(tmp).use { stream ->
                 stream.write(text.toByteArray(Charsets.UTF_8))
                 stream.flush()
@@ -203,6 +221,69 @@ internal object DurableStore {
         }.getOrDefault(false)
     }
 
+    // ---- Type-safe preference reads ----
+    // A value stored under the wrong type (hand-edited prefs, an old
+    // build's shape) makes getString/getBoolean throw ClassCastException
+    // and crash the reader. These return the default instead and drop
+    // the poisoned key so it cannot crash every later launch.
+
+    fun safeString(prefs: SharedPreferences, key: String): String? =
+        try {
+            prefs.getString(key, null)
+        } catch (_: ClassCastException) {
+            prefs.edit().remove(key).apply()
+            RunLog.warn("store", "本地数据字段类型损坏，已清除该字段（$key）")
+            null
+        }
+
+    fun safeBoolean(
+        prefs: SharedPreferences,
+        key: String,
+        default: Boolean,
+    ): Boolean = try {
+        prefs.getBoolean(key, default)
+    } catch (_: ClassCastException) {
+        prefs.edit().remove(key).apply()
+        default
+    }
+
+    fun safeInt(prefs: SharedPreferences, key: String, default: Int): Int =
+        try {
+            prefs.getInt(key, default)
+        } catch (_: ClassCastException) {
+            prefs.edit().remove(key).apply()
+            default
+        }
+
+    fun safeLong(prefs: SharedPreferences, key: String, default: Long): Long =
+        try {
+            prefs.getLong(key, default)
+        } catch (_: ClassCastException) {
+            prefs.edit().remove(key).apply()
+            default
+        }
+
+    /**
+     * Read at most [maxBytes] from [input]; throws IllegalStateException
+     * past the cap instead of buffering an unbounded response body
+     * into memory (a hostile/broken endpoint must not OOM the app).
+     */
+    fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalStateException("响应过大，已拒绝（上限 $maxBytes 字节）")
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
     /** Best-effort directory fsync so the rename itself is durable. */
     private fun syncDirectory(directory: File?) {
         if (directory == null) return
@@ -220,8 +301,119 @@ internal object DurableStore {
             hash = hash xor (byte.toLong() and 0xff)
             hash *= 1099511628211L
         }
+        // Full 64-bit hash: the old 8-hex (32-bit) suffix collided
+        // often enough that one corrupt archive could shadow another.
         return java.lang.Long.toUnsignedString(hash, 16).padStart(16, '0')
-            .take(8)
+    }
+}
+
+
+/**
+ * Credential encryption at rest: AndroidKeyStore AES-256-GCM, no new
+ * dependency. Stored shape `enc:v1:<base64 iv>:<base64 ciphertext>`.
+ * Plain values (pre-migration) decrypt as themselves so callers can
+ * migrate on read; [encryptOrPlain] falls back to the plain value
+ * when the Keystore is unavailable (logged) rather than losing the
+ * login — the next successful save retries encryption.
+ */
+internal object CredentialCipher {
+    private const val PREFIX = "enc:v1:"
+    private const val ALIAS = "pinely-credential-v1"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+    fun isEncrypted(value: String?): Boolean =
+        value != null && value.startsWith(PREFIX)
+
+    /** Encrypt, or return [plain] unchanged on Keystore failure. */
+    fun encryptOrPlain(plain: String): String = try {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        PREFIX +
+            Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+    } catch (error: Exception) {
+        RunLog.warn(
+            "store",
+            "凭据加密不可用，本次仍以明文保存登录态（下次保存重试）",
+            error,
+        )
+        plain
+    }
+
+    /**
+     * Decrypt an `enc:v1:` value; plain values pass through (legacy
+     * migration). Null when an encrypted value cannot be decrypted
+     * (key lost/rotated) — callers must treat that as unreadable and
+     * must NOT overwrite the stored value with an empty archive.
+     */
+    fun decryptOrPlain(value: String?): String? {
+        if (value == null || !value.startsWith(PREFIX)) return value
+        return try {
+            val parts = value.removePrefix(PREFIX).split(":")
+            if (parts.size != 2) return null
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE, secretKey(),
+                GCMParameterSpec(128, iv),
+            )
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        } catch (error: Exception) {
+            RunLog.warn("store", "凭据解密失败，已保留原密文未覆写", error)
+            null
+        }
+    }
+
+    @Synchronized
+    private fun secretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null)
+        }
+        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or
+                    KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    /** Delete a local avatar file (file:// or plain path under app
+     *  storage); content:// picker URIs are not ours to delete. */
+    fun deleteLocalAvatarFile(
+        uri: String?,
+        vararg roots: File,
+    ) {
+        if (uri.isNullOrBlank()) return
+        val path = when {
+            uri.startsWith("file://") ->
+                runCatching { URI(uri).path }.getOrNull()
+            uri.startsWith("/") -> uri
+            else -> null
+        } ?: return
+        val file = File(path)
+        val canonical = runCatching { file.canonicalPath }.getOrNull()
+            ?: return
+        val underRoot = roots.any { root ->
+            val rootPath = runCatching { root.canonicalPath }.getOrNull()
+            rootPath != null &&
+                (canonical == rootPath ||
+                    canonical.startsWith(rootPath + File.separator))
+        }
+        if (underRoot) runCatching { file.delete() }
     }
 }
 

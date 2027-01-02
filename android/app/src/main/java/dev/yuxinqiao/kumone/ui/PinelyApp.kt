@@ -142,9 +142,12 @@ import dev.yuxinqiao.kumone.data.netease.RoamingMode
 import dev.yuxinqiao.kumone.data.netease.RoamingPlaybackState
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceScheduler
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceStore
+import dev.yuxinqiao.kumone.data.plugins.GreyResolution
 import dev.yuxinqiao.kumone.data.plugins.LambdaGreySource
 import dev.yuxinqiao.kumone.data.plugins.PluginAudioSources
 import dev.yuxinqiao.kumone.data.plugins.PluginManager
+import dev.yuxinqiao.kumone.data.plugins.PlatformSearchRequest
+import dev.yuxinqiao.kumone.data.plugins.PluginCapability
 import dev.yuxinqiao.kumone.data.plugins.PluginQuality
 import dev.yuxinqiao.kumone.data.plugins.PluginRuntime
 import dev.yuxinqiao.kumone.data.plugins.PreviewDetector
@@ -196,6 +199,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -248,7 +252,7 @@ private data class TrackListRoute(val title: String, val kind: TrackListKind)
  */
 private val PinelyTabSaver = listSaver<PinelyTab, String>(
     save = { listOf(it.name) },
-    restore = { runCatching { PinelyTab.valueOf(it[0]) }.getOrDefault(PinelyTab.Recommend) },
+    restore = { catching { PinelyTab.valueOf(it[0]) }.getOrDefault(PinelyTab.Recommend) },
 )
 
 private val SubPageSaver = listSaver<SubPage?, String>(
@@ -261,7 +265,7 @@ private val TrackListRouteSaver = listSaver<TrackListRoute?, String>(
     restore = { saved ->
         if (saved.size < 2) null else TrackListRoute(
             title = saved[0],
-            kind = runCatching { TrackListKind.valueOf(saved[1]) }
+            kind = catching { TrackListKind.valueOf(saved[1]) }
                 .getOrDefault(TrackListKind.Favorites),
         )
     },
@@ -280,7 +284,7 @@ private val PlaylistSaver = listSaver<Playlist?, Any>(
     restore = { saved ->
         if (saved.size < 7) null else Playlist(
             id = saved[0] as String,
-            platform = runCatching { MusicPlatform.valueOf(saved[1] as String) }
+            platform = catching { MusicPlatform.valueOf(saved[1] as String) }
                 .getOrDefault(MusicPlatform.NETEASE),
             name = saved[2] as String,
             coverUrl = (saved[3] as String).ifEmpty { null },
@@ -306,7 +310,7 @@ private val TrackSaver = listSaver<Track?, Any>(
     restore = { saved ->
         if (saved.size < 10) null else Track(
             id = saved[0] as String,
-            platform = runCatching { MusicPlatform.valueOf(saved[1] as String) }
+            platform = catching { MusicPlatform.valueOf(saved[1] as String) }
                 .getOrDefault(MusicPlatform.NETEASE),
             title = saved[2] as String,
             artists = saved[3] as String,
@@ -383,6 +387,8 @@ private class PinelyEnv(
     val openComments: (Track) -> Unit,
     val switchSource: (Track, MusicPlatform) -> Unit,
     val accountsChanged: () -> Unit,
+    /** 手动切插件音源后清双路发声表 (插件无平台归属)。 */
+    val clearServingTrack: (String) -> Unit,
     val commonPlatformChanged: () -> Unit,
     val refresh: () -> Unit,
 )
@@ -411,6 +417,18 @@ private fun FfiPlaylistSummary.toPlaylist(): Playlist = Playlist(
  * Turns any failure into a plain-language sentence for the screen.
  * The raw error (decoder text, HTTP codes) goes to the log only.
  */
+/** runCatching that never swallows cancellation: a cancelled
+ *  coroutine must unwind, not fall into error handling that then
+ *  writes state / retries / logs a fake failure. */
+private inline fun <T> catching(block: () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        Result.failure(error)
+    }
+
 private fun humanError(fallback: String, error: Throwable?): String {
     // Into RunLog, not just logcat: this is the funnel most UI failures
     // pass through （首页/搜索/歌单/登录）, and logcat-only meant the
@@ -429,17 +447,25 @@ private fun humanError(fallback: String, error: Throwable?): String {
  * stayed on screen through Beta11.
  */
 private fun currentVersionName(context: Context): String =
-    runCatching {
+    catching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
     }.getOrNull()?.takeIf { it.isNotBlank() } ?: "未知"
 
 /**
- * Cross-platform same-song verification: a same-title hit on another
- * platform is only the same song when the artist overlaps AND the
- * duration agrees. Title-only matching (the old filter) happily
- * played a different artist's same-name song, a live/remix version,
- * or a 60 s preview cut whose title matched. Candidates come back
- * closest-duration first.
+ * Cross-platform same-song verification (strict, user rule
+ * 对应版本严格匹配）: a same-title hit on another platform is
+ * only the same song when ALL of these hold —
+ * - normalised titles are exactly equal;
+ * - both sides name an artist and the artist tokens overlap
+ *   exactly (no substring matching: 王菲 must not match 王菲菲，
+ *   and a wanted track with no artist never matches);
+ * - the version-marker sets （现场/live/翻唱/伴奏/…) extracted
+ *   with word boundaries are identical on both sides (the old
+ *   substring test matched "live" inside "alive" and let a
+ *   marker on the wanted side wave through any candidate);
+ * - both durations are known and agree within tolerance
+ *   (hard gate: unknown duration on either side rejects).
+ * Candidates come back closest-duration first.
  */
 private fun normalizeSongText(text: String): String =
     text.lowercase().filter { it.isLetterOrDigit() }
@@ -456,24 +482,52 @@ private val versionMarkers = listOf(
     "女声版", "男声版", "童声版", "粤语版", "国语版", "日语版", "韩语版",
 )
 
+/** Splits title/album/subtitle into segments on brackets and
+ *  separators so markers match as whole words/segments, never as
+ *  substrings of a longer word. */
+private fun songTextSegments(track: Track): List<String> =
+    listOf(track.title, track.album, track.subtitle.orEmpty())
+        .flatMap { text ->
+            text.lowercase().split(
+                ' ', '(', ')', '（', '）', '[', ']', '【', '】',
+                '-', '—', '_', '/', '·', ':', '：', ',', '，',
+            )
+        }
+        .map { normalizeSongText(it) }
+        .filter { it.isNotEmpty() }
+
+private fun versionMarkerSet(track: Track): Set<String> {
+    val segments = songTextSegments(track)
+    return versionMarkers.filter { marker ->
+        val normalized = normalizeSongText(marker)
+        segments.any { segment ->
+            segment == normalized ||
+                // CJK version suffixes: 现场版 / 钢琴版 style segments
+                // where the marker is the whole segment plus 版.
+                segment == normalized + "版" ||
+                // A segment that is exactly the marker with a
+                // trailing version word, e.g. "liveversion".
+                segment == normalized + "version"
+        }
+    }.toSet()
+}
+
 private fun sameSongCandidates(wanted: Track, candidates: List<Track>): List<Track> {
     val wantedTitle = normalizeSongText(wanted.title)
     if (wantedTitle.isEmpty()) return emptyList()
+    // 歌手必填：no artist on the wanted side, no cross-platform match.
     val wantedArtists = artistTokens(wanted.artists)
-    val wantedText = normalizeSongText(
-        wanted.title + wanted.album + wanted.subtitle.orEmpty(),
-    )
+    if (wantedArtists.isEmpty()) return emptyList()
+    // 时长硬门：unknown wanted duration never matches.
+    if (wanted.durationMs <= 0) return emptyList()
+    val wantedMarkers = versionMarkerSet(wanted)
     val wantedAlbum = normalizeSongText(wanted.album)
     fun score(candidate: Track): Int {
         var value = 0
         val candidateArtists = artistTokens(candidate.artists)
-        if (candidateArtists.toSet() == wantedArtists.toSet() &&
-            wantedArtists.isNotEmpty()
-        ) {
+        if (candidateArtists.toSet() == wantedArtists.toSet()) {
             value += 100
-        } else if (wantedArtists.isNotEmpty() &&
-            wantedArtists.all { it in candidateArtists }
-        ) {
+        } else if (wantedArtists.all { it in candidateArtists }) {
             value += 60
         }
         if (wantedAlbum.isNotEmpty() &&
@@ -485,50 +539,47 @@ private fun sameSongCandidates(wanted: Track, candidates: List<Track>): List<Tra
     }
     return candidates.filter { candidate ->
         if (normalizeSongText(candidate.title) != wantedTitle) return@filter false
-        // 原版原唱：候选标题/专辑/副标题带 live、翻唱、伴奏等版本
-        // 标记而原曲没有的，一律不是原版，直接拒（同名同歌手
-        // 时长相近的 live 版以前就是这样混进来的）。
-        val candidateText = normalizeSongText(
-            candidate.title + candidate.album + candidate.subtitle.orEmpty(),
-        )
-        if (versionMarkers.any { marker ->
-                val normalizedMarker = normalizeSongText(marker)
-                normalizedMarker in candidateText &&
-                    normalizedMarker !in wantedText
-            }
-        ) {
-            return@filter false
-        }
-        if (wantedArtists.isNotEmpty()) {
-            val candidateArtists = artistTokens(candidate.artists)
-            if (candidateArtists.isEmpty()) return@filter false
-            val overlaps = wantedArtists.any { wantedArtist ->
-                candidateArtists.any { candidateArtist ->
-                    candidateArtist == wantedArtist ||
-                        (wantedArtist.length >= 2 &&
-                            candidateArtist.contains(wantedArtist)) ||
-                        (candidateArtist.length >= 2 &&
-                            wantedArtist.contains(candidateArtist))
-                }
-            }
-            if (!overlaps) return@filter false
-        }
-        if (wanted.durationMs > 0) {
-            if (candidate.durationMs <= 0) return@filter false
-            val diffMs = kotlin.math.abs(candidate.durationMs - wanted.durationMs)
-            val toleranceMs = maxOf(10_000L, wanted.durationMs * 5 / 100)
-            if (diffMs > toleranceMs) return@filter false
-        }
+        // 版本标记词边界 + 双方集合一致：a live wanted track only
+        // matches a live candidate, a studio track never matches
+        // a live/cover/伴奏 candidate.
+        if (versionMarkerSet(candidate) != wantedMarkers) return@filter false
+        val candidateArtists = artistTokens(candidate.artists)
+        if (candidateArtists.isEmpty()) return@filter false
+        // Exact token overlap only.
+        if (wantedArtists.none { it in candidateArtists }) return@filter false
+        if (candidate.durationMs <= 0) return@filter false
+        val diffMs = kotlin.math.abs(candidate.durationMs - wanted.durationMs)
+        val toleranceMs = maxOf(10_000L, wanted.durationMs * 5 / 100)
+        if (diffMs > toleranceMs) return@filter false
         true
     }.sortedWith(
         compareByDescending<Track> { score(it) }.thenBy {
-            if (wanted.durationMs > 0 && it.durationMs > 0) {
-                kotlin.math.abs(it.durationMs - wanted.durationMs)
-            } else {
-                Long.MAX_VALUE
-            }
+            kotlin.math.abs(it.durationMs - wanted.durationMs)
         },
     )
+}
+
+/** Settings quality -> plugin/grey-chain quality (the grey chain
+ *  used to hardcode LOSSLESS, ignoring the 音质 setting). */
+private fun pluginQualityFor(quality: AudioQuality): PluginQuality =
+    when (quality) {
+        AudioQuality.STANDARD, AudioQuality.NAC -> PluginQuality.STANDARD
+        AudioQuality.HIGHER -> PluginQuality.HIGHER
+        AudioQuality.EXHIGH -> PluginQuality.EXHIGH
+        AudioQuality.LOSSLESS -> PluginQuality.LOSSLESS
+        AudioQuality.HIRES, AudioQuality.ZHENPIN, AudioQuality.ATMOS ->
+            PluginQuality.HIRES
+    }
+
+/** Rank of a neteaseLevel-style quality string, for comparing a
+ *  downloaded file's quality against the selected tier. */
+private fun qualityRank(level: String): Int = when (level.lowercase()) {
+    "standard" -> 0
+    "higher" -> 1
+    "exhigh" -> 2
+    "lossless" -> 3
+    "hires" -> 4
+    else -> 0
 }
 
 @Composable
@@ -537,16 +588,22 @@ fun PinelyApp(settings: AppSettings) {
     // t() reads I18n.current, so switching re-localizes in place.
     SideEffect { I18n.sync(settings) }
     val context = LocalContext.current
+    // Long-lived objects (engine, clients, plugin manager, roaming)
+    // must hold the application context, never the Activity: the
+    // engine outlives recreation in PlaybackService, and an Activity
+    // reference inside it (or its callbacks) leaked the whole
+    // composition. UI-only work below still uses [context].
+    val appContext = remember { context.applicationContext }
     val appVersionName = remember { currentVersionName(context) }
-    val repository = remember { NeteaseRepository(context) }
-    val store = remember { LocalStore(context) }
+    val repository = remember { NeteaseRepository(appContext) }
+    val store = remember { LocalStore(appContext) }
     // Process-wide engine: Activity recreation (rotation, dark-mode or
     // font-scale change — no configChanges in the manifest) must not
     // spawn a fresh engine with an empty queue while PlaybackService
     // keeps playing; that left currentTrack null and the mini player
     // gone mid-song. Reuse the live instance (release() clears it).
-    val engine = remember { PlayerEngine.activeInstance ?: PlayerEngine(context) }
-    val clients = remember { PlatformClients.create(context, repository) }
+    val engine = remember { PlayerEngine.activeInstance ?: PlayerEngine(appContext) }
+    val clients = remember { PlatformClients.create(appContext, repository) }
     // Plugin runtime (lx protocol, QuickJS): manager seeds the bundled
     // Pinely aggregate source on first run; rows sync into 查看音源 via LocalStore adapter.
     val pluginRuntimeRef = remember { arrayOfNulls<PluginRuntime>(1) }
@@ -557,9 +614,9 @@ fun PinelyApp(settings: AppSettings) {
                 store.saveAudioSources(items)
         }
         PluginManager(
-            context,
+            appContext,
             onPluginsChanged = { plugins ->
-                runCatching { PluginAudioSources.sync(adapter, plugins) }
+                catching { PluginAudioSources.sync(adapter, plugins) }
                     .onFailure { RunLog.warn("plugin", "插件音源行同步失败", it) }
             },
             onInvalidate = { id -> pluginRuntimeRef[0]?.invalidate(id) },
@@ -581,7 +638,7 @@ fun PinelyApp(settings: AppSettings) {
     }
     // Roaming: 网易云/汽水 only, 网易云 default (iOS screenshot default).
     val roamingEngine = remember {
-        val web = NeteaseWebClient(context)
+        val web = NeteaseWebClient(appContext)
         val neteaseProvider = NeteaseRoamingProvider(web)
         val soda = clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
         RoamingEngine(
@@ -630,7 +687,12 @@ fun PinelyApp(settings: AppSettings) {
         mutableStateOf<Track?>(null)
     }
     var sourceBanner by remember { mutableStateOf<String?>(null) }
-    var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
+    // Sleep timer as a persisted deadline, not a minute count:
+    // recreation used to restart the full duration, and expiry
+    // during resolve was dropped because isPlaying was false.
+    var sleepDeadlineMs by rememberSaveable {
+        mutableLongStateOf(uiPrefs.getLong("sleep_deadline_ms", 0L))
+    }
     var updateInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
     var showUpdateChangelog by remember { mutableStateOf(false) }
     var announcement by remember { mutableStateOf<RemoteAnnouncement?>(null) }
@@ -771,6 +833,22 @@ fun PinelyApp(settings: AppSettings) {
         )
     }
     var lyricsLoading by remember { mutableStateOf(false) }
+    // Single-flight lyrics fetch: onTrackStarted, the current-track
+    // effect, the player-open effect and the engine's lock-screen
+    // fetch used to race up to four identical requests per song.
+    val lyricsFetchInFlight = remember { mutableSetOf<String>() }
+    // Start/finish reporting serialised in callback order: fired
+    // as independent launches, a fast skip could deliver finish
+    // before start. Callbacks run on the engine scope (not the
+    // composition scope), so recreation cannot drop or leak them.
+    val reportMutex = remember { kotlinx.coroutines.sync.Mutex() }
+    // 双路时长上报: 队列曲 key -> 实际发声的跨平台曲目
+    // (QQ/汽水同名兜底命中的那首)。同平台/插件/本地/下载
+    // 发声不入表 = 只记队列平台一份, 不双倍。解析链每次
+    // 返回前写表 (含预取), 开播/结算按表双路各报。
+    val servingTracks = remember {
+        java.util.concurrent.ConcurrentHashMap<String, Track>()
+    }
     // First launch: full-screen onboarding until seen (iOS IOSMainWindow).
     var showOnboarding by remember {
         mutableStateOf(!settings.hasSeenOnboarding)
@@ -778,7 +856,7 @@ fun PinelyApp(settings: AppSettings) {
     var banner by remember { mutableStateOf<String?>(null) }
     var roamPlatform by remember {
         mutableStateOf(
-            runCatching {
+            catching {
                 MusicPlatform.valueOf(
                     uiPrefs.getString("roam_platform", MusicPlatform.NETEASE.name)
                         ?: MusicPlatform.NETEASE.name,
@@ -821,6 +899,72 @@ fun PinelyApp(settings: AppSettings) {
         }
     }
 
+    // 双路报时长分发: 队列平台照常记, 发声平台 (跨平台兜底
+    // 命中的真实平台曲目) 也记一份; 同平台只记一次不双倍
+    // (servingTracks 只存跨平台发声, 见解析链)。第三方插件/
+    // 酷狗酷我/pyncmd/本地/下载无发声平台归属, 只记队列平台。
+    // 本机统计不在这里双记, 仍只记队列曲一份。
+    suspend fun reportStartDual(track: Track) {
+        val targets = listOfNotNull(track, servingTracks[track.key])
+            .distinctBy { it.platform }
+        for (target in targets) {
+            try {
+                when (val c = clients[target.platform]) {
+                    is NeteasePlatformClient -> c.reportPlayStart(target)
+                    is QQPlatformClientImpl -> c.reportPlayStart(target)
+                    is SodaPlatformClientImpl -> c.reportPlayStart(target)
+                    else -> Unit
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                RunLog.warn(
+                    "player",
+                    "播放上报失败（${target.platform.displayName}）：" +
+                        "《${target.title}》",
+                    error,
+                )
+            }
+        }
+    }
+
+    suspend fun reportFinishDual(
+        track: Track,
+        seconds: Int,
+        finished: Boolean,
+    ) {
+        val targets = listOfNotNull(track, servingTracks[track.key])
+            .distinctBy { it.platform }
+        // 结算完清表: 下一首同 key 重新解析会重写, 残留不能
+        // 串到下一次播放。
+        servingTracks.remove(track.key)
+        for (target in targets) {
+            try {
+                when (val c = clients[target.platform]) {
+                    is NeteasePlatformClient ->
+                        c.reportPlayFinish(target, seconds)
+                    is QQPlatformClientImpl ->
+                        c.reportPlayFinish(target, seconds)
+                    is SodaPlatformClientImpl ->
+                        c.reportPlayFinish(target, seconds, finished)
+                    else -> Unit
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val retryNote =
+                    if (target.platform == MusicPlatform.NETEASE) ""
+                    else "，已进重试队列"
+                RunLog.warn(
+                    "player",
+                    "播放时长上报失败（${target.platform.displayName}）：" +
+                        "《${target.title}》${seconds}秒$retryNote",
+                    error,
+                )
+            }
+        }
+    }
+
     SideEffect {
         engine.resolver = resolver@{ track, matchingGeneration, excludedUrls ->
             // Local files and finished downloads play offline first —
@@ -832,19 +976,68 @@ fun PinelyApp(settings: AppSettings) {
                     throw IllegalStateException("本地文件播放失败：《${track.title}》")
                 }
                 RunLog.info("player", "本地文件播放：《${track.title}》")
+                servingTracks.remove(track.key)
                 return@resolver track.id
             }
-            if (settings.enableAudioCache) {
-                LibraryData.downloads(context).localUri(track)?.let { local ->
-                    if (local.toString() !in excludedUrls) {
-                        RunLog.info("player", "已下载文件播放：《${track.title}》")
-                        return@resolver local.toString()
-                    }
-                    RunLog.warn(
-                        "player",
-                        "已下载文件播放失败，改走在线音源：《${track.title}》",
+            // Downloaded file: an explicit download is not the
+            // audio cache, so enableAudioCache must not gate it
+            // (turning cache off used to break offline playback of
+            // downloaded songs). It only pre-empts the original
+            // platform when its quality meets the selected tier;
+            // a lower-quality download is the offline fallback
+            // after the original platform fails (below).
+            val downloadedUri = LibraryData.downloads(appContext)
+                .localUri(track)?.toString()
+                ?.takeIf { it !in excludedUrls }
+            if (downloadedUri != null) {
+                val recordQuality = LibraryData.downloads(appContext)
+                    .recordFor(track)?.quality ?: "standard"
+                if (qualityRank(recordQuality) >=
+                    qualityRank(settings.audioQuality.neteaseLevel)
+                ) {
+                    RunLog.info("player", "已下载文件播放：《${track.title}》")
+                    servingTracks.remove(track.key)
+                    return@resolver downloadedUri
+                }
+            }
+            // Plugin-platform search results carry a synthetic id
+            // (plugin:<pluginId>:<trackId>); resolve them through
+            // that plugin directly instead of a platform client.
+            if (track.id.startsWith("plugin:")) {
+                val rest = track.id.removePrefix("plugin:")
+                val pluginId = rest.substringBefore(':')
+                val pluginTrackId = rest.substringAfter(':', "")
+                val plugin = pluginManager.plugins.value
+                    .firstOrNull { it.id == pluginId && it.isEnabled }
+                    ?: throw IllegalStateException(
+                        "插件平台已关闭，无法播放《${track.title}》",
+                    )
+                val resolved = pluginRuntime.resolveAudioSource(
+                    plugin,
+                    track.copy(id = pluginTrackId),
+                    pluginQualityFor(settings.audioQuality),
+                ) ?: throw IllegalStateException(
+                    "插件平台没给整曲：《${track.title}》",
+                )
+                val raw = resolved.url.trim()
+                val url = when {
+                    raw.startsWith("https://", ignoreCase = true) -> raw
+                    raw.startsWith("http://", ignoreCase = true) ->
+                        "https://" + raw.substring("http://".length)
+                    else -> throw IllegalStateException(
+                        "插件平台返回了不可用的链接",
                     )
                 }
+                if (url in excludedUrls ||
+                    PreviewDetector.isPreviewUrl(url)
+                ) {
+                    throw IllegalStateException(
+                        "插件平台返回试听/已证伪链接：《${track.title}》",
+                    )
+                }
+                // 插件平台无平台归属: 只记队列平台。
+                servingTracks.remove(track.key)
+                return@resolver url
             }
             val client = clients[track.platform]
             if (client == null) {
@@ -865,10 +1058,19 @@ fun PinelyApp(settings: AppSettings) {
                         originalUrl.startsWith("https://", ignoreCase = true)) &&
                         PreviewDetector.isPreviewUrl(originalUrl))
                 ) {
+                    // 坏流/试听链接多半是网易云缓存里那条: 先失效,
+                    // 免得下次播放/重试又把死链接递回来。
+                    if (track.platform == MusicPlatform.NETEASE) {
+                        track.id.toLongOrNull()?.let {
+                            repository.invalidatePlaybackUrl(it)
+                        }
+                    }
                     throw NoFullStreamException(
                         "原平台返回已证伪/试听链接，换源重试",
                     )
                 }
+                // 原平台发声 = 队列平台, 只记一份。
+                servingTracks.remove(track.key)
                 originalUrl
             } catch (cancelled: CancellationException) {
                 // User skipped / superseded: never walk sources for a
@@ -908,6 +1110,17 @@ fun PinelyApp(settings: AppSettings) {
                     )
                     throw originalError
                 }
+                // Offline fallback: a downloaded copy at any
+                // quality beats silence when the original platform
+                // confirmed no full stream.
+                if (downloadedUri != null) {
+                    RunLog.info(
+                        "player",
+                        "原平台无整曲，改播已下载文件：《${track.title}》",
+                    )
+                    servingTracks.remove(track.key)
+                    return@resolver downloadedUri
+                }
                 if (!settings.enableUnblock) {
                     RunLog.error(
                         "source",
@@ -930,6 +1143,7 @@ fun PinelyApp(settings: AppSettings) {
                             try {
                                 val client = clients[MusicPlatform.QQ]
                                 var url: String? = null
+                                var serving: Track? = null
                                 // Same title is not the same song:
                                 // artist + duration must verify.
                                 val candidates = sameSongCandidates(
@@ -947,11 +1161,14 @@ fun PinelyApp(settings: AppSettings) {
                                     if (url != null && url !in excludedUrls &&
                                         !PreviewDetector.isPreviewUrl(url)
                                     ) {
+                                        serving = candidate
                                         break
                                     }
                                     url = null
                                 }
-                                url
+                                // 发声平台曲目带出去, 双路报时长
+                                // 给发声平台也记一份。
+                                url?.let { GreyResolution(it, serving) }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
@@ -971,6 +1188,7 @@ fun PinelyApp(settings: AppSettings) {
                             try {
                                 val client = clients[MusicPlatform.SODA]
                                 var url: String? = null
+                                var serving: Track? = null
                                 val candidates = sameSongCandidates(
                                     t,
                                     client?.search("${t.title} ${t.artists}").orEmpty(),
@@ -986,11 +1204,14 @@ fun PinelyApp(settings: AppSettings) {
                                     if (url != null && url !in excludedUrls &&
                                         !PreviewDetector.isPreviewUrl(url)
                                     ) {
+                                        serving = candidate
                                         break
                                     }
                                     url = null
                                 }
-                                url
+                                // 发声平台曲目带出去, 双路报时长
+                                // 给发声平台也记一份。
+                                url?.let { GreyResolution(it, serving) }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
@@ -1008,19 +1229,41 @@ fun PinelyApp(settings: AppSettings) {
                     // their 查看音源 rows had no provider here and were
                     // skipped by the scheduler. Now parallel legs.
                     "builtin:pyncmd" to LambdaGreySource("builtin:pyncmd", "pyncmd") { t, _ ->
-                        repository.pyncmdUrl(t)
+                        // pyncmd 只补网易云队列曲 (同平台), 不双记。
+                        repository.pyncmdUrl(t)?.let { GreyResolution(it) }
                     },
                     AudioSources.KUGOU_KUWO_ID to LambdaGreySource(
                         AudioSources.KUGOU_KUWO_ID, "酷狗 / 酷我",
                     ) { t, _ ->
-                        repository.kugouKuwoUrl(t)
+                        // 酷狗/酷我无上报平台归属, 只记队列平台。
+                        repository.kugouKuwoUrl(t)?.let { GreyResolution(it) }
                     },
                 )
                 val resolved = try {
                     audioSourceScheduler.resolve(
                         track = track,
-                        quality = PluginQuality.LOSSLESS,
+                        quality = pluginQualityFor(settings.audioQuality),
                         order = store.audioSources(),
+                        // Cache must not survive a switch/account
+                        // change: master switches + active account
+                        // per platform + enabled plugin set.
+                        cacheScope = buildString {
+                            append(settings.enableUnblock).append('|')
+                            append(settings.enablePluginAudioSources)
+                                .append('|')
+                            MusicPlatform.entries.forEach { platform ->
+                                append(platform.name).append('=')
+                                append(
+                                    store.accountSlots(platform)
+                                        .firstOrNull { it.active }?.id
+                                        ?: "-",
+                                ).append('|')
+                            }
+                            append(
+                                pluginManager.enabledPlugins
+                                    .joinToString(",") { it.id },
+                            )
+                        },
                         providers = providers,
                         excludedUrls = excludedUrls,
                         onSourceSwitch = { row ->
@@ -1042,92 +1285,56 @@ fun PinelyApp(settings: AppSettings) {
                 if (resolved != null && matchingGeneration != null) {
                     engine.reportCurrentSource(resolved.displayName)
                 }
+                if (resolved != null) {
+                    val serving = resolved.servingTrack
+                    if (serving != null &&
+                        serving.platform != track.platform
+                    ) {
+                        servingTracks[track.key] = serving
+                        RunLog.info(
+                            "player",
+                            "双路报时长：队列${track.platform.displayName}" +
+                                " + 发声${serving.platform.displayName}" +
+                                "《${serving.title}》",
+                        )
+                    } else {
+                        servingTracks.remove(track.key)
+                    }
+                }
                 resolved?.url ?: throw originalError
             }
         }
         engine.onTrackStarted = trackStarted@{ track ->
             RunLog.info("player", "播放：${track.title} - ${track.artists}（${track.platform.displayName}）")
-            store.recordRecent(track)
-            LibraryData.recent(context).record(track)
+            // recordRecent/saveQueue do synchronous disk commits;
+            // they used to run on the main thread at every track
+            // start. IO now, ordered with the report below.
+            val queueSnapshot = engine.queue
+            val indexSnapshot = engine.currentIndex
+            engine.launchCallback {
+                withContext(Dispatchers.IO) {
+                    store.recordRecent(track)
+                    LibraryData.recent(appContext).record(track)
+                    store.saveQueue(queueSnapshot, indexSnapshot)
+                }
+            }
             // 本机统计 is NOT recorded here: recording the full track
             // length at start counted a song skipped after two
             // seconds as a full listen, inflating total/ranked
             // seconds. It settles in onTrackFinished below with the
             // actual seconds listened.
-            // Play reporting per original platform (iOS PlaybackReporter).
-            scope.launch {
-                runCatching {
-                    when (val c = clients[track.platform]) {
-                        is NeteasePlatformClient -> c.reportPlayStart(track)
-                        is QQPlatformClientImpl -> c.reportPlayStart(track)
-                        is SodaPlatformClientImpl -> c.reportPlayStart(track)
-                        else -> Unit
-                    }
-                }.onFailure {
-                    RunLog.warn(
-                        "player",
-                        "播放上报失败（${track.platform.displayName}）：《${track.title}》",
-                        it,
-                    )
-                }
+            // Play reporting per original platform (iOS PlaybackReporter),
+            // after READY (engine guarantee) and serialised with
+            // finish reports through reportMutex.
+            engine.launchCallback {
+                reportMutex.withLock { reportStartDual(track) }
             }
-            store.saveQueue(engine.queue, engine.currentIndex)
+            // Lyrics are fetched once by the current-track effect
+            // below (single-flight); here only restore the cache.
             val cachedLyrics = engine.cachedLyrics(track.key)
             if (cachedLyrics.isNotEmpty()) {
                 lyrics = cachedLyrics
                 lyricsKey = track.key
-                lyricsLoading = false
-                return@trackStarted
-            }
-            lyrics = emptyList()
-            lyricsKey = track.key
-            lyricsLoading = true
-            val client = clients[track.platform]
-            if (client != null) {
-                scope.launch {
-                    // Original-platform lyrics only (iOS Beta36 rule).
-                    // Retry empty/failed fetches: a transient 风控/网络
-                    // blip must not pin the song to 暂无歌词 for the
-                    // whole play (failure is never cached).
-                    var lines: List<LyricLine> = emptyList()
-                    for (attempt in 1..3) {
-                        if (lyricsKey != track.key) return@launch
-                        lines = runCatching { client.lyrics(track) }
-                            .onFailure {
-                                // Composition left / track switched:
-                                // cancellation is not a lyrics failure
-                                // and must not be retried or logged.
-                                if (it is kotlinx.coroutines.CancellationException) throw it
-                                RunLog.warn(
-                                    "lyrics",
-                                    "歌词加载失败（${track.platform.displayName}，" +
-                                        "第${attempt}次）：《${track.title}》",
-                                    it,
-                                )
-                            }
-                            .getOrDefault(emptyList())
-                        if (lines.isNotEmpty()) break
-                        if (attempt < 3) {
-                            RunLog.warn(
-                                "lyrics",
-                                "歌词为空（${track.platform.displayName}，" +
-                                    "第${attempt}次），重试：《${track.title}》",
-                            )
-                            delay(attempt * 1_500L)
-                        }
-                    }
-                    if (lyricsKey == track.key) {
-                        lyrics = lines
-                        lyricsLoading = false
-                        if (lines.isEmpty()) {
-                            // Clear the key so reopening the player /
-                            // replaying refetches instead of serving
-                            // the cached empty result forever.
-                            lyricsKey = null
-                        }
-                    }
-                }
-            } else {
                 lyricsLoading = false
             }
         }
@@ -1138,42 +1345,63 @@ fun PinelyApp(settings: AppSettings) {
             // length. seconds > 0 is guaranteed by settleSession;
             // a sub-second skip records nothing. Tracks with unknown
             // duration now count too — actual time needs no length.
-            LibraryData.stats(context).record(track, seconds)
+            engine.launchCallback {
+                withContext(Dispatchers.IO) {
+                    LibraryData.stats(appContext).record(track, seconds)
+                }
+            }
             // Duration+count settlement per original platform.
             // QQ/Soda reporters enqueue to a persistent outbox first,
             // so a failed upload retries on the next play instead of
             // being lost; NetEase weblog is fire-and-forget like iOS
             // (no retry queue; failures are logged inside sendWeblog
             // and never reach the onFailure below).
-            scope.launch {
-                runCatching {
-                    when (val c = clients[track.platform]) {
-                        is NeteasePlatformClient ->
-                            c.reportPlayFinish(track, seconds)
-                        is QQPlatformClientImpl ->
-                            c.reportPlayFinish(track, seconds)
-                        is SodaPlatformClientImpl ->
-                            c.reportPlayFinish(track, seconds, finished)
-                        else -> Unit
-                    }
-                }.onFailure {
-                    val retryNote =
-                        if (track.platform == MusicPlatform.NETEASE) ""
-                        else "，已进重试队列"
-                    RunLog.warn(
-                        "player",
-                        "播放时长上报失败（${track.platform.displayName}）：" +
-                            "《${track.title}》${seconds}秒$retryNote",
-                        it,
-                    )
+            engine.launchCallback {
+                reportMutex.withLock {
+                    reportFinishDual(track, seconds, finished)
                 }
             }
         }
         engine.onError = { text ->
+            // 播放失败: 网易云缓存的流地址失效掉, 下次重解析
+            // 而不是 10 分钟内反复递同一条死链接。handleFailure
+            // 在跳下一首前发 onError, currentTrack 还是失败那首。
+            engine.currentTrack
+                ?.takeIf { it.platform == MusicPlatform.NETEASE }
+                ?.id?.toLongOrNull()?.let {
+                    repository.invalidatePlaybackUrl(it)
+                }
             // No log here: PlayerEngine already records the failure
             // (with error code / skip target) in RunLog; logging again
             // in the callback would double every playback error.
-            showMessage(t("这首歌暂时播不了，已为你跳过"))
+            // Show what actually happened (skipped / stopped /
+            // kept current source): the old fixed "已为你跳过" lied
+            // whenever playback stopped or nothing was skipped.
+            showMessage(text)
+        }
+    }
+
+    // Unbind engine callbacks when this composition leaves: the
+    // engine is process-wide, and stale callbacks captured the old
+    // composition's state setters (leak + writes into a dead UI).
+    // The tick recomposition rebinds via the SideEffect above.
+    DisposableEffect(engine) {
+        onDispose {
+            engine.resolver = null
+            engine.onTrackStarted = null
+            engine.onTrackFinished = null
+            engine.onQueueExhausted = null
+            engine.onError = null
+        }
+    }
+    // Restore the saved queue paused after process death
+    // (savedQueue was written every track start but never read).
+    LaunchedEffect(Unit) {
+        if (engine.queue.isEmpty()) {
+            val saved = withContext(Dispatchers.IO) { store.savedQueue() }
+            if (saved.first.isNotEmpty() && engine.queue.isEmpty()) {
+                engine.restoreQueue(saved.first, saved.second)
+            }
         }
     }
 
@@ -1182,7 +1410,7 @@ fun PinelyApp(settings: AppSettings) {
         homeError = null
         exploreError = null
         if (loggedIn) {
-            val accountResult = runCatching { repository.account() }
+            val accountResult = catching { repository.account() }
             profile = accountResult.getOrNull()
             if (accountResult.isFailure) {
                 homeError = humanError(
@@ -1190,17 +1418,17 @@ fun PinelyApp(settings: AppSettings) {
                     accountResult.exceptionOrNull(),
                 )
             }
-            val dailyResult = runCatching { repository.dailySongs() }
+            val dailyResult = catching { repository.dailySongs() }
             dailyTracks = dailyResult.getOrDefault(emptyList()).map { it.toTrack() }
             if (dailyResult.isFailure && homeError == null) {
                 homeError = humanError(t("每日推荐加载失败，请稍后重试"), dailyResult.exceptionOrNull())
             }
-            recommended = runCatching { repository.recommendedPlaylists() }
+            recommended = catching { repository.recommendedPlaylists() }
                 .onFailure {
                     RunLog.warn("netease", "网易云推荐歌单加载失败，改用个性化推荐", it)
                 }
                 .getOrElse {
-                    runCatching { repository.personalizedPlaylists() }
+                    catching { repository.personalizedPlaylists() }
                         .onFailure {
                             RunLog.warn("netease", "网易云个性化推荐也加载失败", it)
                         }
@@ -1209,7 +1437,7 @@ fun PinelyApp(settings: AppSettings) {
                 .map { it.toPlaylist() }
             val uid = profile?.userId
             userPlaylists = if (uid != null && uid > 0) {
-                runCatching { repository.userPlaylists(uid) }
+                catching { repository.userPlaylists(uid) }
                     .onFailure {
                         RunLog.warn("netease", "网易云我的歌单加载失败", it)
                     }
@@ -1225,13 +1453,13 @@ fun PinelyApp(settings: AppSettings) {
             profile = null
             dailyTracks = emptyList()
             userPlaylists = emptyList()
-            val result = runCatching { repository.personalizedPlaylists() }
+            val result = catching { repository.personalizedPlaylists() }
             recommended = result.getOrDefault(emptyList()).map { it.toPlaylist() }
             if (result.isFailure) {
                 homeError = humanError(t("推荐歌单加载失败，请稍后重试"), result.exceptionOrNull())
             }
         }
-        val exploreResult = runCatching { repository.personalizedPlaylists(limit = 24) }
+        val exploreResult = catching { repository.personalizedPlaylists(limit = 24) }
         personalized = exploreResult.getOrDefault(emptyList()).map { it.toPlaylist() }
         if (exploreResult.isFailure) {
             exploreError = humanError(t("精选歌单加载失败，请稍后重试"), exploreResult.exceptionOrNull())
@@ -1297,7 +1525,15 @@ fun PinelyApp(settings: AppSettings) {
                 repeat(2) {
                     if (batch.isEmpty()) {
                         val queued = engine.queue.map { it.key }.toSet()
-                        batch = roamingEngine.nextBatch()
+                        // Drain the engine buffer into the queue
+                        // (fetching first only when it is empty) so
+                        // upcoming is consumed, never left to grow.
+                        var drained = roamingEngine.drainUpcoming()
+                        if (drained.isEmpty()) {
+                            roamingEngine.nextBatch()
+                            drained = roamingEngine.drainUpcoming()
+                        }
+                        batch = drained
                             .distinctBy { it.key }
                             .filter { it.key !in queued }
                     }
@@ -1331,7 +1567,7 @@ fun PinelyApp(settings: AppSettings) {
         loggedIn = true
         loginVisible = false
         scope.launch {
-            val account = runCatching { repository.account() }
+            val account = catching { repository.account() }
                 .onFailure {
                     RunLog.warn("login", "网易云登录成功但账号信息获取失败", it)
                 }
@@ -1348,6 +1584,10 @@ fun PinelyApp(settings: AppSettings) {
                     customNickname = existing?.customNickname,
                     customAvatarUri = existing?.customAvatarUri,
                     active = true,
+                    accountHandle = existing?.accountHandle,
+                    membership = account?.let {
+                        MembershipBadgeInfo.netease(it.vipType)
+                    } ?: existing?.membership,
                 ),
             )
             store.setActiveAccount(slotId, MusicPlatform.NETEASE)
@@ -1394,9 +1634,29 @@ fun PinelyApp(settings: AppSettings) {
         detailCoverFlowActive = false
     }
 
+    // Atomic flags: the decision point below consumes the manual
+    // upgrade, and a manual tap landing between the decision and
+    // the finally must not be silently cleared with it.
+    val checkingUpdate = remember {
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    }
+    // 手动检查撞上正在跑的自动检查时，把这次检查升级成手动的：
+    // 结果照样给 toast/弹窗，不许点了没反应被吞掉。
+    val checkUpdateManualUpgrade = remember {
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    }
     fun checkUpdate(manual: Boolean) {
+        if (!checkingUpdate.compareAndSet(false, true)) {
+            if (manual) {
+                checkUpdateManualUpgrade.set(true)
+                showMessage(t("正在检查更新，请稍候"))
+            }
+            return
+        }
+        checkUpdateManualUpgrade.set(false)
         scope.launch {
-            val latest = runCatching { repository.latestRelease() }
+            try {
+            val latest = catching { repository.latestRelease() }
                 .onFailure {
                     RunLog.logThrottled(
                         RunLog.Level.WARN, "app", "check-update", "检查更新失败", it,
@@ -1424,7 +1684,9 @@ fun PinelyApp(settings: AppSettings) {
                 compareAppVersions(version, appVersionName) > 0
             ) {
                 updateInfo = latest
-            } else if (manual) {
+            } else if (manual ||
+                checkUpdateManualUpgrade.getAndSet(false)
+            ) {
                 // 请求失败别假报已是最新。
                 showMessage(
                     t(
@@ -1435,6 +1697,15 @@ fun PinelyApp(settings: AppSettings) {
                         },
                     ),
                 )
+            }
+            } finally {
+                checkingUpdate.set(false)
+                // A manual request that arrived after the decision
+                // point was not consumed: run it now instead of
+                // clearing it unseen.
+                if (checkUpdateManualUpgrade.getAndSet(false)) {
+                    checkUpdate(manual = true)
+                }
             }
         }
     }
@@ -1467,11 +1738,18 @@ fun PinelyApp(settings: AppSettings) {
             sourceBanner = null
         }
     }
-    LaunchedEffect(sleepMinutes) {
-        if (sleepMinutes > 0) {
-            delay(sleepMinutes * 60_000L)
-            if (engine.isPlaying) engine.toggle()
-            sleepMinutes = 0
+    LaunchedEffect(sleepDeadlineMs) {
+        val deadline = sleepDeadlineMs
+        if (deadline > 0L) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining > 0L) delay(remaining)
+            if (sleepDeadlineMs == deadline) {
+                // Pause even mid-resolve: the engine holds the
+                // pause until the track loads.
+                engine.pausePlayback(engine.currentTrack?.key)
+                sleepDeadlineMs = 0L
+                uiPrefs.edit().remove("sleep_deadline_ms").apply()
+            }
         }
     }
 
@@ -1490,90 +1768,78 @@ fun PinelyApp(settings: AppSettings) {
             bottomBarMinimized = false
         }
     }
-    // 歌词平时在 onTrackStarted 拉；旋转/进程重建后引擎复用、歌还
-    // 在播但 onTrackStarted 不会重触发，歌词就空着（横屏右列消失）。
-    // 当前曲和已拉歌词对不上时补拉一次。
-    LaunchedEffect(currentTrack?.key) {
-        val track = currentTrack ?: return@LaunchedEffect
-        if (lyricsKey == track.key && lyrics.isNotEmpty()) return@LaunchedEffect
-        // 先用引擎缓存恢复（重建后不重拉），没有才拉。
+    // Single lyrics fetch path (single-flight per track key).
+    // Original-platform lyrics only (iOS Beta36 rule); retries
+    // empty/failed fetches so a transient 风控/网络 blip does not
+    // pin the song to 暂无歌词， and failure is never cached.
+    suspend fun fetchLyricsOnce(track: Track) {
+        if (lyricsKey == track.key && lyrics.isNotEmpty()) return
         val cached = engine.cachedLyrics(track.key)
         if (cached.isNotEmpty()) {
             lyrics = cached
             lyricsKey = track.key
             lyricsLoading = false
-            return@LaunchedEffect
+            return
         }
-        lyrics = emptyList()
-        lyricsKey = track.key
-        lyricsLoading = true
-        val client = clients[track.platform]
-        if (client == null) {
-            lyricsLoading = false
-            lyricsKey = null
-            return@LaunchedEffect
-        }
-        var lines: List<LyricLine> = emptyList()
-        for (attempt in 1..3) {
-            if (lyricsKey != track.key) return@LaunchedEffect
-            lines = runCatching { client.lyrics(track) }
-                .onFailure {
-                    if (it is kotlinx.coroutines.CancellationException) throw it
+        if (!lyricsFetchInFlight.add(track.key)) return
+        try {
+            lyrics = emptyList()
+            lyricsKey = track.key
+            lyricsLoading = true
+            val client = clients[track.platform]
+            if (client == null) {
+                lyricsLoading = false
+                lyricsKey = null
+                return
+            }
+            var lines: List<LyricLine> = emptyList()
+            for (attempt in 1..3) {
+                if (engine.currentTrack?.key != track.key) return
+                lines = try {
+                    client.lyrics(track)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
                     RunLog.warn(
                         "lyrics",
                         "歌词加载失败（${track.platform.displayName}，" +
                             "第${attempt}次）：《${track.title}》",
-                        it,
+                        error,
                     )
+                    emptyList()
                 }
-                .getOrDefault(emptyList())
-            if (lines.isNotEmpty() || attempt == 3) break
-            delay(attempt * 1_500L)
-        }
-        if (lyricsKey == track.key) {
-            lyrics = lines
-            lyricsLoading = false
-            // 失败/为空绝不缓存：清 key，打开播放页还能重拉。
-            if (lines.isEmpty()) lyricsKey = null
+                if (lines.isNotEmpty() || attempt == 3) break
+                delay(attempt * 1_500L)
+            }
+            if (lines.isNotEmpty()) {
+                // Feed the engine cache/lock screen even when the
+                // player page is closed, so its own fetch never
+                // duplicates this one.
+                engine.updateLyrics(track.key, lines)
+            } else {
+                engine.clearLyrics(track.key)
+            }
+            if (lyricsKey == track.key) {
+                lyrics = lines
+                lyricsLoading = false
+                // 失败/为空绝不缓存：清 key，打开播放页还能重拉。
+                if (lines.isEmpty()) lyricsKey = null
+            }
+        } finally {
+            lyricsFetchInFlight.remove(track.key)
         }
     }
-    // Lyrics refetch on player open: covers a failed/empty fetch at
-    // track start (key cleared above) and a restored player page
-    // after process death, instead of showing 暂无歌词 forever.
+    LaunchedEffect(currentTrack?.key) {
+        val track = currentTrack ?: return@LaunchedEffect
+        fetchLyricsOnce(track)
+    }
+    // Player-open retry for a failed/empty fetch at track start;
+    // same single-flight guard, so it never duplicates a fetch
+    // already running.
     LaunchedEffect(playerExpanded, currentTrack?.key) {
         val track = currentTrack ?: return@LaunchedEffect
-        if (!playerExpanded || lyricsLoading) return@LaunchedEffect
-        if (lyricsKey == track.key && lyrics.isNotEmpty()) return@LaunchedEffect
-        val cached = engine.cachedLyrics(track.key)
-        if (cached.isNotEmpty()) {
-            lyrics = cached
-            lyricsKey = track.key
-            return@LaunchedEffect
-        }
-        val client = clients[track.platform] ?: return@LaunchedEffect
-        lyricsKey = track.key
-        lyricsLoading = true
-        var lines: List<LyricLine> = emptyList()
-        for (attempt in 1..2) {
-            lines = runCatching { client.lyrics(track) }
-                .onFailure {
-                    if (it is kotlinx.coroutines.CancellationException) throw it
-                    RunLog.warn(
-                        "lyrics",
-                        "歌词重拉失败（${track.platform.displayName}，" +
-                            "第${attempt}次）：《${track.title}》",
-                        it,
-                    )
-                }
-                .getOrDefault(emptyList())
-            if (lines.isNotEmpty() || attempt == 2) break
-            delay(1_500L)
-        }
-        if (lyricsKey == track.key) {
-            lyrics = lines
-            lyricsLoading = false
-            if (lines.isEmpty()) lyricsKey = null
-        }
+        if (!playerExpanded) return@LaunchedEffect
+        fetchLyricsOnce(track)
     }
 
     val env = PinelyEnv(
@@ -1646,7 +1912,7 @@ fun PinelyApp(settings: AppSettings) {
             )
             scope.launch {
                 try {
-                runCatching {
+                catching {
                     LikedPlaylists.setFavorite(context, clients, track, nowFavorite)
                 }.onSuccess {
                     showMessage(
@@ -1749,14 +2015,23 @@ fun PinelyApp(settings: AppSettings) {
         openComments = { track -> commentsTrack = track },
         switchSource = { track, platform ->
             scope.launch {
-                val matched = runCatching {
+                val matched = try {
                     sameSongCandidates(
                         track,
                         clients[platform]
                             ?.search("${track.title} ${track.artists}")
                             .orEmpty(),
                     ).firstOrNull()
-                }.getOrNull()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    RunLog.warn(
+                        "source",
+                        "手动切换音源搜索失败：${platform.displayName}《${track.title}》",
+                        error,
+                    )
+                    null
+                }
                 if (matched == null) {
                     RunLog.warn(
                         "source",
@@ -1764,13 +2039,64 @@ fun PinelyApp(settings: AppSettings) {
                             "（或搜索失败）",
                     )
                     showMessage(t("%@没有这首歌", t(platform.displayName)))
+                } else if (engine.currentTrack?.key != track.key) {
+                    // Searched while the user skipped: never apply
+                    // the switch to the new track.
+                    RunLog.warn("source", "手动切换音源取消：当前歌曲已变化")
                 } else {
                     RunLog.info(
                         "source",
                         "手动切换到${platform.displayName}音源：《${track.title}》",
                     )
                     sourceBanner = t(platform.displayName)
-                    playTracks(listOf(matched), 0)
+                    // Same song, another source: keep queue, index
+                    // and position (the old playTracks(listOf(...))
+                    // destroyed the queue and roaming state).
+                    engine.replayCurrentWith(
+                        platform.displayName,
+                        expectedTrackKey = track.key,
+                    ) {
+                        val url = clients[platform]
+                            ?.resolvePlayableUrl(matched)
+                            ?: error("platform not connected")
+                        // 手动切到跨平台发声: 双路表更新, 发声
+                        // 平台开播补报 (队列平台开播已报过),
+                        // 结算时两边各记时长。
+                        if (matched.platform != track.platform) {
+                            servingTracks[track.key] = matched
+                            engine.launchCallback {
+                                reportMutex.withLock {
+                                    try {
+                                        when (
+                                            val c = clients[matched.platform]
+                                        ) {
+                                            is NeteasePlatformClient ->
+                                                c.reportPlayStart(matched)
+                                            is QQPlatformClientImpl ->
+                                                c.reportPlayStart(matched)
+                                            is SodaPlatformClientImpl ->
+                                                c.reportPlayStart(matched)
+                                            else -> Unit
+                                        }
+                                    } catch (
+                                        cancelled: CancellationException,
+                                    ) {
+                                        throw cancelled
+                                    } catch (error: Exception) {
+                                        RunLog.warn(
+                                            "player",
+                                            "发声平台开播上报失败" +
+                                                "（${matched.platform.displayName}）",
+                                            error,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            servingTracks.remove(track.key)
+                        }
+                        url
+                    }
                 }
             }
         },
@@ -1818,6 +2144,7 @@ fun PinelyApp(settings: AppSettings) {
             }
             accountsVersion += 1
         },
+        clearServingTrack = { key -> servingTracks.remove(key) },
         commonPlatformChanged = { commonVersion += 1 },
         refresh = { refreshVersion += 1 },
     )
@@ -2323,7 +2650,30 @@ fun PinelyApp(settings: AppSettings) {
                     sourceBanner = sourceBanner,
                     onClose = { closePlayer() },
                     onSleepTimer = { minutes ->
-                        sleepMinutes = minutes
+                        when {
+                            minutes > 0 -> {
+                                engine.clearSleepTimer()
+                                val deadline = System.currentTimeMillis() +
+                                    minutes * 60_000L
+                                sleepDeadlineMs = deadline
+                                uiPrefs.edit()
+                                    .putLong("sleep_deadline_ms", deadline)
+                                    .apply()
+                            }
+                            minutes < 0 -> {
+                                // 当前歌曲结束时停止.
+                                sleepDeadlineMs = 0L
+                                uiPrefs.edit()
+                                    .remove("sleep_deadline_ms").apply()
+                                engine.setSleepAtEndOfCurrentTrack()
+                            }
+                            else -> {
+                                sleepDeadlineMs = 0L
+                                uiPrefs.edit()
+                                    .remove("sleep_deadline_ms").apply()
+                                engine.clearSleepTimer()
+                            }
+                        }
                     },
                     onCoverFlowActiveChanged = {
                         playerCoverFlowActive = it
@@ -2408,7 +2758,7 @@ fun PinelyApp(settings: AppSettings) {
                         onClick = {
                             if (info.apkUrl.isBlank()) {
                                 updateInfo = null
-                                runCatching {
+                                catching {
                                     context.startActivity(
                                         android.content.Intent(
                                             android.content.Intent.ACTION_VIEW,
@@ -2418,7 +2768,7 @@ fun PinelyApp(settings: AppSettings) {
                                 }
                             } else if (!AppUpdater.canInstall(context)) {
                                 showMessage(t("请先允许 Pinely 安装应用，回来再点下载"))
-                                runCatching {
+                                catching {
                                     context.startActivity(
                                         AppUpdater.installPermissionIntent(context),
                                     )
@@ -2426,14 +2776,14 @@ fun PinelyApp(settings: AppSettings) {
                             } else {
                                 updateProgress = 0
                                 scope.launch {
-                                    runCatching {
+                                    catching {
                                         AppUpdater.download(context, info) { percent ->
                                             updateProgress = percent
                                         }
                                     }.onSuccess { apk ->
                                         updateProgress = null
                                         updateInfo = null
-                                        runCatching { AppUpdater.install(context, apk) }
+                                        catching { AppUpdater.install(context, apk) }
                                             .onFailure { showMessage(t("打开安装器失败，请重试")) }
                                     }.onFailure { error ->
                                         updateProgress = null
@@ -2457,19 +2807,47 @@ fun PinelyApp(settings: AppSettings) {
             )
         }
 
-        announcement?.let { notice ->
-            var voteCounts by remember(notice.id) { mutableStateOf<List<Int>?>(null) }
+        if (updateInfo == null) announcement?.let { notice ->
+            // 已投结果本机持久化：公告被更新弹窗顶掉再回来直接显示
+            // 结果，不用再点一次。存 "选项|票数,票数,…"。
+            val storedVote = remember(notice.id) {
+                // Strict validation: mapNotNull silently dropped an
+                // unparsable count and shifted every later option's
+                // votes onto the wrong row. Any malformed piece
+                // discards the whole stored vote.
+                uiPrefs.getString("announcement_vote_${notice.id}", null)
+                    ?.split("|")?.takeIf { it.size == 2 }?.let { parts ->
+                        val option = parts[0].toIntOrNull()
+                        val rawCounts = parts[1].split(",")
+                        val counts = rawCounts.map { it.toIntOrNull() }
+                        if (option != null &&
+                            option in notice.pollOptions.indices &&
+                            counts.size == notice.pollOptions.size &&
+                            counts.all { it != null && it in 0..10_000_000 }
+                        ) {
+                            option to counts.filterNotNull()
+                        } else {
+                            null
+                        }
+                    }
+            }
+            var voteCounts by remember(notice.id) {
+                mutableStateOf<List<Int>?>(storedVote?.second)
+            }
+            var votedOption by remember(notice.id) {
+                mutableStateOf<Int?>(storedVote?.first)
+            }
             var voting by remember(notice.id) { mutableStateOf(false) }
             var voteFailed by remember(notice.id) { mutableStateOf(false) }
             fun dismissAnnouncement() {
                 val seen = (uiPrefs.getStringSet("seen_announcements", emptySet())
                     ?: emptySet()).toMutableSet()
                 seen.add(notice.id)
-                uiPrefs.edit().putStringSet("seen_announcements", seen).apply()
+                uiPrefs.edit().putStringSet("seen_announcements", seen).commit()
                 announcement = null
             }
             SnowfallAlertDialog(
-                onDismissRequest = { dismissAnnouncement() },
+                onDismissRequest = { if (!voting) dismissAnnouncement() },
                 title = { Text(notice.title) },
                 text = {
                     Column {
@@ -2478,7 +2856,12 @@ fun PinelyApp(settings: AppSettings) {
                             Spacer(Modifier.height(12.dp))
                             val counts = voteCounts
                             if (counts == null) {
-                                notice.pollOptions.forEachIndexed { index, option ->
+                                // Blank options are skipped for
+                                // display but keep their original
+                                // index for voting/counts.
+                                notice.pollOptions.withIndex()
+                                    .filter { it.value.isNotBlank() }
+                                    .forEach { (index, option) ->
                                     TextButton(
                                         enabled = !voting,
                                         onClick = {
@@ -2489,16 +2872,37 @@ fun PinelyApp(settings: AppSettings) {
                                                 if (token.isNullOrBlank()) {
                                                     token = java.util.UUID.randomUUID().toString()
                                                     uiPrefs.edit()
-                                                        .putString("voter_token", token).apply()
+                                                        .putString("voter_token", token).commit()
                                                 }
                                                 val result = RemoteAnnouncementFetcher.vote(
                                                     notice.id, index, token,
+                                                    version = appVersionName,
                                                 )
                                                 voting = false
-                                                if (result == null) {
+                                                if (result == null ||
+                                                    result.counts.size !=
+                                                    notice.pollOptions.size ||
+                                                    result.optionIndex !in
+                                                    notice.pollOptions.indices
+                                                ) {
+                                                    // A counts list that
+                                                    // does not line up
+                                                    // with the options
+                                                    // must not be shown
+                                                    // shifted.
                                                     voteFailed = true
                                                 } else {
-                                                    voteCounts = result
+                                                    // 服务端认定的已投选项为准
+                                                    // (重复投票时是先前投的
+                                                    // 那项), 不是本次点击。
+                                                    voteCounts = result.counts
+                                                    votedOption = result.optionIndex
+                                                    uiPrefs.edit().putString(
+                                                        "announcement_vote_${notice.id}",
+                                                        "${result.optionIndex}|" +
+                                                            result.counts
+                                                                .joinToString(","),
+                                                    ).commit()
                                                 }
                                             }
                                         },
@@ -2510,11 +2914,14 @@ fun PinelyApp(settings: AppSettings) {
                                     Text(t("投票失败，请稍后重试"))
                                 }
                             } else {
-                                val total = counts.sum().coerceAtLeast(1)
-                                notice.pollOptions.forEachIndexed { index, option ->
+                                val total = counts.sumOf { it.toLong() }.coerceAtLeast(1L)
+                                notice.pollOptions.withIndex()
+                                    .filter { it.value.isNotBlank() }
+                                    .forEach { (index, option) ->
                                     val count = counts.getOrElse(index) { 0 }
                                     Text(
-                                        "$option：$count 票（${count * 100 / total}%）",
+                                        "$option：$count 票（${count.toLong() * 100 / total}%）" +
+                                            if (votedOption == index) "（已投）" else "",
                                         modifier = Modifier.padding(bottom = 4.dp),
                                     )
                                 }
@@ -2523,7 +2930,10 @@ fun PinelyApp(settings: AppSettings) {
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { dismissAnnouncement() }) {
+                    TextButton(
+                        enabled = !voting,
+                        onClick = { dismissAnnouncement() },
+                    ) {
                         Text(t("知道了"), color = PinelyColors.SpecifiedBlue)
                     }
                 },
@@ -3262,7 +3672,7 @@ private fun ExploreScreen(env: PinelyEnv, listState: androidx.compose.foundation
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        categories = runCatching { loadExploreCategories(env.repository) }
+        categories = catching { loadExploreCategories(env.repository) }
             .getOrDefault(categories)
             .ifEmpty { exploreCategories }
     }
@@ -3272,7 +3682,7 @@ private fun ExploreScreen(env: PinelyEnv, listState: androidx.compose.foundation
         if (category == "排行榜") {
             // Keep the toplist shape so rows can show the iOS preview
             // tracks (ToplistGrid), not just playlist cards.
-            val result = runCatching { env.repository.toplists() }
+            val result = catching { env.repository.toplists() }
             toplists = result.getOrDefault(emptyList())
             playlists = toplists.map { it.toPlaylist() }
             if (result.isFailure && playlists.isEmpty()) {
@@ -3283,7 +3693,7 @@ private fun ExploreScreen(env: PinelyEnv, listState: androidx.compose.foundation
             }
         } else {
             toplists = emptyList()
-            val result = runCatching {
+            val result = catching {
                 loadExplorePlaylists(env.repository, category)
             }
             playlists = result.getOrDefault(emptyList())
@@ -3467,9 +3877,13 @@ private fun RoamScreen(env: PinelyEnv) {
                     )
                 }
                 val first = env.roamingEngine.start(platform, mode)
+                // Consume the engine buffer into the player queue:
+                // leaving it in upcoming made it grow forever and
+                // dedupe starved every later batch.
+                env.roamingEngine.nextBatch()
                 val queue = buildList {
                     if (first != null) add(first)
-                    addAll(env.roamingEngine.nextBatch())
+                    addAll(env.roamingEngine.drainUpcoming())
                 }.distinctBy { it.key }
                 if (generation != startGeneration) {
                     // 已切到别的平台/模式，这批是旧的，直接丢。
@@ -3556,8 +3970,17 @@ private fun RoamScreen(env: PinelyEnv) {
                                         null
                                     },
                                     onClick = {
-                                        env.setRoamMode(mode)
                                         modeMenuOpen = false
+                                        if (mode != env.roamMode) {
+                                            env.setRoamMode(mode)
+                                            // 正在漫游切模式要立刻生效，
+                                            // 只存偏好就是切了没反应。
+                                            if (isRoamingMode) {
+                                                startRoaming(
+                                                    env.roamPlatform, mode,
+                                                )
+                                            }
+                                        }
                                     },
                                 )
                             }
@@ -3898,6 +4321,8 @@ private data class SearchArtist(
      * page's full-song fetch uses trackCount as its stop target. */
     val trackCount: Long? = null,
     val albumCount: Long? = null,
+    /** Owning platform (aggregate results mix platforms). */
+    val platform: MusicPlatform = MusicPlatform.NETEASE,
 )
 
 private data class CategorizedSearchResults(
@@ -3956,6 +4381,7 @@ private suspend fun fetchCategorizedSearch(
                         id = it.mid, name = it.name, avatarUrl = it.avatarUrl,
                         trackCount = it.trackCount?.toLong(),
                         albumCount = it.albumCount?.toLong(),
+                        platform = MusicPlatform.QQ,
                     )
                 },
                 albums = result.albums,
@@ -3981,6 +4407,7 @@ private suspend fun fetchCategorizedSearch(
                     SearchArtist(
                         id = it.id, name = it.name, avatarUrl = it.avatarUrl,
                         trackCount = it.trackCount, albumCount = it.albumCount,
+                        platform = MusicPlatform.SODA,
                     )
                 },
                 albums = result.albums,
@@ -4009,23 +4436,23 @@ private suspend fun fetchCategorizedSearch(
             // one dead part degrades to an empty shelf, all four dead
             // is a real error, never a fake 没有找到.
             SearchCategory.ALL -> coroutineScope {
-                val songs = async { runCatching { client.search(keyword).take(12) } }
+                val songs = async { catching { client.search(keyword).take(12) } }
                 val artists = async {
-                    runCatching {
+                    catching {
                         parseNeteaseSearchArtists(
                             neteaseCloudSearch(neteaseWeb, keyword, type = 100, limit = 10),
                         )
                     }
                 }
                 val albums = async {
-                    runCatching {
+                    catching {
                         parseNeteaseSearchAlbums(
                             neteaseCloudSearch(neteaseWeb, keyword, type = 10, limit = 10),
                         )
                     }
                 }
                 val playlists = async {
-                    runCatching {
+                    catching {
                         parseNeteaseSearchPlaylists(
                             neteaseCloudSearch(neteaseWeb, keyword, type = 1000, limit = 10),
                         )
@@ -4054,6 +4481,133 @@ private suspend fun fetchCategorizedSearch(
             }
         }
     }
+}
+
+/** 搜索源五档，照 iOS AggregateSearchSource：网易云/QQ音乐/汽水音乐/
+ *  插件平台/聚合。默认仍是常用音乐软件（用户定版），不改默认。 */
+private enum class SearchSource(val label: String) {
+    NETEASE("网易云音乐"),
+    QQ("QQ音乐"),
+    SODA("汽水音乐"),
+    PLUGIN("插件平台"),
+    AGGREGATE("聚合"),
+    ;
+
+    val platform: MusicPlatform?
+        get() = when (this) {
+            NETEASE -> MusicPlatform.NETEASE
+            QQ -> MusicPlatform.QQ
+            SODA -> MusicPlatform.SODA
+            PLUGIN, AGGREGATE -> null
+        }
+
+    companion object {
+        fun of(platform: MusicPlatform): SearchSource = when (platform) {
+            MusicPlatform.NETEASE -> NETEASE
+            MusicPlatform.QQ -> QQ
+            MusicPlatform.SODA -> SODA
+        }
+    }
+}
+
+/** Plugin-platform search: enabled SEARCH-capability plugins,
+ *  tracks only (artist/album/playlist refs have no page to open
+ *  yet). Track ids encode the plugin so the resolver can play
+ *  them through that plugin. */
+private suspend fun fetchPluginSearch(
+    env: PinelyEnv,
+    keyword: String,
+): CategorizedSearchResults {
+    val plugins = env.pluginManager.enabledPlugins.filter {
+        PluginCapability.SEARCH in it.manifest.capabilities
+    }
+    if (plugins.isEmpty()) {
+        throw IllegalStateException(t("还没有启用支持搜索的插件平台"))
+    }
+    val tracks = mutableListOf<Track>()
+    var lastError: Exception? = null
+    for (plugin in plugins) {
+        try {
+            val result = env.pluginRuntime.search(
+                plugin, PlatformSearchRequest(keyword = keyword),
+            )
+            tracks += result.tracks.map { ref ->
+                Track(
+                    id = "plugin:${plugin.id}:${ref.trackID}",
+                    // No plugin platform exists in MusicPlatform;
+                    // NETEASE is a carrier only — the resolver
+                    // special-cases the plugin: id prefix, and
+                    // reporting follows the queue platform rule.
+                    platform = MusicPlatform.NETEASE,
+                    title = ref.title,
+                    artists = ref.artist,
+                    album = ref.album.orEmpty(),
+                    coverUrl = ref.coverURL,
+                    durationMs = ref.durationMs ?: 0L,
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            lastError = error
+            RunLog.warn("search", "插件平台搜索失败：${plugin.manifest.name}", error)
+        }
+    }
+    if (tracks.isEmpty() && lastError != null) throw lastError
+    return CategorizedSearchResults(tracks = tracks.distinctBy { it.key })
+}
+
+/** Aggregate search: the three platforms (same category) plus
+ *  plugin tracks, merged and de-duplicated; partial failures
+ *  degrade, total failure throws. */
+private suspend fun fetchAggregateSearch(
+    env: PinelyEnv,
+    neteaseWeb: NeteaseWebClient,
+    category: SearchCategory,
+    keyword: String,
+): CategorizedSearchResults = coroutineScope {
+    val platformJobs = MusicPlatform.entries.map { platform ->
+        async {
+            try {
+                fetchCategorizedSearch(
+                    env, neteaseWeb, platform, category, keyword,
+                ) to null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                RunLog.warn(
+                    "search",
+                    "聚合搜索分项失败（${platform.displayName}），该分项暂空",
+                    error,
+                )
+                null to error
+            }
+        }
+    }
+    val pluginJob = async {
+        try {
+            fetchPluginSearch(env, keyword) to null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            null to error
+        }
+    }
+    val outcomes = platformJobs.map { it.await() } + pluginJob.await()
+    val successes = outcomes.mapNotNull { it.first }
+    if (successes.isEmpty()) {
+        val firstError = outcomes.firstNotNullOfOrNull { it.second }
+        throw firstError ?: IllegalStateException(t("搜索失败，请稍后重试"))
+    }
+    CategorizedSearchResults(
+        tracks = successes.flatMap { it.tracks }.distinctBy { it.key },
+        artists = successes.flatMap { it.artists }
+            .distinctBy { "${it.platform}-${it.id}" },
+        albums = successes.flatMap { it.albums }
+            .distinctBy { "${it.platform}-${it.id}" },
+        playlists = successes.flatMap { it.playlists }
+            .distinctBy { "${it.platform}-${it.id}" },
+    )
 }
 
 /** iOS NeteaseAPI.search: eapi /cloudsearch/pc, returns the result object. */
@@ -4218,7 +4772,7 @@ private suspend fun neteaseArtistTracks(
     artistId: Long,
 ): List<Track> = coroutineScope {
     val head = async {
-        runCatching {
+        catching {
             NeteaseTrackJson.parseArray(
                 web.weapi("/v1/artist/$artistId")
                     .optJSONArray("hotSongs"),
@@ -4226,7 +4780,7 @@ private suspend fun neteaseArtistTracks(
         }
     }
     val all = async {
-        runCatching { neteaseArtistAllSongs(web, artistId) }
+        catching { neteaseArtistAllSongs(web, artistId) }
     }
     val headResult = head.await()
     val allResult = all.await()
@@ -4387,9 +4941,14 @@ private fun SearchScreen(
     var query by rememberSaveable(key = "search-query") {
         mutableStateOf("")
     }
-    var platform by rememberSaveable(key = "search-platform") {
-        mutableStateOf(env.commonPlatform)
+    // Default source stays the 常用音乐软件 (user rule); the five
+    // iOS sources are selectable in the segment row.
+    var sourceName by rememberSaveable(key = "search-source") {
+        mutableStateOf(SearchSource.of(env.commonPlatform).name)
     }
+    val source = catching { SearchSource.valueOf(sourceName) }
+        .getOrDefault(SearchSource.of(env.commonPlatform))
+    val platform = source.platform ?: env.commonPlatform
     var category by rememberSaveable(key = "search-category") {
         mutableStateOf(SearchCategory.ALL)
     }
@@ -4408,12 +4967,22 @@ private fun SearchScreen(
     // Non-empty results per 平台+分类+关键词 (iOS cache): switching
     // back is instant; errors and empties are never cached, so a
     // retry or a platform switch always re-asks the platform.
-    val cache = remember { mutableMapOf<String, CategorizedSearchResults>() }
+    val cache = remember {
+        object : LinkedHashMap<String, CategorizedSearchResults>(
+            32, 0.75f, true,
+        ) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<
+                    String, CategorizedSearchResults,
+                    >,
+            ): Boolean = size > 32
+        }
+    }
     var generation by remember { mutableIntStateOf(0) }
     var artistGeneration by remember { mutableIntStateOf(0) }
 
     fun runSearch(
-        targetPlatform: MusicPlatform = platform,
+        targetSource: SearchSource = source,
         targetCategory: SearchCategory = category,
     ) {
         artistView = null
@@ -4422,11 +4991,17 @@ private fun SearchScreen(
         val keyword = query.trim()
         if (keyword.isEmpty()) return
         val ticket = ++generation
-        val cacheKey = "${targetPlatform.name}|${targetCategory.name}|$keyword"
+        // 缓存键带各平台当前账号: 搜索结果带会员/灰度标记,
+        // 切账号后命中旧账号结果会串 (上限 32 条 LRU 在上面)。
+        val accountKey = MusicPlatform.entries.joinToString(",") { p ->
+            env.store.accountSlots(p).firstOrNull { it.active }?.id ?: "-"
+        }
+        val cacheKey =
+            "${targetSource.name}|${targetCategory.name}|$accountKey|$keyword"
         cache[cacheKey]?.let { cached ->
             RunLog.info(
                 "search",
-                "搜索命中缓存（${targetPlatform.displayName} · ${targetCategory.label}）：$keyword",
+                "搜索命中缓存（${targetSource.label} · ${targetCategory.label}）：$keyword",
             )
             results = cached
             searchError = null
@@ -4439,44 +5014,76 @@ private fun SearchScreen(
         searchedKeyword = keyword
         RunLog.info(
             "search",
-            "搜索开始（${targetPlatform.displayName} · ${targetCategory.label}）：$keyword",
+            "搜索开始（${targetSource.label} · ${targetCategory.label}）：$keyword",
         )
         scope.launch {
-            runCatching {
-                fetchCategorizedSearch(
-                    env, neteaseWeb, targetPlatform, targetCategory, keyword,
-                )
-            }.onSuccess { fetched ->
-                if (ticket != generation) return@onSuccess
-                RunLog.info(
-                    "search",
-                    "搜索完成（${targetPlatform.displayName} · ${targetCategory.label}）：$keyword，" +
-                        "单曲 ${fetched.tracks.size} / 歌手 ${fetched.artists.size} / " +
-                        "专辑 ${fetched.albums.size} / 歌单 ${fetched.playlists.size}",
-                )
-                results = fetched
-                if (!fetched.isEmptyFor(targetCategory)) {
-                    cache[cacheKey] = fetched
+            try {
+                when (targetSource) {
+                    SearchSource.PLUGIN -> fetchPluginSearch(env, keyword)
+                    SearchSource.AGGREGATE -> fetchAggregateSearch(
+                        env, neteaseWeb, targetCategory, keyword,
+                    )
+                    else -> fetchCategorizedSearch(
+                        env, neteaseWeb,
+                        targetSource.platform ?: MusicPlatform.NETEASE,
+                        targetCategory, keyword,
+                    )
                 }
-            }.onFailure { error ->
-                if (ticket != generation) return@onFailure
-                results = null
-                // Explicit warn with platform/category/keyword context;
-                // the screen text below stays plain-language (data
-                // layer throws 风控/状态码人话， userFacingMessage lets
-                // that through and hides English internals).
-                RunLog.warn(
-                    "search",
-                    "搜索失败（${targetPlatform.displayName} · ${targetCategory.label}）：$keyword",
-                    error,
-                )
-                searchError = if (error is NotConnectedException) {
-                    error.message ?: t("%@搜索暂未接通", t(targetPlatform.displayName))
-                } else {
-                    userFacingMessage(error, t("搜索失败，请稍后重试"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (ticket == generation) {
+                    results = null
+                    RunLog.warn(
+                        "search",
+                        "搜索失败（${targetSource.label} · ${targetCategory.label}）：$keyword",
+                        error,
+                    )
+                    searchError = if (error is NotConnectedException) {
+                        error.message
+                            ?: t("%@搜索暂未接通", t(targetSource.label))
+                    } else {
+                        userFacingMessage(error, t("搜索失败，请稍后重试"))
+                    }
+                    searching = false
+                }
+                return@launch
+            }.also { fetched ->
+                if (ticket == generation) {
+                    RunLog.info(
+                        "search",
+                        "搜索完成（${targetSource.label} · ${targetCategory.label}）：$keyword，" +
+                            "单曲 ${fetched.tracks.size} / 歌手 ${fetched.artists.size} / " +
+                            "专辑 ${fetched.albums.size} / 歌单 ${fetched.playlists.size}",
+                    )
+                    results = fetched
+                    if (!fetched.isEmptyFor(targetCategory)) {
+                        cache[cacheKey] = fetched
+                    }
+                    searching = false
                 }
             }
-            if (ticket == generation) searching = false
+        }
+    }
+
+    // 打字防抖自动搜 (iOS 400ms): typing searches without needing
+    // the keyboard search key; blank clears, unchanged keyword
+    // (manual search just ran) does not re-fire.
+    LaunchedEffect(query) {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) {
+            if (searchedKeyword != null) {
+                generation += 1
+                searching = false
+                results = null
+                searchError = null
+                searchedKeyword = null
+            }
+            return@LaunchedEffect
+        }
+        delay(400L)
+        if (query.trim() == keyword && searchedKeyword != keyword) {
+            runSearch()
         }
     }
 
@@ -4486,13 +5093,13 @@ private fun SearchScreen(
         artistTracks = emptyList()
         artistError = null
         artistLoading = true
-        val artistPlatform = platform
+        val artistPlatform = artist.platform
         RunLog.info(
             "search",
             "歌手歌曲加载开始（${artistPlatform.displayName}）：${artist.name}",
         )
         scope.launch {
-            runCatching {
+            catching {
                 fetchArtistTracks(env, neteaseWeb, artistPlatform, artist)
             }
                 .onSuccess { tracks ->
@@ -4615,8 +5222,8 @@ private fun SearchScreen(
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .padding(4.dp),
             ) {
-                MusicPlatform.entries.forEach { item ->
-                    val isSelected = item == platform
+                SearchSource.entries.forEach { item ->
+                    val isSelected = item == source
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -4629,16 +5236,16 @@ private fun SearchScreen(
                                 },
                             )
                             .clickable {
-                                if (item != platform) {
-                                    platform = item
-                                    runSearch(targetPlatform = item)
+                                if (item != source) {
+                                    sourceName = item.name
+                                    runSearch(targetSource = item)
                                 }
                             }
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = t(item.displayName),
+                            text = t(item.label),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -5130,7 +5737,7 @@ private fun MineScreen(
                     if (key !in fetched) {
                         val qq = env.clients[MusicPlatform.QQ]
                             as? QQPlatformClientImpl
-                        runCatching { qq?.refreshProfile() }
+                        catching { qq?.refreshProfile() }
                             .getOrNull()?.membership?.let { info ->
                                 fetched[key] = MembershipBadgeInfo(
                                     when (info.kind) {
@@ -5149,7 +5756,7 @@ private fun MineScreen(
                 MusicPlatform.SODA -> {
                     val soda = env.clients[MusicPlatform.SODA]
                         as? SodaPlatformClientImpl
-                    runCatching { soda?.accountProfile() }
+                    catching { soda?.accountProfile() }
                         .getOrNull()?.let { profile ->
                             if (profile.isVip ||
                                 (profile.vipLevel ?: 0) > 0
@@ -5187,7 +5794,7 @@ private fun MineScreen(
     var allAccountPlaylistsLoading by remember { mutableStateOf(true) }
     LaunchedEffect(env.accountSlots) {
         allAccountPlaylistsLoading = true
-        allAccountPlaylists = runCatching {
+        allAccountPlaylists = catching {
             MyPlaylists.loadAllAccounts(mineContext, env.clients)
         }.onFailure { error ->
             if (error is kotlinx.coroutines.CancellationException) throw error
@@ -5280,7 +5887,8 @@ private fun MineScreen(
             allAccountPlaylists.forEach { playlist ->
                 add(
                     LibCoverFlowItem(
-                        id = "mine-${playlist.platform.name}:${playlist.id}",
+                        id = "mine-${playlist.platform.name}:" +
+                            "${playlist.ownerAccountId ?: "-"}:${playlist.id}",
                         title = playlist.name,
                         subtitle = t("%lld 首", playlist.trackCount),
                         coverUrl = playlist.coverUrl,
@@ -5906,7 +6514,7 @@ private fun MineAccountEditDialog(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val path = withContext(Dispatchers.IO) {
-                runCatching {
+                catching {
                     val dir = File(context.filesDir, "account-avatars")
                         .apply { mkdirs() }
                     val target = File(
@@ -6033,27 +6641,27 @@ private fun PlaylistDetailScreen(
     listState: androidx.compose.foundation.lazy.LazyListState,
 ) {
     val context = LocalContext.current
-    var tracks by remember(playlist.id, playlist.platform) {
+    var tracks by remember(playlist.id, playlist.platform, playlist.ownerAccountId) {
         mutableStateOf<List<Track>>(emptyList())
     }
-    var detailName by remember(playlist.id) { mutableStateOf(playlist.name) }
-    var detailCover by remember(playlist.id) { mutableStateOf(playlist.coverUrl) }
-    var loading by remember(playlist.id) { mutableStateOf(false) }
-    var error by remember(playlist.id) { mutableStateOf<String?>(null) }
-    var playlistQuery by remember(playlist.id) { mutableStateOf("") }
+    var detailName by remember(playlist.id, playlist.ownerAccountId) { mutableStateOf(playlist.name) }
+    var detailCover by remember(playlist.id, playlist.ownerAccountId) { mutableStateOf(playlist.coverUrl) }
+    var loading by remember(playlist.id, playlist.ownerAccountId) { mutableStateOf(false) }
+    var error by remember(playlist.id, playlist.ownerAccountId) { mutableStateOf<String?>(null) }
+    var playlistQuery by remember(playlist.id, playlist.ownerAccountId) { mutableStateOf("") }
     // 右上角三点菜单: 下载全部 / 导入到本地歌单 (原播放行两圆钮)。
-    var moreOpen by remember(playlist.id, playlist.platform) {
+    var moreOpen by remember(playlist.id, playlist.platform, playlist.ownerAccountId) {
         mutableStateOf(false)
     }
     // 批量添加到歌单多选: long-press a track or tap 多选 to enter;
     // the target is always a local playlist, never a platform one.
-    var selecting by remember(playlist.id, playlist.platform) {
+    var selecting by remember(playlist.id, playlist.platform, playlist.ownerAccountId) {
         mutableStateOf(false)
     }
-    var selectedKeys by remember(playlist.id, playlist.platform) {
+    var selectedKeys by remember(playlist.id, playlist.platform, playlist.ownerAccountId) {
         mutableStateOf<Set<String>>(emptySet())
     }
-    var pickerOpen by remember(playlist.id, playlist.platform) {
+    var pickerOpen by remember(playlist.id, playlist.platform, playlist.ownerAccountId) {
         mutableStateOf(false)
     }
     PinelyBackHandler(enabled = selecting) {
@@ -6108,10 +6716,10 @@ private fun PlaylistDetailScreen(
         allEntries.map { it.occurrenceId }.toSet(),
     )
 
-    LaunchedEffect(playlist.id, playlist.platform) {
+    LaunchedEffect(playlist.id, playlist.platform, playlist.ownerAccountId) {
         loading = true
         error = null
-        runCatching {
+        catching {
             when (playlist.platform) {
                 MusicPlatform.NETEASE -> {
                     if (playlist.id.startsWith("album:")) {
@@ -6134,7 +6742,9 @@ private fun PlaylistDetailScreen(
                     } else {
                         val id = playlist.id.toLongOrNull()
                             ?: error(t("这个歌单暂时打不开"))
-                        val detail = env.repository.playlistDetail(id)
+                        val detail = env.repository.playlistDetail(
+                            id, playlist.ownerAccountId,
+                        )
                         detailName = detail.summary.name
                         detailCover = detail.summary.coverImgUrl ?: detailCover
                         detail.tracks.map { it.toTrack() }
@@ -6143,7 +6753,14 @@ private fun PlaylistDetailScreen(
                 MusicPlatform.QQ -> {
                     val qq = env.clients[MusicPlatform.QQ] as? QQPlatformClientImpl
                         ?: error(t("QQ音乐暂未接通"))
-                    val detail = qq.playlistDetail(playlist.id)
+                    // Owner named: load with that account's cookie
+                    // (same-id playlists must not cross accounts).
+                    val detail = playlist.ownerAccountId?.let { owner ->
+                        val cookie = qq.store.slots()
+                            .firstOrNull { it.id == owner }?.cookie
+                            ?: error(t("QQ音乐账号已退出，请重新登录后打开歌单"))
+                        qq.playlistDetailFor(playlist.id, cookie)
+                    } ?: qq.playlistDetail(playlist.id)
                     detailName = detail.playlist.name
                     detailCover = detail.playlist.coverUrl ?: detailCover
                     detail.tracks
@@ -6151,7 +6768,13 @@ private fun PlaylistDetailScreen(
                 MusicPlatform.SODA -> {
                     val soda = env.clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
                         ?: error(t("汽水音乐暂未接通"))
-                    val (summary, sodaTracks) = soda.playlistDetail(playlist)
+                    val ownerCookie = playlist.ownerAccountId?.let { owner ->
+                        soda.sessionStore.accounts()
+                            .firstOrNull { it.id == owner }?.cookie
+                            ?: error(t("汽水音乐账号已退出，请重新登录后打开歌单"))
+                    }
+                    val (summary, sodaTracks) =
+                        soda.playlistDetail(playlist, ownerCookie)
                     detailName = summary.name
                     detailCover = summary.coverUrl ?: detailCover
                     sodaTracks
@@ -6747,7 +7370,7 @@ private fun NeteaseQrLoginDialog(
         error = null
         status = t("正在生成登录二维码…")
         RunLog.info("login", "网易云扫码登录：开始生成二维码")
-        runCatching { repository.beginQrLogin() }
+        catching { repository.beginQrLogin() }
             .onSuccess {
                 RunLog.info("login", "网易云扫码登录：二维码已生成，等待扫码")
                 session = it
@@ -6772,7 +7395,7 @@ private fun NeteaseQrLoginDialog(
                 status = t("二维码已超时，请生成新二维码")
                 return@LaunchedEffect
             }
-            val result = runCatching { repository.checkQrLogin(key) }
+            val result = catching { repository.checkQrLogin(key) }
             if (result.isFailure) {
                 transientFailures += 1
                 error = if (transientFailures >= 3) {
@@ -7245,6 +7868,81 @@ private fun FullPlayerScreen(
                 },
                 onSleepTimer = onSleepTimer,
                 message = env.message,
+                // Injected plugin sources: plugin switch on, its
+                // 查看音源 row present AND on (missing row is not
+                // enabled), master switch on. The menu no longer
+                // builds its own manager/runtime.
+                pluginSources = if (!env.settings.enablePluginAudioSources) {
+                    emptyList()
+                } else {
+                    val rows = env.store.audioSources()
+                        .associateBy { it.id }
+                    env.pluginManager.enabledAudioSourcePlugins
+                        .filter { plugin ->
+                            rows[PluginAudioSources.token(plugin.id)]
+                                ?.enabled == true
+                        }
+                        .map {
+                            dev.yuxinqiao.kumone.ui.pages.PluginSourceOption(
+                                id = it.id,
+                                name = it.manifest.name,
+                            )
+                        }
+                },
+                onSwitchPluginSource = { option ->
+                    val plugin = env.pluginManager
+                        .enabledAudioSourcePlugins
+                        .firstOrNull { it.id == option.id }
+                    if (plugin == null) {
+                        env.message(t("这个插件音源已经关掉了，去插件页打开再试"))
+                    } else {
+                        env.message(t("音源匹配中"))
+                        engine.replayCurrentWith(
+                            option.name,
+                            expectedTrackKey = track.key,
+                        ) { current ->
+                            val resolved = env.pluginRuntime
+                                .resolveAudioSource(
+                                    plugin,
+                                    current,
+                                    pluginQualityFor(
+                                        env.settings.audioQuality,
+                                    ),
+                                ) ?: error("no stream")
+                            val raw = resolved.url.trim()
+                            val url = when {
+                                raw.startsWith(
+                                    "https://", ignoreCase = true,
+                                ) -> raw
+                                raw.startsWith(
+                                    "http://", ignoreCase = true,
+                                ) -> "https://" +
+                                    raw.substring("http://".length)
+                                else -> error("preview stream")
+                            }
+                            if (PreviewDetector.isPreviewUrl(url)) {
+                                error("preview stream")
+                            }
+                            // 插件发声无平台归属: 清双路表,
+                            // 结算只记队列平台。
+                            env.clearServingTrack(current.key)
+                            url
+                        }
+                    }
+                },
+            )
+        }
+        // Portrait-only playback-mode button (顺序/列表循环/
+        // 单曲循环/随机 single-button cycle, persisted). The
+        // landscape player keeps its three white transport
+        // buttons and gets no extra control.
+        if (!isLandscape()) {
+            dev.yuxinqiao.kumone.ui.pages.PlaybackModeButton(
+                engine = engine,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 56.dp, end = 16.dp),
             )
         }
         SourceSwitchBanner(
@@ -7369,7 +8067,10 @@ private fun PlayerQueueList(env: PinelyEnv) {
                         .background(
                             if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent,
                         )
-                        .clickable { env.play(queue, index) }
+                        // Jump within the queue: replacing it via
+                        // env.play exited roaming and rebuilt the
+                        // shuffle order (iOS jumpTo keeps FM).
+                        .clickable { env.engine.jumpToQueueIndex(index) }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

@@ -120,6 +120,9 @@ final class CachingAudioResourceLoader: NSObject {
     /// into the cache entry so another account cannot hit it.
     private let accountScope: String?
     private let maximumCacheSizeMB: Int
+    /// Expected full-track duration; a completed download
+    /// far shorter than this is not committed to the cache.
+    private let expectedDurationMS: Int?
     private let cache: AudioCache
     private let delegateQueue: OperationQueue
     private let resourceLoaderQueue: DispatchQueue
@@ -137,6 +140,11 @@ final class CachingAudioResourceLoader: NSObject {
     private var cachingDisabled = false
     private var fileHandleClosed = false
     private var redirectsToRemoteAsset = false
+    /// A redirect hop was refused (private host / downgrade):
+    /// the resulting 3xx must fail the request, not fall into
+    /// the redirect-to-remote-asset bypass where AVPlayer
+    /// would follow the same hop unchecked.
+    private var blockedRedirect = false
     private var cancelled = false
 
     private final class PendingRequest {
@@ -223,6 +231,7 @@ final class CachingAudioResourceLoader: NSObject {
         source: AudioCacheSource,
         maximumCacheSizeMB: Int,
         accountScope: String? = nil,
+        expectedDurationMS: Int? = nil,
         cache: AudioCache = .shared,
         sessionConfiguration: URLSessionConfiguration = .default
     ) throws {
@@ -233,6 +242,7 @@ final class CachingAudioResourceLoader: NSObject {
         self.source = source
         self.accountScope = accountScope
         self.maximumCacheSizeMB = maximumCacheSizeMB
+        self.expectedDurationMS = expectedDurationMS
         self.cache = cache
 
         var components = URLComponents(url: remoteURL, resolvingAgainstBaseURL: false)
@@ -435,7 +445,11 @@ final class CachingAudioResourceLoader: NSObject {
             }
             while pending.deliveredOffset < range.upperBound,
                   let cachedRange = rangePlanner.cachedRange(containing: pending.deliveredOffset) {
-                let endOffset = min(cachedRange.upperBound, range.upperBound)
+                // Chunked: a whole-song range used to be read
+                // into memory in one Data.
+                let endOffset = min(
+                    min(cachedRange.upperBound, range.upperBound),
+                    pending.deliveredOffset + 256 * 1024)
                 let byteCount = Int(endOffset - pending.deliveredOffset)
                 try reader.seek(toOffset: UInt64(pending.deliveredOffset))
                 let data = try reader.read(upToCount: byteCount)
@@ -475,7 +489,9 @@ final class CachingAudioResourceLoader: NSObject {
             return
         }
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 206 else {
-            failRequests(for: networkTask, with: CachingAudioResourceLoaderError.byteRangesUnavailable(remoteURL))
+            failRequests(for: networkTask, with: blockedRedirect
+                ? CachingAudioResourceLoaderError.redirectUnavailable(remoteURL)
+                : CachingAudioResourceLoaderError.byteRangesUnavailable(remoteURL))
             completionHandler(.cancel)
             return
         }
@@ -509,6 +525,13 @@ final class CachingAudioResourceLoader: NSObject {
             return
         }
         guard httpResponse.statusCode == 206 else {
+            if blockedRedirect {
+                failRequests(for: networkTask, with:
+                    CachingAudioResourceLoaderError
+                        .redirectUnavailable(remoteURL))
+                completionHandler(.cancel)
+                return
+            }
             redirectToRemoteAsset(
                 after: CachingAudioResourceLoaderError.byteRangesUnavailable(remoteURL),
                 completionHandler: completionHandler
@@ -538,6 +561,24 @@ final class CachingAudioResourceLoader: NSObject {
 
         let responseContentType = httpResponse.mimeType
             ?? httpResponse.value(forHTTPHeaderField: "Content-Type")
+        // An HTML/JSON error body must never enter the cache
+        // as ".mp3" just because the URL ended that way.
+        if let responseContentType {
+            let mime = responseContentType
+                .split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            let cacheableMime = mime.hasPrefix("audio/")
+                || mime == "application/octet-stream"
+                || mime == "binary/octet-stream"
+            guard cacheableMime else {
+                redirectToRemoteAsset(
+                    after: CachingAudioResourceLoaderError
+                        .unsupportedFileType(remoteURL),
+                    completionHandler: completionHandler
+                )
+                return
+            }
+        }
         guard let fileExtension = Self.fileExtension(
             for: remoteURL,
             contentType: responseContentType
@@ -958,7 +999,28 @@ final class CachingAudioResourceLoader: NSObject {
         let cache = cache
         let contentType = contentType
         let delegateQueue = delegateQueue
+        let expectedDurationMS = expectedDurationMS
         Task {
+            // Duration gate before commit: a fragment-length
+            // or non-audio body that slipped the header checks
+            // must not be filed as the full track. (Uses the
+            // existing trial-duration rule; detection itself
+            // is unchanged.)
+            if let expectedDurationMS, expectedDurationMS > 0 {
+                let asset = AVURLAsset(url: writeSession.partialFileURL)
+                let seconds = (try? await asset.load(.duration))?.seconds
+                if let seconds, seconds.isFinite, seconds > 0,
+                   UnblockService.isTrialDuration(
+                       trackDurationMS: expectedDurationMS,
+                       declaredMS: Int(seconds * 1000)) {
+                    try? await cache.discard(writeSession)
+                    delegateQueue.addOperation { [weak self] in
+                        self?.switchToDirectStreaming(
+                            after: "Cached file duration far below track duration")
+                    }
+                    return
+                }
+            }
             do {
                 switch try await cache.commitAndRetain(
                     writeSession,
@@ -1073,15 +1135,24 @@ final class CachingAudioResourceLoader: NSObject {
               let lowerBound = Int64(bounds[0]),
               let inclusiveUpperBound = Int64(bounds[1]),
               lowerBound >= 0,
-              inclusiveUpperBound >= lowerBound else { return nil }
+              inclusiveUpperBound >= lowerBound,
+              // inclusiveUpperBound == Int64.max used to trap
+              // on +1; a range also may not run past the
+              // declared total length.
+              inclusiveUpperBound < totalLength else { return nil }
         return (lowerBound, inclusiveUpperBound + 1, totalLength)
     }
 
     static func fileExtension(for url: URL, contentType: String?) -> String? {
         let pathExtension = url.pathExtension.lowercased()
+        // Only a real audio type may name the cache file: an
+        // HTML error page served at a .mp3 URL (or a .html
+        // URL) must not be filed as audio. The content type
+        // below is checked separately in initializeResource.
         if !pathExtension.isEmpty,
            pathExtension.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }),
-           pathExtension.count <= 10 {
+           pathExtension.count <= 10,
+           resourceContentType(for: pathExtension) != nil {
             return pathExtension
         }
 
@@ -1105,7 +1176,10 @@ final class CachingAudioResourceLoader: NSObject {
     }
 
     static func canCache(contentLength: Int64, maximumSizeMB: Int) -> Bool {
-        contentLength > 0 && contentLength <= Int64(max(maximumSizeMB, 0)) * 1_000_000
+        guard contentLength > 0, maximumSizeMB > 0 else { return false }
+        let (limit, overflow) = Int64(maximumSizeMB)
+            .multipliedReportingOverflow(by: 1_000_000)
+        return overflow || contentLength <= limit
     }
 }
 
@@ -1141,6 +1215,39 @@ extension CachingAudioResourceLoader: AVAssetResourceLoaderDelegate {
 }
 
 extension CachingAudioResourceLoader: URLSessionDataDelegate {
+    /// Redirect hops get the same public-https validation as
+    /// plugin fetch: a plugin (or any) stream URL must not
+    /// bounce the loader to a private/loopback host or back
+    /// down to plain http. http hops to public hosts are
+    /// upgraded, matching plugin fetch behaviour.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let target = request.url,
+              let validated = PluginRuntime
+                .validatedPublicHTTPSURL(from: target.absoluteString)
+        else {
+            blockedRedirect = true
+            completionHandler(nil)
+            return
+        }
+        var next = request
+        next.url = validated
+        // A redirect must not strip the Range header the
+        // loader depends on (URLSession usually keeps it,
+        // but a cross-host hop may not).
+        if next.value(forHTTPHeaderField: "Range") == nil,
+           let range = task.originalRequest?
+               .value(forHTTPHeaderField: "Range") {
+            next.setValue(range, forHTTPHeaderField: "Range")
+        }
+        completionHandler(next)
+    }
+
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,

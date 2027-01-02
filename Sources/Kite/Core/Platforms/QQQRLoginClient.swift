@@ -27,7 +27,9 @@ final class QQQRLoginClient {
     /// WeChat QR hosts. Exact-or-subdomain matching only —
     /// `evilqq.com` / `qq.com.evil.com` never pass.
     nonisolated static func isTrustedLoginURL(_ url: URL) -> Bool {
-        guard url.scheme == "https", let host = url.host
+        guard url.scheme == "https", let host = url.host,
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443
         else { return false }
         return PlatformAccountStore.domainMatches(
                 host: host, domain: "qq.com")
@@ -256,7 +258,8 @@ final class QQQRLoginClient {
         }
 
         if let code = try? await authorizeCode(pSkey: pSkey),
-           let credential = try? await exchangeCode(code) {
+           let credential = try? await exchangeCode(code),
+           Self.credentialMatches(credential, fields: fields) {
             for (key, value) in credential { fields[key] = value }
             await logFailure("QQ扫码登录：已换取 qm_keyst")
         } else {
@@ -279,6 +282,28 @@ final class QQQRLoginClient {
         return header
     }
 
+    /// Credential from exchange must belong to the same
+    /// uin as check_sig; mixing accounts is refused.
+    nonisolated static func credentialMatches(
+        _ credential: [String: String],
+        fields: [String: String]
+    ) -> Bool {
+        func norm(_ v: String?) -> String? {
+            guard var v else { return nil }
+            if v.hasPrefix("o") { v.removeFirst() }
+            guard !v.isEmpty, v.allSatisfy(\.isNumber)
+            else { return nil }
+            return String(v.drop(while: { $0 == "0" }))
+        }
+        guard let expected = norm(fields["uin"]) else {
+            return false
+        }
+        if let got = norm(credential["uin"]) {
+            return got == expected
+        }
+        return credential["uin"] == nil
+    }
+
     /// uin sometimes only appears as p_uin/pt2gguin cookies or as
     /// the check_sig URL's uin/from_uin parameter.
     nonisolated static func resolvedUin(
@@ -289,9 +314,11 @@ final class QQQRLoginClient {
                           queryValue("from_uin", in: jumpURL)]
         for candidate in candidates {
             guard var value = candidate, !value.isEmpty else { continue }
+            value = value.trimmingCharacters(in: .whitespaces)
             if value.hasPrefix("o") { value.removeFirst() }
-            let digits = value.filter(\.isNumber)
-            if !digits.isEmpty { return "o\(digits)" }
+            guard !value.isEmpty, value.allSatisfy(\.isNumber)
+            else { continue }
+            return "o\(value)"
         }
         return nil
     }
@@ -887,9 +914,21 @@ final class QQQRLoginClient {
             for segment in segments.dropFirst() {
                 let pair = segment.split(separator: "=", maxSplits: 1)
                 guard pair.count == 2 else { continue }
-                switch pair[0].lowercased() {
-                case "domain": domain = String(pair[1])
+                switch pair[0].lowercased()
+                    .trimmingCharacters(in: .whitespaces) {
+                case "domain":
+                    domain = String(pair[1])
+                        .trimmingCharacters(in: .whitespaces)
                 case "path": path = String(pair[1])
+                case "max-age":
+                    if Int(String(pair[1]).trimmingCharacters(
+                        in: .whitespaces)) == 0,
+                       let host = url.host,
+                       PlatformAccountStore.domainMatches(
+                           host: host, domain: domain) {
+                        return (name: name, value: "",
+                                domain: domain, path: path)
+                    }
                 default: break
                 }
             }
@@ -982,10 +1021,22 @@ private final class CookieHarvester: NSObject, URLSessionTaskDelegate,
             .filter { wanted.contains($0.name) }
         guard !fields.isEmpty else { return }
         lock.lock()
-        for field in fields where !field.value.isEmpty {
-            harvested[field.name] = field.value
+        for field in fields {
+            if field.value.isEmpty {
+                harvested[field.name] = nil
+            } else {
+                harvested[field.name] = field.value
+            }
         }
         lock.unlock()
+        for field in fields where field.value.isEmpty {
+            if let cookie = HTTPCookie(properties: [
+                .name: field.name, .value: "",
+                .domain: field.domain, .path: field.path,
+            ]) {
+                storage?.deleteCookie(cookie)
+            }
+        }
         // Mirror into the jar so later requests carry them; skip
         // deletion cookies (empty value) so a landing page cannot
         // wipe the credential check_sig just planted.

@@ -112,9 +112,22 @@ class PluginManager private constructor(
         }
         val (parsed, origin) = PluginManifest.parse(script)
             ?: throw PluginException("脚本缺少插件声明（kite-plugin 清单或 @name 头）")
+        // A user import claiming a bundled/reserved id would
+        // overwrite the seeded built-in script and vanish from the
+        // 插件 page (isBundled hiding). Rename it to a visible
+        // import, iOS parity: `<id>-imported`; reinstalling the
+        // same import replaces itself.
+        val claimedId = idOverride?.let {
+            PluginManifest.sanitizedID(it, parsed.name)
+        } ?: parsed.id
         val manifest = parsed.copy(
-            id = idOverride?.let { PluginManifest.sanitizedID(it, parsed.name) }
-                ?: parsed.id,
+            id = if (!isBundled && BundledAudioSources.isReservedId(claimedId)) {
+                PluginManifest.sanitizedID("$claimedId-imported", parsed.name)
+                    .takeIf { !BundledAudioSources.isReservedId(it) }
+                    ?: "imported-${claimedId.hashCode().toUInt().toString(16)}"
+            } else {
+                claimedId
+            },
             name = nameOverride ?: parsed.name,
         )
         val fileName = "${manifest.id}.js"
@@ -140,7 +153,7 @@ class PluginManager private constructor(
             fileName = fileName,
             isEnabled = previous?.isEnabled ?: enabledByDefault,
             installedAtMs = previous?.installedAtMs ?: System.currentTimeMillis(),
-            isBundled = isBundled || (previous?.isBundled ?: false),
+            isBundled = isBundled,
         )
         _plugins.value = if (previous != null) {
             _plugins.value.map { if (it.id == manifest.id) installed else it }
@@ -228,9 +241,14 @@ class PluginManager private constructor(
 
     private fun seedBundledAudioSourcesIfNeeded() {
         if (prefs?.getBoolean(KEY_BUNDLED_SEEDED, false) == true) return
+        var allSeeded = true
         for (entry in BundledAudioSources.all) {
             if (plugin(entry.id) != null) continue
-            val script = assetReader?.invoke(entry.assetPath) ?: continue
+            val script = assetReader?.invoke(entry.assetPath)
+            if (script == null) {
+                allSeeded = false
+                continue
+            }
             runCatching {
                 install(
                     script = script,
@@ -242,10 +260,18 @@ class PluginManager private constructor(
                     isBundled = true,
                 )
             }.onFailure {
+                allSeeded = false
                 logger(RunLog.Level.WARN, "内置音源播种失败（${entry.name}）：${it.message}")
             }
         }
-        prefs?.edit()?.putBoolean(KEY_BUNDLED_SEEDED, true)?.apply()
+        // Only mark seeded when every bundled source is actually
+        // installed: marking it after a failed seed left the
+        // source permanently absent (never retried).
+        if (allSeeded &&
+            BundledAudioSources.all.all { plugin(it.id) != null }
+        ) {
+            prefs?.edit()?.putBoolean(KEY_BUNDLED_SEEDED, true)?.apply()
+        }
     }
 
     /**
@@ -287,7 +313,11 @@ class PluginManager private constructor(
         for (entry in BundledAudioSources.all) {
             setEnabled(true, entry.id)
         }
-        prefs?.edit()?.putBoolean(KEY_BUNDLED_DEFAULT_ON, true)?.apply()
+        // If seeding has not landed yet, do not burn the one-time
+        // migration: the sources would stay off forever.
+        if (BundledAudioSources.all.all { plugin(it.id) != null }) {
+            prefs?.edit()?.putBoolean(KEY_BUNDLED_DEFAULT_ON, true)?.apply()
+        }
     }
 
     // MARK: - Persistence
@@ -373,4 +403,9 @@ object BundledAudioSources {
         Entry("bundled-xinghai-qs", "星海音乐源"),
         Entry("bundled-dialen", "Dialen音源"),
     )
+
+    /** Ids a user import may never claim: current bundled ids plus
+     *  the whole `bundled-` prefix (iOS isReservedID). */
+    fun isReservedId(id: String): Boolean =
+        id.startsWith("bundled-") || all.any { it.id == id }
 }

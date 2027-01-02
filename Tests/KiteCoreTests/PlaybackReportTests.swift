@@ -55,6 +55,48 @@ struct PlaybackReportTests {
             progress: -5, duration: 200, completed: false) == 0)
     }
 
+    @Test("Dual-leg: queue + serving, same platform once")
+    func dualLegs() {
+        let qqRef = PlatformTrackRef(
+            platformID: "qqmusic", trackID: "m9", title: "歌",
+            artist: "歌手")
+        // NetEase queue served by QQ: both legs.
+        let both = PlaybackReporter.legs(
+            for: neteaseTrack(id: 42), serving: .qq(qqRef))
+        #expect(both.count == 2)
+        #expect(both[0].neteaseTrackID == 42)
+        // QQ queue served by QQ same-name: once, queue leg.
+        let same = PlaybackReporter.legs(
+            for: platformTrack("qqmusic"), serving: .qq(qqRef))
+        #expect(same.count == 1)
+        // Plugin serving: queue leg only.
+        let plugin = PlaybackReporter.legs(
+            for: neteaseTrack(id: 42),
+            serving: .unattributed("Dialen"))
+        #expect(plugin.count == 1)
+        // Plugin queue served by NetEase matched version:
+        // serving leg with the real NetEase id.
+        let served = PlaybackReporter.legs(
+            for: platformTrack("some-plugin"),
+            serving: .netease(777))
+        #expect(served.count == 1)
+        #expect(served[0].neteaseTrackID == 777)
+    }
+
+    @Test("Soda foreground/background split is real")
+    func sodaSplit() {
+        let split = SodaMusicClient.foregroundBackgroundMS(
+            seconds: 100, foregroundSeconds: 30,
+            backgroundSeconds: 70, currentlyForeground: true)
+        #expect(split.foreground == 30_000)
+        #expect(split.background == 70_000)
+        let unknown = SodaMusicClient.foregroundBackgroundMS(
+            seconds: 10, foregroundSeconds: 0,
+            backgroundSeconds: 0, currentlyForeground: false)
+        #expect(unknown.foreground == 0)
+        #expect(unknown.background == 10_000)
+    }
+
     @Test("QQ report body is ReportPlayRecentlyInfo param shape")
     func qqBody() throws {
         let body = QQMusicClient.playReportBody(

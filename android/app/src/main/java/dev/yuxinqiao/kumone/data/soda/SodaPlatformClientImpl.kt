@@ -3,6 +3,8 @@ package dev.yuxinqiao.kumone.data.soda
 import android.content.Context
 import dev.yuxinqiao.kumone.data.AccountSlot
 import dev.yuxinqiao.kumone.data.LyricLine
+import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
+import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.PlatformClient
 import dev.yuxinqiao.kumone.data.Playlist
@@ -321,10 +323,16 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 "count" to "100",
             ),
         )
+        var likedId: String? = null
         val playlists = try {
-            SodaParsers.parseUserPlaylists(http.get(url, explicitCookie = cookie))
+            val data = http.get(url, explicitCookie = cookie)
+            likedId = SodaParsers.likedPlaylistIdIn(data)
+            SodaParsers.parseUserPlaylists(data)
         } catch (_: Exception) {
             emptyList()
+        }
+        likedId?.let {
+            likedPlaylistIds[SodaSessionStore.accountId(cookie)] = it
         }
         if (playlists.isEmpty()) {
             throw SodaPlaylistSyncException("汽水歌单同步不可用：pc/user/playlist 未返回可用歌单")
@@ -332,9 +340,41 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         playlists
     }
 
-    /** The account's「我喜欢」playlist among synced playlists, by title. */
-    fun likedPlaylist(playlists: List<Playlist>): Playlist? =
-        playlists.firstOrNull { it.name.contains("我喜欢") || it.name.contains("喜欢的音乐") }
+    /** Stable 我喜欢 id per account, when the payload marks it. */
+    private val likedPlaylistIds =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun likedPlaylistId(accountId: String): String? =
+        likedPlaylistIds[accountId]
+
+    /**
+     * The account's「我喜欢」: stable marked id first, then exact
+     * title only — a user playlist merely containing 喜欢 must not
+     * be mistaken for it.
+     */
+    fun likedPlaylist(
+        playlists: List<Playlist>,
+        accountId: String? = null,
+    ): Playlist? {
+        accountId?.let { likedPlaylistIds[it] }?.let { id ->
+            playlists.firstOrNull { it.id == id }?.let { return it }
+        }
+        return playlists.firstOrNull {
+            it.name == "我喜欢" || it.name == "喜欢的音乐" ||
+                it.name.endsWith("喜欢的音乐")
+        }
+    }
+
+    /** 我喜欢 track ids, paged to completion, for collect readback. */
+    suspend fun likedTrackIds(
+        accountId: String,
+        cookie: String,
+    ): Set<String>? {
+        val playlists = userPlaylists(cookie)
+        val liked = likedPlaylist(playlists, accountId) ?: return null
+        return playlistDetail(liked, cookie).second
+            .map { it.id }.toSet()
+    }
 
     /**
      * Playlist detail with cursor pagination (bounded, deduped by
@@ -353,7 +393,8 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             val seen = HashSet<String>()
             var cursor = ""
             var resolved: Playlist? = null
-            for (pageIndex in 0 until 20) {
+            var truncated = false
+            for (pageIndex in 0 until 200) {
                 val url = http.apiUrl(
                     "pc/playlist/detail",
                     SodaHttp.baseQuery() + listOf(
@@ -379,6 +420,14 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 val next = SodaParsers.nextCursor(data)
                 if (next == null || next == cursor) break
                 cursor = next
+                if (pageIndex == 199) truncated = true
+            }
+            if (truncated) {
+                RunLog.warn(
+                    "qishui",
+                    "汽水歌单详情分页触顶（200页），可能未读全：" +
+                        playlist.id,
+                )
             }
             if (tracks.isEmpty()) throw SodaPlaylistSyncException()
             (resolved ?: playlist) to tracks
@@ -447,8 +496,10 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         fun isMine(track: Track): Boolean {
             val ids = SodaTrackMeta.of(track.id).artistIds
             if (artist.id in ids) return true
-            return ids.isEmpty() &&
-                track.artists.contains(artist.name, ignoreCase = true)
+            return ids.isEmpty() && track.artists
+                .split('/', '、', ',', '&')
+                .map { it.trim() }
+                .any { it.equals(artist.name, ignoreCase = true) }
         }
         val tracks = mutableListOf<Track>()
         val seen = HashSet<String>()
@@ -496,9 +547,12 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             for (album in pageData.first.albums) {
                 if (!seenAlbums.add(album.id)) continue
                 val owner = album.description ?: ""
-                if (owner.contains(artist.name, ignoreCase = true) ||
-                    (owner.isNotEmpty() &&
-                        artist.name.contains(owner, ignoreCase = true))
+                val ownerTokens = owner
+                    .split('/', '、', ',', '&')
+                    .map { it.trim() }
+                if (ownerTokens.any {
+                        it.equals(artist.name, ignoreCase = true)
+                    }
                 ) {
                     albums += album
                 }
@@ -506,6 +560,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             val next = pageData.second
             if (next == null || next == cursor) break
             cursor = next
+        }
+        if (albums.size > 60) {
+            RunLog.warn(
+                "qishui",
+                "汽水歌手专辑${albums.size}张超过展开上限60，" +
+                    "歌手页可能不完整",
+            )
         }
         // Expand albums four at a time, merged back in album
         // order regardless of completion order.
@@ -523,8 +584,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                             SodaParsers.parseSearch(
                                 searchData("all", album.name),
                             ).tracks.filter { track ->
+                                // Album id, or album name + exact
+                                // artist: same-name albums by other
+                                // artists must not mix in.
                                 SodaTrackMeta.of(track.id).albumId ==
-                                    albumKey || track.album == album.name
+                                    albumKey ||
+                                    (track.album == album.name &&
+                                        isMine(track))
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -595,15 +661,25 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
      * report then stays on local statistics (Soda report = platform
      * sync + local, split-labelled by the caller).
      */
-    suspend fun recentPlayCounts(): List<Pair<Track, Int>> = io {
+    suspend fun recentPlayCounts(
+        fromMs: Long? = null,
+    ): List<Pair<Track, Int>> = io {
         if (sessionStore.activeCookie() == null) throw SodaPlaylistSyncException()
         val url = http.apiUrl(
             "me/recently-played",
             SodaHttp.baseQuery() + listOf("cursor" to "0", "count" to "100"),
         )
-        val rows = SodaParsers.parseRecentPlayCounts(http.get(url))
-        if (rows.isEmpty()) throw SodaPlaylistSyncException()
-        rows
+        val timed = SodaParsers.parseRecentPlayCountsTimed(http.get(url))
+        if (timed.isEmpty()) throw SodaPlaylistSyncException()
+        // Period view: only rows actually played inside the period
+        // (untimestamped rows are dropped, never assumed recent).
+        // Counts remain cumulative — the report labels them so.
+        val rows = if (fromMs == null) {
+            timed
+        } else {
+            timed.filter { (it.third ?: 0L) >= fromMs }
+        }
+        rows.map { it.first to it.second }
     }
 
     private fun fetchRecentPlays(): List<SodaRecentPlay> {
@@ -825,7 +901,32 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             } catch (_: Exception) {
                 continue
             }
-            SodaParsers.parseAccountProfile(data)?.let { return@io it }
+            SodaParsers.parseAccountProfile(data)?.let { profile ->
+                // 抖音号/VIP 落到该 cookie 所属的槽位, 账号行
+                // 副标题才有数据 (只认 cookie 完全一致的槽,
+                // 不串账号)。
+                sessionStore.accounts()
+                    .firstOrNull { it.cookie == cookie }?.let { slot ->
+                        sessionStore.updateProfile(
+                            slot.id,
+                            profile.nickname,
+                            profile.avatarUrl,
+                            accountHandle = profile.accountHandle,
+                            membership = if (
+                                profile.isVip ||
+                                (profile.vipLevel ?: 0) > 0
+                            ) {
+                                MembershipBadgeInfo(
+                                    MembershipKind.SODA_VIP,
+                                    profile.vipLevel,
+                                )
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                return@io profile
+            }
         }
         SodaAccountProfile(nickname = "汽水音乐账号")
     }
@@ -926,14 +1027,19 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
      * the player's cross-platform chain. Preview-only propagates
      * immediately (same-name search cannot fix entitlement).
      */
+    /** Every leg confirmed no full track (not network/login/risk). */
+    private class ConfirmedNoFullException :
+        Exception("汽水确认无整曲")
+
     private fun resolveBlocking(track: Track): String {
-        val firstError: Exception
         try {
             return resolveOnce(track)
         } catch (e: PreviewOnlyException) {
             throw e
-        } catch (e: Exception) {
-            firstError = e
+        } catch (e: ConfirmedNoFullException) {
+            // Only a confirmed no-full may look for a same-name
+            // version; network/login/risk failures propagate as-is
+            // instead of being misread as 无整曲 and乱切音源.
         }
         val keyword = if (track.artists.isEmpty()) {
             track.title
@@ -943,20 +1049,24 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         val candidates = try {
             val result = SodaParsers.parseSearch(searchData("all", keyword))
             rankedSameName(result.tracks, track)
-        } catch (_: Exception) {
-            throw firstError // search failed: original error stands
+        } catch (e: Exception) {
+            throw e // search itself failed: transient, not 无对应版本
         }
         if (candidates.isEmpty()) throw NoCorrespondingVersionException()
+        var firstTransient: Exception? = null
         for (candidate in candidates) {
             try {
                 return resolveOnce(candidate)
-            } catch (_: Exception) {
+            } catch (e: PreviewOnlyException) {
                 // Try the next same-name version.
+            } catch (e: ConfirmedNoFullException) {
+                // Try the next same-name version.
+            } catch (e: Exception) {
+                if (firstTransient == null) firstTransient = e
             }
         }
-        // A same-name version exists but would not resolve either:
-        // signing/login trouble, not a missing version.
-        throw firstError
+        firstTransient?.let { throw it }
+        throw NoCorrespondingVersionException()
     }
 
     /**
@@ -1007,7 +1117,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
     private fun normalize(text: String): String =
         text.lowercase().filter { it.isLetterOrDigit() }
 
-    private data class Attempt(val url: String?, val isPreview: Boolean, val reason: String)
+    private data class Attempt(
+        val url: String?,
+        val isPreview: Boolean,
+        val reason: String,
+        /** Network/login/risk failure: rethrow as-is, never 无整曲. */
+        val transientError: Exception? = null,
+    )
 
     /**
      * One entity, full-track order: catalog tracks go PC identity first
@@ -1020,12 +1136,14 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         val mediaType = SodaTrackMeta.mediaTypeOf(track.id)
         val reasons = mutableListOf<String>()
         var previewSeen = false
+        var firstTransient: Exception? = null
 
         if (mediaType == "track") {
             val pc = pcAttempt(track, mediaType)
             reasons += pc.reason
             if (pc.url != null && !pc.isPreview) return pc.url
             if (pc.isPreview) previewSeen = true
+            if (firstTransient == null) firstTransient = pc.transientError
         }
 
         val h5Paths = if (mediaType == "track") {
@@ -1051,6 +1169,9 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 reasons += "$path${if (anonymous) "匿名" else "带登录"}: ${attempt.reason}"
                 if (attempt.url != null && !attempt.isPreview) return attempt.url
                 if (attempt.isPreview) previewSeen = true
+                if (firstTransient == null) {
+                    firstTransient = attempt.transientError
+                }
             }
         }
 
@@ -1059,10 +1180,29 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             if (mediaType == "track") throw PreviewOnlyException()
             throw SodaException("汽水音乐未能提供播放地址：只有试听片段")
         }
-        throw SodaException(
-            "汽水音乐未能提供播放地址：接口未返回数据（需要签名或登录态失效），" +
-                "请重新扫码登录后重试（${reasons.joinToString("；")}）",
+        firstTransient?.let { throw it }
+        RunLog.info(
+            "qishui",
+            "汽水确认无整曲：${reasons.joinToString("；")}",
         )
+        throw ConfirmedNoFullException()
+    }
+
+    /** Settings → 音质 as a bitrate cap (Soda only has bitrate rungs). */
+    private fun maxBitrate(): Int {
+        val raw = appContext.getSharedPreferences(
+            "pinely-settings", android.content.Context.MODE_PRIVATE,
+        ).let {
+            dev.yuxinqiao.kumone.data.DurableStore.safeString(
+                it, "settings.audioQuality",
+            )
+        }?.lowercase()
+        return when (raw) {
+            "standard", "nac" -> 128_000
+            "higher" -> 192_000
+            "exhigh", null, "" -> 320_000
+            else -> Int.MAX_VALUE // lossless and above: uncapped
+        }
     }
 
     /** PC-identity leg: luna/track, then luna/pc/track_v2, LunaPC UA. */
@@ -1087,11 +1227,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
         )
         val reasons = mutableListOf<String>()
         var previewSeen = false
+        var firstTransient: Exception? = null
         for ((label, url) in shapes) {
             val data = try {
                 http.get(url, SodaHttp.LUNA_PC_USER_AGENT, quiet = true)
             } catch (e: Exception) {
                 reasons += "$label: ${e.message}"
+                if (firstTransient == null) firstTransient = e
                 continue
             }
             val attempt = attemptFromPayload(
@@ -1104,8 +1246,13 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             reasons += "$label${attempt.reason}"
             if (attempt.url != null && !attempt.isPreview) return attempt
             if (attempt.isPreview) previewSeen = true
+            if (firstTransient == null) {
+                firstTransient = attempt.transientError
+            }
         }
-        return Attempt(null, previewSeen, reasons.joinToString("；"))
+        return Attempt(
+            null, previewSeen, reasons.joinToString("；"), firstTransient,
+        )
     }
 
     private fun h5Attempt(url: String, anonymous: Boolean, track: Track): Attempt {
@@ -1116,7 +1263,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 http.get(url, quiet = true)
             }
         } catch (e: Exception) {
-            return Attempt(null, false, e.message ?: "请求失败")
+            return Attempt(null, false, e.message ?: "请求失败", e)
         }
         return attemptFromPayload(
             data, track, userAgent = null, anonymous = anonymous, quiet = true,
@@ -1143,11 +1290,23 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
             return when {
                 direct != null && !marker -> Attempt(direct, false, "直出整曲地址")
                 direct != null -> Attempt(null, true, "直出试听地址")
-                else -> Attempt(
-                    null, false,
-                    "无播放信息（${data.size} 字节，status_code " +
-                        "${SodaParsers.statusCode(data)?.toString() ?: "无"}）",
-                )
+                else -> {
+                    val status = SodaParsers.statusCode(data)
+                    val reason = "无播放信息（${data.size} 字节，" +
+                        "status_code ${status?.toString() ?: "无"}）"
+                    if (status == 0) {
+                        // Server answered OK with no stream: confirmed.
+                        Attempt(null, false, reason)
+                    } else {
+                        Attempt(
+                            null, false, reason,
+                            SodaException(
+                                "汽水音乐未能提供播放地址：$reason" +
+                                    "（可能需要签名或登录态失效）",
+                            ),
+                        )
+                    }
+                }
             }
         }
         val infoData = try {
@@ -1157,9 +1316,9 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 http.get(playerInfo, userAgent, quiet = quiet)
             }
         } catch (e: Exception) {
-            return Attempt(null, false, "player-info: ${e.message}")
+            return Attempt(null, false, "player-info: ${e.message}", e)
         }
-        val stream = SodaParsers.parsePlayableStream(infoData)
+        val stream = SodaParsers.parsePlayableStream(infoData, maxBitrate())
             ?: return Attempt(null, false, "播放信息无音频地址")
         val seconds = SodaParsers.playInfoDurationSeconds(infoData)
         val isPreview = marker ||
@@ -1177,7 +1336,7 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
                 playAuth = playAuth,
             ) { url -> http.download(url, userAgent) }
         } catch (e: Exception) {
-            return Attempt(null, false, "解密失败：${e.message}")
+            return Attempt(null, false, "解密失败：${e.message}", e)
         }
         return Attempt(file.toURI().toString(), false, "整曲（$detail，已解密）")
     }

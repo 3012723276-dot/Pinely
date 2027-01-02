@@ -1,36 +1,31 @@
 package dev.yuxinqiao.kumone.data.plugins
 
-import android.media.MediaMetadataRetriever
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Built-in stream probe for the grey-track chain. Before this existed the
- * scheduler only probed when a coordinator injected a duration probe —
- * and the app never injected one, so a clean-looking 60 s preview URL
- * (no marker in the URL, plugin discarded the platform's trial fields)
- * won the walk and played. Now every candidate is probed by default:
+ * Stream sanity probe for the grey-track chain: one ranged GET
+ * proving the candidate URL is a live https audio stream (not a
+ * 403/404, not an HTML/JSON error page served with 200, not an
+ * empty/truncated body, not a private/loopback address in any
+ * spelling — initial URL and every redirect hop alike).
  *
- * 1. Ranged HTTP GET: 403/404/5xx, a redirect off https, an empty body,
- *    or an HTML/JSON error page served with 200 are all definite
- *    "cannot play this" — the source is skipped immediately.
- * 2. Stream duration: HLS playlists are summed from `#EXTINF`;
- *    everything else goes through [MediaMetadataRetriever]. A duration
- *    far shorter than the track is a preview, whatever the URL looks
- *    like, and is rejected; a duration far longer is a wrong-song match.
- * 3. When duration cannot be read (exotic container, retriever failure,
- *    probe network error) the verdict is [Verdict.UNVALIDATED] and the
- *    scheduler NEVER plays it: an unverified stream may be a preview
- *    with a clean URL. Other sources still get their turn; if none
- *    validates, the track is skipped rather than risking a preview.
- *
- * The probe runs on IO with short socket timeouts; the scheduler
- * additionally bounds it with its own timeout and abandons (without
- * joining) a probe thread that ignores cancellation, so probing can
- * never stall selection of an already-validated source.
+ * Deliberately NOT a preview-duration detector (user decision:
+ * 试听漏检不管, no duration thresholds): the old probe also ran
+ * MediaMetadataRetriever concurrently, i.e. a SECOND request
+ * against the same signed URL, which burned one-time URLs and
+ * spawned an unbounded daemon thread per candidate. Now exactly
+ * one request is made, concurrency is capped, results are cached
+ * briefly so a re-probe of the same signed URL never re-requests
+ * it, and cancellation/timeout disconnects the socket.
  */
 internal object StreamProbe {
 
@@ -44,43 +39,92 @@ internal object StreamProbe {
 
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Pinely/0.1.1"
+    private const val PROBE_BUDGET_MS = 2_500
     private const val CONNECT_TIMEOUT_MS = 1_000
-    private const val READ_TIMEOUT_MS = 1_200
     private const val MAX_PROBE_BYTES = 64 * 1024
     /** A full song is never this small; below it the body is empty/truncated. */
     private const val MIN_STREAM_BYTES = 32L * 1024
-    /** ~40 kbps floor: below it, for a known long track, the file is a
-     *  preview fragment or truncated even if duration is unreadable. */
-    private const val MIN_BYTES_PER_SECOND = 5_000L
+    private const val MAX_CONCURRENT_PROBES = 4
+    private const val CACHE_MAX_ENTRIES = 64
+    private const val CACHE_TTL_MS = 5 * 60_000L
 
-    suspend fun probe(url: String, trackDurationMs: Long): Result =
-        withContext(Dispatchers.IO) { probeBlocking(url, trackDurationMs) }
+    private val probeSemaphore = Semaphore(MAX_CONCURRENT_PROBES)
 
-    private fun probeBlocking(url: String, trackDurationMs: Long): Result {
-        // Duration via MediaMetadataRetriever runs CONCURRENTLY with
-        // the ranged GET below. Serially (GET, then a second full
-        // connection for the retriever) the probe routinely blew its
-        // 1.8 s budget on mobile networks, demoting good streams to
-        // unvalidated and making the scheduler sit out its fallback
-        // wait on every match. The retriever thread is daemon and
-        // bounded by the latch wait; the scheduler's own abandonment
-        // timeout still caps the whole probe.
-        val retrieverLatch = java.util.concurrent.CountDownLatch(1)
-        val retrieverMs = java.util.concurrent.atomic.AtomicReference<Long?>(null)
-        kotlin.concurrent.thread(isDaemon = true, name = "pinely-probe-meta") {
-            retrieverMs.set(retrieverDurationMs(url))
-            retrieverLatch.countDown()
+    // Bounded LRU of settled verdicts keyed by URL hash: probing
+    // the same signed/one-time URL twice must not request it twice.
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, Pair<Long, Result>>(
+        16, 0.75f, true,
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, Pair<Long, Result>>,
+        ): Boolean = size > CACHE_MAX_ENTRIES
+    }
+
+    suspend fun probe(url: String, trackDurationMs: Long): Result {
+        val cacheKey = url.hashCode().toString() + "|" + url.length
+        synchronized(cacheLock) {
+            cache[cacheKey]?.let { (at, result) ->
+                if (System.currentTimeMillis() - at < CACHE_TTL_MS) {
+                    return result
+                }
+                cache.remove(cacheKey)
+            }
         }
+        val activeConnection =
+            java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
+        val result = try {
+            withTimeoutOrNull(PROBE_BUDGET_MS.toLong()) {
+                probeSemaphore.withPermit {
+                    coroutineScope {
+                        val work = async(Dispatchers.IO) {
+                            probeBlocking(url, trackDurationMs, activeConnection)
+                        }
+                        work.invokeOnCompletion { cause ->
+                            if (cause is CancellationException) {
+                                runCatching {
+                                    activeConnection.get()?.disconnect()
+                                }
+                            }
+                        }
+                        work.await()
+                    }
+                }
+            } ?: run {
+                runCatching { activeConnection.get()?.disconnect() }
+                Result(Verdict.UNVALIDATED, reason = "流探测超时")
+            }
+        } catch (e: CancellationException) {
+            runCatching { activeConnection.get()?.disconnect() }
+            throw e
+        }
+        // Only settled verdicts are cached; a transient network
+        // failure (UNVALIDATED) may heal and must be re-probed.
+        if (result.verdict != Verdict.UNVALIDATED) {
+            synchronized(cacheLock) {
+                cache[cacheKey] = System.currentTimeMillis() to result
+            }
+        }
+        return result
+    }
+
+    private fun probeBlocking(
+        url: String,
+        trackDurationMs: Long,
+        activeConnection: java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>,
+    ): Result {
+        val deadlineMs = System.currentTimeMillis() + PROBE_BUDGET_MS
         var connection: HttpURLConnection? = null
         try {
-            // Manual redirect hops: an http Location is upgraded to
-            // https and followed (iOS fetch delegate behaviour)
-            // instead of killing the candidate.
             var currentUrl = upgradeHttpUrl(url)
             var status = -1
             for (hop in 0..3) {
+                if (PrivateHostGuard.isPrivateUrl(currentUrl)) {
+                    return rejected("流地址为私有/回环地址")
+                }
                 connection?.disconnect()
-                connection = open(currentUrl, range = true)
+                connection = open(currentUrl, deadlineMs)
+                activeConnection.set(connection)
                 status = connection.responseCode
                 if (status !in 300..399) break
                 val location = connection.getHeaderField("Location").orEmpty()
@@ -93,17 +137,9 @@ internal object StreamProbe {
             }
             val conn = connection ?: return rejected("流地址无效")
             if (status == 416) {
-                // Range not satisfiable: duration unverifiable here,
-                // so unvalidated (never played by the scheduler).
                 return Result(Verdict.UNVALIDATED, reason = "流探测 Range 不被接受")
             }
             if (status >= 400) {
-                // 404/410: the object is gone, definite rejection.
-                // 401/403/429/5xx may be probe-specific (CDN
-                // anti-hotlink on this UA, rate limit, transient
-                // edge error), but without a probed duration the
-                // stream is unverified and must not play: it could
-                // be a preview. Unvalidated = skipped.
                 return if (status == 404 || status == 410) {
                     rejected("流探测 HTTP $status")
                 } else {
@@ -113,16 +149,34 @@ internal object StreamProbe {
             if (!conn.url.protocol.equals("https", ignoreCase = true)) {
                 return rejected("流最终地址非 https")
             }
+            if (PrivateHostGuard.isPrivateHost(conn.url.host.orEmpty())) {
+                return rejected("流最终地址为私有/回环地址")
+            }
             val body = readCapped(conn)
             if (body.isEmpty()) return rejected("空流")
             val contentType = conn.contentType?.lowercase().orEmpty()
             val path = conn.url.path?.lowercase().orEmpty()
             val head = body.toString(Charsets.UTF_8)
-            val isPlaylist = "mpegurl" in contentType || path.endsWith(".m3u8") ||
+            val isPlaylist = "mpegurl" in contentType ||
+                path.endsWith(".m3u8") ||
                 head.trimStart().startsWith("#EXTM3U")
             if (isPlaylist) {
-                val durationMs = playlistDurationMs(head, conn.url)
-                return durationVerdict(durationMs, trackDurationMs, totalBytes = null)
+                // Segments must also be public https; the playlist
+                // itself answering is enough otherwise.
+                val segment = head.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                if (segment != null) {
+                    val segmentUrl = runCatching {
+                        URL(conn.url, segment).toString()
+                    }.getOrNull()
+                    if (segmentUrl == null ||
+                        PrivateHostGuard.isPrivateUrl(segmentUrl)
+                    ) {
+                        return rejected("流分片地址为私有/回环地址")
+                    }
+                }
+                return Result(Verdict.VALIDATED, reason = "HLS 播放列表可达")
             }
             if (isErrorPage(contentType, body)) {
                 return rejected("流返回错误页（$contentType）")
@@ -133,76 +187,37 @@ internal object StreamProbe {
             ) {
                 return rejected("流体积异常小（$totalBytes 字节）")
             }
-            // Join the concurrent retriever (started above); cap the
-            // extra wait so a hung retriever cannot stretch the probe
-            // past usefulness — null demotes to unvalidated.
-            retrieverLatch.await(1_200, java.util.concurrent.TimeUnit.MILLISECONDS)
-            val durationMs = retrieverMs.get()
-            if (durationMs == null && totalBytes != null &&
-                trackDurationMs >= 90_000 &&
-                totalBytes * 1_000 / trackDurationMs < MIN_BYTES_PER_SECOND
-            ) {
-                return rejected("流体积与原曲时长不符，疑似试听片段")
-            }
-            return durationVerdict(durationMs, trackDurationMs, totalBytes)
+            return Result(Verdict.VALIDATED, reason = "流可达")
         } catch (e: MalformedURLException) {
             return rejected("流地址无效")
         } catch (e: Exception) {
-            // DNS/connect/read failure of the probe itself: duration
-            // unverified, so unvalidated (never played).
             return Result(
                 Verdict.UNVALIDATED,
                 reason = "流探测异常（${e.javaClass.simpleName}）",
             )
         } finally {
+            activeConnection.compareAndSet(connection, null)
             runCatching { connection?.disconnect() }
         }
     }
 
-    private fun durationVerdict(
-        durationMs: Long?,
-        trackDurationMs: Long,
-        totalBytes: Long?,
-    ): Result {
-        if (durationMs == null || durationMs <= 0) {
-            return Result(Verdict.UNVALIDATED, reason = "流时长未知")
-        }
-        if (PreviewDetector.isPreviewDuration(trackDurationMs, durationMs)) {
-            return rejected(
-                "试听时长（流 ${durationMs / 1_000}s / 原曲 ${trackDurationMs / 1_000}s）",
-            )
-        }
-        if (PreviewDetector.isDurationMismatch(trackDurationMs, durationMs)) {
-            return rejected(
-                "流时长与原曲不符（流 ${durationMs / 1_000}s / 原曲 ${trackDurationMs / 1_000}s）",
-            )
-        }
-        if (trackDurationMs <= 0 && durationMs <= 65_000) {
-            // No reference duration and the stream is preview-sized:
-            // could be a short song, could be a 60 s trial. The
-            // scheduler never plays unvalidated streams.
-            return Result(Verdict.UNVALIDATED, durationMs, "原曲时长未知且流较短")
-        }
-        return Result(Verdict.VALIDATED, durationMs)
-    }
+    private fun rejected(reason: String): Result =
+        Result(Verdict.REJECTED, reason = reason)
 
-    private fun rejected(reason: String): Result = Result(Verdict.REJECTED, reason = reason)
-
-    private fun open(url: String, range: Boolean): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+    private fun open(url: String, deadlineMs: Long): HttpURLConnection {
+        val remaining = (deadlineMs - System.currentTimeMillis())
+            .toInt().coerceAtLeast(1)
+        return (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = minOf(remaining, CONNECT_TIMEOUT_MS)
+            readTimeout = remaining
             instanceFollowRedirects = false
             useCaches = false
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "*/*")
-            if (range) {
-                setRequestProperty("Range", "bytes=0-${MAX_PROBE_BYTES - 1}")
-            }
+            setRequestProperty("Range", "bytes=0-${MAX_PROBE_BYTES - 1}")
         }
+    }
 
-    /** Reads at most [MAX_PROBE_BYTES]; a server ignoring Range and
-     *  streaming the whole file is cut off, never fully downloaded. */
     private fun readCapped(connection: HttpURLConnection): ByteArray {
         val stream = connection.inputStream ?: return ByteArray(0)
         return stream.use { input ->
@@ -227,7 +242,6 @@ internal object StreamProbe {
         ) {
             return true
         }
-        // Error pages also arrive as octet-stream / text/plain with 200.
         val first = body.firstOrNull { it > ' '.code.toByte() } ?: return true
         return first == '<'.code.toByte() || first == '{'.code.toByte()
     }
@@ -238,76 +252,7 @@ internal object StreamProbe {
             range.substringAfterLast('/', "")
                 .toLongOrNull()?.takeIf { it > 0 }?.let { return it }
         }
-        // A 206 without Content-Range: Content-Length is only the
-        // 64 KB slice we asked for, NOT the file size. Treating it
-        // as the total made bytes/second look like a preview
-        // fragment and rejected full tracks whenever the retriever
-        // also failed. Unknown is the honest answer here.
         if (connection.responseCode == 206) return null
         return connection.contentLengthLong.takeIf { it > 0 }
-    }
-
-    /** Sums `#EXTINF`; follows one master-playlist variant hop. */
-    private fun playlistDurationMs(text: String, base: URL): Long? {
-        var sumSeconds = 0.0
-        var variant: String? = null
-        for (rawLine in text.lineSequence()) {
-            val line = rawLine.trim()
-            when {
-                line.startsWith("#EXTINF:") -> {
-                    line.removePrefix("#EXTINF:")
-                        .substringBefore(',')
-                        .toDoubleOrNull()?.let { sumSeconds += it }
-                }
-                line.isNotEmpty() && !line.startsWith("#") && variant == null ->
-                    variant = line
-            }
-        }
-        if (sumSeconds > 0) return (sumSeconds * 1_000).toLong()
-        val variantUrl = variant?.let {
-            runCatching { URL(base, it) }.getOrNull()
-        } ?: return null
-        if (!variantUrl.protocol.equals("https", ignoreCase = true)) return null
-        val variantText = fetchText(variantUrl.toString()) ?: return null
-        var variantSum = 0.0
-        for (rawLine in variantText.lineSequence()) {
-            val line = rawLine.trim()
-            if (line.startsWith("#EXTINF:")) {
-                line.removePrefix("#EXTINF:")
-                    .substringBefore(',')
-                    .toDoubleOrNull()?.let { variantSum += it }
-            }
-        }
-        return if (variantSum > 0) (variantSum * 1_000).toLong() else null
-    }
-
-    private fun fetchText(url: String): String? {
-        var connection: HttpURLConnection? = null
-        return try {
-            connection = open(url, range = true)
-            if (connection.responseCode >= 400) {
-                null
-            } else {
-                readCapped(connection).toString(Charsets.UTF_8)
-                    .takeIf { it.isNotEmpty() }
-            }
-        } catch (e: Exception) {
-            null
-        } finally {
-            runCatching { connection?.disconnect() }
-        }
-    }
-
-    private fun retrieverDurationMs(url: String): Long? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(url, hashMapOf("User-Agent" to USER_AGENT))
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()?.takeIf { it > 0 }
-        } catch (e: Exception) {
-            null
-        } finally {
-            runCatching { retriever.release() }
-        }
     }
 }

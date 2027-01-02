@@ -2539,6 +2539,21 @@ private fun LibCoverFlow(items: List<LibCoverFlowItem>, modifier: Modifier = Mod
     // sat >4.5 away, nothing rendered, and dragging rubber-banded
     // around the stale offset. Snap position (and the drag
     // accumulator) back into the strip whenever it falls outside.
+    // 换了一整组封面（进另一个歌单/专辑）位置重置回第一张；
+    // 同组刷新（首尾 id 不变）不打断当前浏览位置。
+    val itemsSignature = remember(items) {
+        Triple(items.size, items.firstOrNull()?.id, items.lastOrNull()?.id)
+    }
+    var lastSignature by remember { mutableStateOf(itemsSignature) }
+    LaunchedEffect(itemsSignature) {
+        if (itemsSignature != lastSignature) {
+            lastSignature = itemsSignature
+            position.snapTo(0f)
+            dragPosition = 0f
+            lastHapticIndex = -1
+        }
+    }
+
     LaunchedEffect(items.size) {
         val clamped = LibCoverFlowMath.clampedPosition(
             position.value,
@@ -2631,7 +2646,16 @@ private fun LibCoverFlow(items: List<LibCoverFlowItem>, modifier: Modifier = Mod
                 },
             contentAlignment = Alignment.Center,
         ) {
-            items.forEachIndexed { index, item ->
+            // 只遍历可见窗口（居中 ±5），不再每帧扫全部封面；
+            // 长歌单几百首时每帧 forEachIndexed 是纯浪费。
+            val firstVisible = maxOf(
+                0, kotlin.math.floor(position.value).toInt() - 5,
+            )
+            val lastVisible = minOf(
+                items.lastIndex, kotlin.math.ceil(position.value).toInt() + 5,
+            )
+            for (index in firstVisible..lastVisible) {
+                val item = items[index]
                 val distance = index - position.value
                 if (kotlin.math.abs(distance) <= 4.5f) {
                     key("$index:${item.id}") {
@@ -3889,8 +3913,8 @@ private fun LibCrossFavoritesPage(
 
 // ---------------------------------------------------------------------------
 // 听歌报告 (iOS ListeningReportView)
-// 口径：网易云/QQ 平台同步站得住时只显示平台同步、不叠加本机统计；
-// 同步不到时才显示本机统计并标注。汽水 = 平台同步 + 本机统计，分开标注。
+// 口径：网易云/QQ 只显示平台同步、不叠加本机统计，同步不到显示
+// 暂无同步、不拿本机统计冒充。汽水 = 平台同步 + 本机统计，分开标注。
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -3999,7 +4023,17 @@ fun ListeningReportPage(
                         }.map { it.track to it.plays }
                             .takeIf { it.isNotEmpty() }
                     }
-                    MusicPlatform.SODA -> soda?.recentPlayCounts()
+                    MusicPlatform.SODA -> soda?.recentPlayCounts(
+                        // WEEK 只算本周播过的行 (计数仍是累计,
+                        // 数据层 cumulative 标注); ALL 不限。
+                        fromMs = if (forPeriod == ListeningPeriod.WEEK) {
+                            LocalListeningStatsStore.periodStartMs(
+                                forPeriod, System.currentTimeMillis(),
+                            )
+                        } else {
+                            null
+                        },
+                    )
                     MusicPlatform.NETEASE -> null
                 }
             },
@@ -4155,7 +4189,15 @@ fun ListeningReportPage(
                         Row(modifier = Modifier.fillMaxWidth()) {
                             LibReportStat(
                                 value = "${total.playCount}",
-                                label = t("播放次数"),
+                                // QQ/汽水计数是平台累计, 不是本期
+                                // 增量: cumulative 时标累计次数。
+                                label = t(
+                                    if (total.cumulative) {
+                                        "累计次数"
+                                    } else {
+                                        "播放次数"
+                                    },
+                                ),
                                 modifier = Modifier.weight(1f),
                             )
                             LibReportStat(
@@ -4249,10 +4291,18 @@ fun ListeningReportPage(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = if (signedOutEmpty) {
-                                        t("未登录 · 去登录")
-                                    } else {
-                                        platform.source.label
+                                    text = when {
+                                        signedOutEmpty -> t("未登录 · 去登录")
+                                        // 空报告标签走数据层
+                                        // (ListeningSource.NONE =
+                                        // 暂无同步), 不在 UI 硬编码
+                                        // 另一套说法。
+                                        platform.report.playCount == 0 ->
+                                            t(platform.source.label)
+                                        platform.cumulativeCounts ->
+                                            t(platform.source.label) +
+                                                " · 累计次数"
+                                        else -> platform.source.label
                                     },
                                     fontSize = 10.5.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4289,8 +4339,9 @@ fun ListeningReportPage(
             item {
                 PageCaption(
                     "平台同步的时长按播放次数 × 歌曲长度估算；网易云音乐和 QQ音乐只显示平台同步" +
-                        "（Pinely 播放已计入），汽水音乐再加上 Pinely 本机统计，合计为两者相加，" +
-                        "本机播放若已同步到平台可能重复计算；同步不到的平台只显示本机统计。",
+                        "（Pinely 播放已计入），同步不到时显示暂无同步、不拿本机统计冒充；" +
+                        "汽水音乐再加上 Pinely 本机统计，合计为两者相加，" +
+                        "本机播放若已同步到平台可能重复计算。",
                 )
             }
             if (total.topTracks.isNotEmpty()) {
@@ -4668,7 +4719,13 @@ private fun LibReportDetailPage(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "${report.playCount} 次播放 · ${report.distinctTracks} 首歌曲",
+                        text = if (report.cumulative) {
+                            "累计次数 ${report.playCount} 次 · " +
+                                "${report.distinctTracks} 首歌曲"
+                        } else {
+                            "${report.playCount} 次播放 · " +
+                                "${report.distinctTracks} 首歌曲"
+                        },
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -4711,10 +4768,13 @@ private fun LibReportDetailPage(
             item {
                 LibEmpty(
                     title = t("这段时间还没有听歌记录"),
-                    subtitle = if (platform.isSignedIn) {
-                        "在这个平台播放一些音乐，报告会从这里开始统计"
-                    } else {
-                        "登录后可同步这个平台的听歌数据"
+                    subtitle = when {
+                        !platform.isSignedIn ->
+                            "登录后可同步这个平台的听歌数据"
+                        // 网易云/QQ 空报告是同步不到，不是没播过。
+                        platform.platform != MusicPlatform.SODA ->
+                            "暂无同步到的听歌记录"
+                        else -> "在这个平台播放一些音乐，报告会从这里开始统计"
                     },
                 )
             }
@@ -5302,7 +5362,8 @@ fun LocalPlaylistsPage(
     // aggregate playlist; the platform playlist is never touched.
     fun importSyncedPlaylist(playlist: Playlist) {
         if (importingId != null) return
-        importingId = "${playlist.platform.name}:${playlist.id}"
+        importingId = "${playlist.platform.name}:" +
+            "${playlist.ownerAccountId ?: "-"}:${playlist.id}"
         scope.launch {
             try {
                 val tracks = MyPlaylists.loadTracks(context, playlist, clients)
@@ -5513,7 +5574,8 @@ fun LocalPlaylistsPage(
                     rows.forEach { (playlist, kind) ->
                         add(
                             LibCoverFlowItem(
-                                id = "${platform.name}:${playlist.id}:$kind",
+                                id = "${platform.name}:${playlist.ownerAccountId ?: "-"}:" +
+                                    "${playlist.id}:$kind",
                                 title = playlist.name,
                                 subtitle = if (platform == MusicPlatform.SODA) {
                                     "${playlist.trackCount} 首"
@@ -6056,15 +6118,22 @@ private fun LibSyncedPlaylistDetail(
     onCoverFlowActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
-    var tracks by remember(playlist.platform, playlist.id) {
+    var tracks by remember(
+        playlist.platform, playlist.id, playlist.ownerAccountId,
+    ) {
         mutableStateOf<List<Track>?>(null)
     }
-    var error by remember(playlist.platform, playlist.id) {
+    var error by remember(
+        playlist.platform, playlist.id, playlist.ownerAccountId,
+    ) {
         mutableStateOf<String?>(null)
     }
     var reloadKey by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(playlist.platform, playlist.id, reloadKey) {
+    LaunchedEffect(
+        playlist.platform, playlist.id,
+        playlist.ownerAccountId, reloadKey,
+    ) {
         tracks = null
         error = null
         try {
@@ -6102,13 +6171,19 @@ private fun LibSyncedPlaylistDetail(
     }
     var moreOpen by remember { mutableStateOf(false) }
     // 批量添加到歌单多选: target is always a local playlist.
-    var selecting by remember(playlist.platform, playlist.id) {
+    var selecting by remember(
+        playlist.platform, playlist.id, playlist.ownerAccountId,
+    ) {
         mutableStateOf(false)
     }
-    var selectedKeys by remember(playlist.platform, playlist.id) {
+    var selectedKeys by remember(
+        playlist.platform, playlist.id, playlist.ownerAccountId,
+    ) {
         mutableStateOf<Set<String>>(emptySet())
     }
-    var pickerOpen by remember(playlist.platform, playlist.id) {
+    var pickerOpen by remember(
+        playlist.platform, playlist.id, playlist.ownerAccountId,
+    ) {
         mutableStateOf(false)
     }
     PinelyBackHandler(enabled = selecting) {

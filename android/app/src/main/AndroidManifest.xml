@@ -59,9 +59,13 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- media3 MediaSessionService must be exported so the system
+             media controls / Bluetooth / Android Auto controllers can
+             bind; exported=false left the notification transport
+             dead on some OEM builds. -->
         <service
             android:name=".playback.PlaybackService"
-            android:exported="false"
+            android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />

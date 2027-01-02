@@ -32,6 +32,7 @@ object AppUpdater {
     private const val RELEASE_DOWNLOAD_PREFIX =
         "https://github.com/3012723276-dot/Pinely/releases/download/"
     private const val MAX_REDIRECTS = 6
+    private const val MAX_APK_BYTES = 512L * 1024 * 1024
     private val VERSION_PATTERN =
         Regex("""\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?""")
     private val SHA256_PATTERN = Regex("""sha256:[0-9a-f]{64}""")
@@ -55,15 +56,20 @@ object AppUpdater {
         // network or the filesystem. In particular the version goes
         // into a file name, so it must never carry path separators.
         require(info.version.matches(VERSION_PATTERN)) { "更新版本号无效" }
-        require(info.apkSize > 0L) { "更新包大小无效" }
+        require(info.apkSize in 1..MAX_APK_BYTES) { "更新包大小无效" }
         require(info.apkSha256.matches(SHA256_PATTERN)) { "更新包校验值无效" }
         require(isTrustedDownloadUrl(info.apkUrl, info.version)) {
             "更新包下载地址无效"
         }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        dir.listFiles()?.forEach { it.delete() }
         val target = File(dir, "Pinely-Android-${info.version}.apk")
-        val part = File(dir, target.name + ".part")
+        // Unique part file: concurrent/retried downloads must not
+        // truncate each other's partial APK.
+        val part = File(
+            dir,
+            target.name + ".part-" +
+                java.util.UUID.randomUUID().toString(),
+        )
         var connection: HttpURLConnection? = null
         try {
             var url = URL(info.apkUrl)
@@ -237,10 +243,20 @@ object AppUpdater {
     }
 
     fun install(context: Context, apk: File) {
+        // Re-verify identity at install time: the file may have
+        // been swapped since download() checked it, and only an
+        // overlay of this package may reach the installer.
+        val updatesDir = File(context.cacheDir, "updates")
+        val canonical = apk.canonicalFile
+        require(
+            canonical.parentFile?.canonicalFile ==
+                updatesDir.canonicalFile,
+        ) { "更新包位置无效，已拒绝安装" }
+        verifyOverlay(context, canonical)
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
-            apk,
+            canonical,
         )
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")

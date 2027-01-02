@@ -29,7 +29,7 @@ private struct LoginPassphraseAlert: ViewModifier {
             }
         } message: { mode in
             switch mode {
-            case .create: Text("登录信息会用此密码加密。其他设备需输入同一密码才能登录。")
+            case .create: Text("登录信息会用此密码加密。其他设备需输入同一密码才能登录。密码至少 12 个字符，含大小写字母、数字、符号中的至少三类（或 20 个字符以上）。")
             case .unlock: Text("输入在其他设备上设置的同步密码。")
             }
         }

@@ -57,25 +57,25 @@ enum AggregatePlatformService {
         var seen = Set<String>()
         let tracks = result.tracks.map { ref -> PlatformTrackRef in
             var ref = ref
-            if ref.platformID.isEmpty { ref.platformID = platformID }
+            ref.platformID = platformID // force-stamp: plugin must not impersonate built-in
             return ref
         }.filter { seen.insert($0.id).inserted }
         var seenPlaylists = Set<String>()
         let playlists = result.playlists.map { ref -> PlatformPlaylistRef in
             var ref = ref
-            if ref.platformID.isEmpty { ref.platformID = platformID }
+            ref.platformID = platformID // force-stamp: plugin must not impersonate built-in
             return ref
         }.filter { seenPlaylists.insert($0.id).inserted }
         var seenArtists = Set<String>()
         let artists = result.artists.map { ref -> PlatformArtistRef in
             var ref = ref
-            if ref.platformID.isEmpty { ref.platformID = platformID }
+            ref.platformID = platformID // force-stamp: plugin must not impersonate built-in
             return ref
         }.filter { seenArtists.insert($0.id).inserted }
         var seenAlbums = Set<String>()
         let albums = result.albums.map { ref -> PlatformPlaylistRef in
             var ref = ref
-            if ref.platformID.isEmpty { ref.platformID = platformID }
+            ref.platformID = platformID // force-stamp: plugin must not impersonate built-in
             return ref
         }.filter { seenAlbums.insert($0.id).inserted }
         return PlatformResultGroup(
@@ -267,13 +267,11 @@ enum AggregatePlatformService {
             return try await qqArtistTracks(artist)
         }
         if artist.platformID == SodaMusicClient.platformID {
-            let mine = try await SodaMusicClient.artistTracks(
+            // No unfiltered search fallback: empty means
+            // no trusted hit, not "show anything".
+            return try await SodaMusicClient.artistTracks(
                 name: artist.name, artistID: artist.artistID,
                 trackCount: artist.trackCount)
-            if !mine.isEmpty { return mine }
-            let result = try await SodaMusicClient.searchSongs(
-                keyword: artist.name)
-            return result.tracks
         }
         let result: PlatformSearchResult
         do {
@@ -287,10 +285,12 @@ enum AggregatePlatformService {
                     $0.platformID == artist.platformID
                 }?.tracks ?? [])
         }
-        let mine = result.tracks.filter {
-            $0.artist.localizedCaseInsensitiveContains(artist.name)
+        return result.tracks.filter { ref in
+            ref.artist.split(separator: "/").contains {
+                $0.trimmingCharacters(in: .whitespaces)
+                    .caseInsensitiveCompare(artist.name) == .orderedSame
+            }
         }
-        return mine.isEmpty ? result.tracks : mine
     }
 
     /// QQ artist songs paged to exhaustion. Stops when a page
@@ -334,13 +334,18 @@ enum AggregatePlatformService {
             for ref in result.tracks {
                 let ids = (ref.extra?["artistIDs"] ?? "")
                     .split(separator: ",").map(String.init)
+                let exactName = ref.artist.split(separator: "/")
+                    .contains {
+                        $0.trimmingCharacters(in: .whitespaces)
+                            .caseInsensitiveCompare(artist.name)
+                            == .orderedSame
+                    }
+                // Singer mid wins; rows carrying other mids
+                // are not this artist even if name matches.
                 let mine = useIDMatch == true
-                    ? ids.contains(artist.artistID)
-                        || (ids.isEmpty && ref.artist
-                            .localizedCaseInsensitiveContains(
-                                artist.name))
-                    : ref.artist
-                        .localizedCaseInsensitiveContains(artist.name)
+                    ? (ids.isEmpty ? exactName
+                       : ids.contains(artist.artistID))
+                    : exactName
                 guard mine, seen.insert(ref.id).inserted
                 else { continue }
                 tracks.append(ref)
@@ -355,6 +360,28 @@ enum AggregatePlatformService {
     }
 
     @MainActor
+    private static func validatedDetail(
+        _ result: PlatformPlaylistResult,
+        ref: PlatformPlaylistRef
+    ) throws -> PlatformPlaylistResult {
+        guard let playlist = result.playlist else {
+            return result
+        }
+        func bare(_ id: String) -> String {
+            for prefix in ["album:", "top:"] {
+                if id.hasPrefix(prefix) {
+                    return String(id.dropFirst(prefix.count))
+                }
+            }
+            return id
+        }
+        guard bare(playlist.playlistID) == bare(ref.playlistID),
+              playlist.platformID == ref.platformID else {
+            throw QQMusicClient.ClientError.badResponse
+        }
+        return result
+    }
+
     static func playlistDetail(ref: PlatformPlaylistRef) async throws -> PlatformPlaylistResult {
         if ref.platformID == QQMusicClient.platformID {
             if ref.playlistID.hasPrefix("album:") {
@@ -365,7 +392,11 @@ enum AggregatePlatformService {
                 return try await QQMusicClient.toplistDetail(
                     id: String(ref.playlistID.dropFirst(4)))
             }
-            return try await QQMusicClient.playlistDetail(id: ref.playlistID)
+            return try validatedDetail(
+                try await QQMusicClient.playlistDetail(
+                    id: ref.playlistID,
+                    expectedAccountID: ref.extra?["accountID"]),
+                ref: ref)
         }
         if ref.platformID == SodaMusicClient.platformID {
             if ref.playlistID.hasPrefix("album:") {
@@ -399,17 +430,18 @@ enum AggregatePlatformService {
                         })
                     return !wantedArtists.isDisjoint(with: trackArtists)
                 }
-                let byAlbum = result.tracks.filter {
-                    $0.album == keyword
-                }
-                let mine = !byID.isEmpty ? byID
-                    : !byAlbumAndArtist.isEmpty ? byAlbumAndArtist
-                    : byAlbum
+                // No album-name-only / unfiltered fallback:
+                // same-name album by another artist must
+                // not mix in; empty = no trusted hit.
+                let mine = !byID.isEmpty ? byID : byAlbumAndArtist
                 return PlatformPlaylistResult(
-                    playlist: ref,
-                    tracks: mine.isEmpty ? result.tracks : mine)
+                    playlist: ref, tracks: mine)
             }
-            return try await SodaMusicClient.playlistDetail(id: ref.playlistID)
+            return try validatedDetail(
+                try await SodaMusicClient.playlistDetail(
+                    id: ref.playlistID,
+                    expectedAccountID: ref.extra?["accountID"]),
+                ref: ref)
         }
         guard let plugin = PluginManager.shared.plugin(id: ref.platformID),
               plugin.isEnabled else {
@@ -419,12 +451,13 @@ enum AggregatePlatformService {
         let data = try await PluginRuntime.shared.platformRequest(
             plugin: plugin, capability: .playlist, payload: payload)
         var result = try JSONDecoder().decode(PlatformPlaylistResult.self, from: data)
+        if var pl = result.playlist { pl.platformID = plugin.id; result.playlist = pl }
         result.tracks = result.tracks.map { track in
             var track = track
-            if track.platformID.isEmpty { track.platformID = plugin.id }
+            track.platformID = plugin.id
             return track
         }
-        return result
+        return try validatedDetail(result, ref: ref)
     }
 
     /// Comments for a platform track: QQ by numeric song id, plugins via

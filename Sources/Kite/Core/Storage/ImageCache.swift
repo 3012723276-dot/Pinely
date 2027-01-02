@@ -18,6 +18,10 @@ actor ImageCache {
         let task: Task<PlatformImage?, Never>
     }
     private var inflight: [String: Request] = [:]
+    private var writesSinceEvictionCheck = 0
+    /// Hard disk budget; oldest-accessed files are evicted past it.
+    private static let diskLimitBytes: Int64 = 200 * 1024 * 1024
+    private static let maxResponseBytes = 20 * 1024 * 1024
 
     init(directory: URL = KitePaths.imageCache, session: URLSession = .shared,
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
@@ -33,6 +37,41 @@ actor ImageCache {
         #endif
         memory.totalCostLimit = 64 * 1024 * 1024
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Task.detached(priority: .utility) { [directory] in
+            ImageCache.enforceDiskLimit(directory: directory)
+        }
+    }
+
+    /// LRU eviction by modification time (disk hits refresh it at
+    /// most daily). Runs at launch and every 20 writes, not on
+    /// every image.
+    private func enforceDiskLimit() {
+        Self.enforceDiskLimit(directory: directory)
+    }
+
+    private nonisolated static func enforceDiskLimit(directory: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        ) else { return }
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var total: Int64 = 0
+        for file in files {
+            guard let values = try? file.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            let size = Int64(values.fileSize ?? 0)
+            total += size
+            entries.append((file, size, values.contentModificationDate ?? .distantPast))
+        }
+        guard total > Self.diskLimitBytes else { return }
+        for entry in entries.sorted(by: { $0.modified < $1.modified })
+        where total > Self.diskLimitBytes {
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
@@ -70,9 +109,18 @@ actor ImageCache {
             if let data = await offlineArtwork(url),
                let image = Self.decode(data, for: url) { return image }
             guard let (data, response) = try? await session.data(from: url),
+                  data.count <= Self.maxResponseBytes,
+                  response.expectedContentLength <= Int64(Self.maxResponseBytes),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let image = Self.decode(data, for: url) else { return nil }
-            if generation == requestGeneration { try? data.write(to: fileURL, options: .atomic) }
+            if generation == requestGeneration {
+                try? data.write(to: fileURL, options: .atomic)
+                writesSinceEvictionCheck += 1
+                if writesSinceEvictionCheck >= 20 {
+                    writesSinceEvictionCheck = 0
+                    enforceDiskLimit()
+                }
+            }
             return image
         }
         inflight[key] = Request(generation: requestGeneration, task: task)
@@ -90,7 +138,19 @@ actor ImageCache {
     }
 
     private func diskImage(for key: String, requestedURL: URL) -> PlatformImage? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(key)) else { return nil }
+        let url = directory.appendingPathComponent(key)
+        // Existence/size check first: probing size variants on a
+        // miss must not read+decode thirteen files on the actor.
+        guard let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, size > 0,
+              size <= Self.maxResponseBytes,
+              let data = try? Data(contentsOf: url) else { return nil }
+        if let modified = values.contentModificationDate,
+           Date().timeIntervalSince(modified) > 86_400 {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         return Self.decode(data, for: requestedURL)
     }
 
@@ -100,14 +160,17 @@ actor ImageCache {
         let dimensions = value.split(separator: "y", omittingEmptySubsequences: false)
         guard dimensions.count == 2, let width = Int(dimensions[0]), let height = Int(dimensions[1]),
               width > 0, height > 0 else { return nil }
-        return max(width, height)
+        return min(max(width, height), 2048)
     }
 
     /// A CDN size hint is not a decode limit: offline artwork and older cache
     /// variants can contain the original cover. Decode thumbnails on this
     /// actor before SwiftUI displays them, with a bounded pixel allocation.
     private static func decode(_ data: Data, for url: URL) -> PlatformImage? {
-        guard let limit = thumbnailLimit(for: url) else { return PlatformImage(data: data) }
+        guard data.count <= maxResponseBytes else { return nil }
+        // Even without a CDN size hint, bound the decoded bitmap:
+        // an unbounded original cover can allocate hundreds of MB.
+        let limit = min(thumbnailLimit(for: url) ?? 2048, 2048)
         guard let source = CGImageSourceCreateWithData(data as CFData, [
             kCGImageSourceShouldCache: false,
         ] as CFDictionary), let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [

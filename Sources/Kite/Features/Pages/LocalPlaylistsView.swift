@@ -313,7 +313,9 @@ struct LocalPlaylistsView: View {
         } message: {
             Text(errorMessage ?? "")
         }
-        .task { await syncPlatformPlaylists() }
+        .task(id: platformIdentity) {
+            await syncPlatformPlaylists()
+        }
     }
 
     private var list: some View {
@@ -657,7 +659,17 @@ struct LocalPlaylistsView: View {
 
     // MARK: Sync / import actions
 
+    private var platformIdentity: String {
+        "qq:\(PlatformAccountStore.activeQQAccountID ?? "-")"
+            + "|qs:\(PlatformAccountStore.activeQishuiAccountID ?? "-")"
+            + "|ne:\(account.profile?.userId ?? 0)"
+    }
+
     private func syncPlatformPlaylists() async {
+        qqPlaylists = nil
+        sodaPlaylists = nil
+        qqError = nil
+        sodaError = nil
         async let qq: Void = loadQQPlaylists()
         async let soda: Void = loadSodaPlaylists()
         _ = await (qq, soda)
@@ -670,11 +682,20 @@ struct LocalPlaylistsView: View {
     }
 
     private func loadQQPlaylists() async {
-        guard platformAccounts.hasQQCookie, !qqLoading else { return }
+        guard let qqID = PlatformAccountStore.activeQQAccountID
+        else { return }
         qqLoading = true
-        defer { qqLoading = false }
+        defer {
+            if PlatformAccountStore.activeQQAccountID == qqID {
+                qqLoading = false
+            }
+        }
         do {
-            qqPlaylists = try await QQMusicClient.userPlaylists()
+            let result = try await QQMusicClient
+                .userPlaylists(expectedAccountID: qqID)
+            guard PlatformAccountStore.activeQQAccountID == qqID,
+                  !Task.isCancelled else { return }
+            qqPlaylists = result
             qqError = nil
         } catch {
             qqError = error.localizedDescription
@@ -685,11 +706,20 @@ struct LocalPlaylistsView: View {
     }
 
     private func loadSodaPlaylists() async {
-        guard platformAccounts.hasQishuiCookie, !sodaLoading else { return }
+        guard let sodaID = PlatformAccountStore
+                .activeQishuiAccountID else { return }
         sodaLoading = true
-        defer { sodaLoading = false }
+        defer {
+            if PlatformAccountStore.activeQishuiAccountID == sodaID {
+                sodaLoading = false
+            }
+        }
         do {
-            sodaPlaylists = try await SodaMusicClient.userPlaylists()
+            let result = try await SodaMusicClient
+                .userPlaylists(expectedAccountID: sodaID)
+            guard PlatformAccountStore.activeQishuiAccountID
+                    == sodaID, !Task.isCancelled else { return }
+            sodaPlaylists = result
             sodaError = nil
         } catch {
             sodaError = error.localizedDescription
@@ -702,7 +732,8 @@ struct LocalPlaylistsView: View {
         let content = PlaylistContent(playlistID: playlist.id)
         await content.load(summary: playlist)
         finishImport(name: playlist.name, platformID: "netease",
-                     tracks: content.tracks)
+                     tracks: content.tracks,
+                     expectedCount: playlist.trackCount)
     }
 
     private func importPlatformPlaylist(_ ref: PlatformPlaylistRef) async {
@@ -714,14 +745,16 @@ struct LocalPlaylistsView: View {
             let title = result.playlist?.title.isEmpty == false
                 ? result.playlist!.title : ref.title
             finishImport(name: title, platformID: ref.platformID,
-                         tracks: result.tracks.map { Track(platformRef: $0) })
+                         tracks: result.tracks.map { Track(platformRef: $0) },
+                         expectedCount: ref.trackCount)
         } catch {
             ToastCenter.shared.show(error.localizedDescription)
         }
     }
 
     private func finishImport(name: String, platformID: String,
-                              tracks: [Track]) {
+                              tracks: [Track],
+                              expectedCount: Int? = nil) {
         guard !tracks.isEmpty else {
             ToastCenter.shared.show(String(localized: "歌单里没有可导入的歌曲"))
             return
@@ -731,8 +764,20 @@ struct LocalPlaylistsView: View {
             name: name,
             intro: String(localized: "从\(source)同步导入"),
             tracks: tracks)
-        ToastCenter.shared.show(String(localized:
-            "已导入到本地歌单「\(result.playlist.name)」（\(result.addedCount) 首）"))
+        if result.addedCount == 0 {
+            ToastCenter.shared.show(String(localized:
+                "导入失败：没有歌曲被保存"))
+        } else if let expectedCount, expectedCount > 0,
+                  result.addedCount < expectedCount {
+            ToastCenter.shared.show(String(localized:
+                "部分导入到本地歌单「\(result.playlist.name)」（\(result.addedCount)/\(expectedCount) 首，其余未取到）"))
+        } else if result.addedCount < tracks.count {
+            ToastCenter.shared.show(String(localized:
+                "部分导入到本地歌单「\(result.playlist.name)」（\(result.addedCount)/\(tracks.count) 首，重复或不可恢复的已跳过）"))
+        } else {
+            ToastCenter.shared.show(String(localized:
+                "已导入到本地歌单「\(result.playlist.name)」（\(result.addedCount) 首）"))
+        }
     }
 
     @ViewBuilder
@@ -816,16 +861,30 @@ struct LocalPlaylistsView: View {
     private func importBackup(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let url = urls.first else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let data = try Data(contentsOf: url)
-                let playlist = try store.importBackup(data)
-                ToastCenter.shared.show(
-                    String(localized: "已恢复歌单「\(playlist.name)」"))
-            } catch {
-                errorMessage = error.localizedDescription
+            var imported: [String] = []
+            var failures: [String] = []
+            for url in urls {
+                let scoped = url
+                    .startAccessingSecurityScopedResource()
+                defer {
+                    if scoped {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let playlist = try store.importBackup(data)
+                    imported.append(playlist.name)
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
+            }
+            if !imported.isEmpty {
+                ToastCenter.shared.show(String(localized:
+                    "已恢复\(imported.count)个歌单"))
+            }
+            if !failures.isEmpty {
+                errorMessage = failures.joined(separator: "\n")
             }
         case .failure(let error):
             if (error as? CocoaError)?.code != .userCancelled {
@@ -1266,8 +1325,11 @@ struct LocalPlaylistDetailView: View {
         let safeName = playlist.name
             .components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>"))
             .joined(separator: "-")
+        let unique = "\(safeName.isEmpty ? "Kite歌单" : safeName)"
+            + "-\(playlist.id.uuidString.prefix(8))"
+            + "-\(Int(playlist.updatedAt.timeIntervalSince1970))"
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent(safeName.isEmpty ? "Kite歌单" : safeName)
+            .appendingPathComponent(unique)
             .appendingPathExtension(LocalPlaylistBackup.fileExtension)
         do {
             try data.write(to: url, options: .atomic)

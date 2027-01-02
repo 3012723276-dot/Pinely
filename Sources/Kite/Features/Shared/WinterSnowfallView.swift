@@ -18,6 +18,20 @@ import CoreMotion
 /// 干干净净，离开页面积雪清掉，回来重新等雪落下来积。
 /// 积住的雪粒画在卡片自己身上，跟着卡片滚动/移动/隐藏，
 /// 不会悬在别的页面上。
+/// Whether the page carrying a snow-landing surface is the
+/// visible one. Hidden tabs stay in the hierarchy (opacity 0),
+/// so onAppear alone cannot tell; the tab container sets this.
+private struct SnowSurfaceActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var snowSurfaceActive: Bool {
+        get { self[SnowSurfaceActiveKey.self] }
+        set { self[SnowSurfaceActiveKey.self] = newValue }
+    }
+}
+
 struct WinterSnowfallView: View {
     /// 雪花大小/数量/速度倍率（设置里调，1.0 默认）。
     var size: Double = 1.0
@@ -32,6 +46,8 @@ struct WinterSnowfallView: View {
     /// 弹窗底下看不见，别在看不见的地方偷偷积），弹窗里
     /// 这层照常下、照常积在设置卡片顶边。
     var isSheetLayer: Bool = false
+    /// Identity of this sheet layer for topmost-only snow.
+    var sheetLayerID: UUID? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -47,7 +63,8 @@ struct WinterSnowfallView: View {
                     size: size, count: count, speed: speed,
                     tiltEnabled: tiltEnabled,
                     tiltIntensity: tiltIntensity,
-                    isSheetLayer: isSheetLayer
+                    isSheetLayer: isSheetLayer,
+                    sheetLayerID: sheetLayerID
                 )
             }
             #endif
@@ -149,10 +166,15 @@ final class SnowLandingSurfaceBox: ObservableObject {
     func applySlide(_ delta: CGFloat, minDx: CGFloat, maxDx: CGFloat) {
         guard delta != 0, !grains.isEmpty else { return }
         slideOffset += delta
-        grains.removeAll {
+        // Only publish when a grain actually falls off: assigning
+        // grains every tick (30/s per surface) caused a Published
+        // storm. The fade TimelineView already redraws at 20fps
+        // and reads slideOffset, so sliding stays smooth.
+        let kept = grains.filter {
             let x = $0.dx + slideOffset
-            return x < minDx || x > maxDx
+            return x >= minDx && x <= maxDx
         }
+        if kept.count != grains.count { grains = kept }
     }
 
     func prune(at date: Date) {
@@ -188,6 +210,25 @@ final class SnowLandingRegistry {
         }
     }
 
+    /// Stack of presented sheet snow layers; only the topmost
+    /// runs. Without this, stacked sheets each ran a simulation
+    /// and lower layers accumulated snow under the top sheet.
+    private(set) var sheetLayers: [UUID] = []
+
+    func pushSheetLayer(_ id: UUID) {
+        sheetLayers.removeAll { $0 == id }
+        sheetLayers.append(id)
+    }
+
+    func popSheetLayer(_ id: UUID) {
+        sheetLayers.removeAll { $0 == id }
+    }
+
+    func isTopSheetLayer(_ id: UUID?) -> Bool {
+        guard let id else { return true }
+        return sheetLayers.last == id
+    }
+
     func register(_ box: SnowLandingSurfaceBox) {
         boxes[box.id] = box
     }
@@ -208,6 +249,7 @@ private struct SnowLandingSurfaceModifier: ViewModifier {
     var fullWidthCard: Bool
 
     @StateObject private var box = SnowLandingSurfaceBox()
+    @Environment(\.snowSurfaceActive) private var surfaceActive
 
     func body(content: Content) -> some View {
         content
@@ -221,7 +263,8 @@ private struct SnowLandingSurfaceModifier: ViewModifier {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if enabled, !box.grains.isEmpty {
+                // Hidden pages run no TimelineView at all.
+                if enabled, surfaceActive, !box.grains.isEmpty {
                     // 只在真有积雪时才起时间线，淡化走完就停；
                     // 没积雪的卡片零开销。
                     TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
@@ -273,8 +316,12 @@ private struct SnowLandingSurfaceModifier: ViewModifier {
                 box.isEnabled = enabled
                 box.topOffset = topOffset
                 box.isFullWidthCard = fullWidthCard
-                box.isVisible = true
+                box.isVisible = surfaceActive
                 SnowLandingRegistry.shared.register(box)
+            }
+            .onChange(of: surfaceActive) { active in
+                box.isVisible = active
+                if !active { box.clear() }
             }
             .onDisappear {
                 box.isVisible = false
@@ -299,6 +346,7 @@ private struct SnowLandingSurfaceModifier: ViewModifier {
 /// 看不见的地方不积雪；关掉恢复。
 private struct SheetSnowfallModifier: ViewModifier {
     @ObservedObject private var settings = SettingsManager.shared
+    @State private var layerID = UUID()
     @State private var coverReason = "sheetSnowfall-\(UUID().uuidString)"
 
     func body(content: Content) -> some View {
@@ -311,17 +359,20 @@ private struct SheetSnowfallModifier: ViewModifier {
                         speed: settings.winterSnowfallSpeed,
                         tiltEnabled: settings.winterSnowfallTilt,
                         tiltIntensity: settings.winterSnowfallTiltIntensity,
-                        isSheetLayer: true
+                        isSheetLayer: true,
+                        sheetLayerID: layerID
                     )
                 }
             }
             .onAppear {
                 SnowLandingRegistry.shared
                     .setMainLayerCovered(coverReason, true)
+                SnowLandingRegistry.shared.pushSheetLayer(layerID)
             }
             .onDisappear {
                 SnowLandingRegistry.shared
                     .setMainLayerCovered(coverReason, false)
+                SnowLandingRegistry.shared.popSheetLayer(layerID)
             }
     }
 }
@@ -405,16 +456,19 @@ private struct SnowSimulationView: UIViewRepresentable {
     var tiltEnabled: Bool
     var tiltIntensity: Double
     var isSheetLayer: Bool
+    var sheetLayerID: UUID?
 
     func makeUIView(context: Context) -> SnowSimulationUIView {
         let view = SnowSimulationUIView()
         view.isSheetLayer = isSheetLayer
+        view.sheetLayerID = sheetLayerID
         view.apply(size: size, count: count, speed: speed, tiltEnabled: tiltEnabled, tiltIntensity: tiltIntensity)
         return view
     }
 
     func updateUIView(_ uiView: SnowSimulationUIView, context: Context) {
         uiView.isSheetLayer = isSheetLayer
+        uiView.sheetLayerID = sheetLayerID
         uiView.apply(size: size, count: count, speed: speed, tiltEnabled: tiltEnabled, tiltIntensity: tiltIntensity)
     }
 
@@ -425,6 +479,7 @@ private struct SnowSimulationView: UIViewRepresentable {
 
 private final class SnowSimulationUIView: UIView {
     var isSheetLayer = false
+    var sheetLayerID: UUID?
 
     private struct Flake {
         var x: CGFloat
@@ -534,6 +589,11 @@ private final class SnowSimulationUIView: UIView {
         // 主界面被弹窗/播放页盖住时暂停：看不见的地方
         // 不下雪、不积雪。设置弹窗里那层不受影响。
         if !isSheetLayer, SnowLandingRegistry.shared.isMainLayerCovered {
+            return
+        }
+        // Stacked sheets: only the topmost layer simulates.
+        if isSheetLayer,
+           !SnowLandingRegistry.shared.isTopSheetLayer(sheetLayerID) {
             return
         }
 
@@ -686,7 +746,10 @@ private final class SnowSimulationUIView: UIView {
                 )
             }
             .filter { surface in
+                // Must actually intersect this layer: surfaces from
+                // hidden tabs / off-screen pages never receive snow.
                 surface.frame.width >= 40
+                    && surface.frame.intersects(bounds)
                     && surface.frame.minY + surface.box.topOffset > 0
                     && surface.frame.minY + surface.box.topOffset < bounds.height
                     && surface.acceptMaxX > surface.acceptMinX

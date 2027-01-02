@@ -3,7 +3,10 @@ package dev.yuxinqiao.kumone.data.soda
 import android.content.Context
 import android.content.SharedPreferences
 import dev.yuxinqiao.kumone.data.AccountSlot
+import dev.yuxinqiao.kumone.data.CredentialCipher
 import dev.yuxinqiao.kumone.data.DurableStore
+import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
+import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.RunLog
 import org.json.JSONArray
@@ -25,8 +28,9 @@ import org.json.JSONObject
  */
 class SodaSessionStore(context: Context) {
 
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** One saved login slot; cookie never leaves this class except as a header. */
     data class SavedAccount(
@@ -36,6 +40,9 @@ class SodaSessionStore(context: Context) {
         val avatarUrl: String? = null,
         val customNickname: String? = null,
         val customAvatarUri: String? = null,
+        /** "抖音号 xxx" when the profile payload carried it. */
+        val accountHandle: String? = null,
+        val membership: MembershipBadgeInfo? = null,
     )
 
     /** Registered PC device identity, reused across logins like the official client. */
@@ -45,7 +52,10 @@ class SodaSessionStore(context: Context) {
 
     @Synchronized
     fun accounts(): List<SavedAccount> {
-        val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
+        val stored = DurableStore.safeString(prefs, KEY_ACCOUNTS)
+            ?: return emptyList()
+        val raw = CredentialCipher.decryptOrPlain(stored)
+            ?: return emptyList()
         // Row-by-row salvage + raw backup (see DurableStore).
         val salvaged = DurableStore.salvageJsonArray(raw)
         var dropped = salvaged.dropped
@@ -63,12 +73,30 @@ class SodaSessionStore(context: Context) {
                         avatarUrl = obj.optString("avatarUrl").ifEmpty { null },
                         customNickname = obj.optString("customNickname").ifEmpty { null },
                         customAvatarUri = obj.optString("customAvatarUri").ifEmpty { null },
+                        accountHandle = obj.optString("accountHandle").ifEmpty { null },
+                        membership = obj.optJSONObject("membership")?.let { m ->
+                            MembershipKind.entries.firstOrNull {
+                                it.name == m.optString("kind")
+                            }?.let { kind ->
+                                MembershipBadgeInfo(
+                                    kind,
+                                    m.optInt("level", 0)
+                                        .takeIf { level -> level > 0 },
+                                )
+                            }
+                        },
                     )
                 }
             }.getOrNull().also { if (it == null) dropped++ }
         }.distinctBy { it.id }
         if (salvaged.corrupt || dropped > 0) {
             DurableStore.backupCorruptPreference(prefs, KEY_ACCOUNTS, raw)
+        }
+        if (!CredentialCipher.isEncrypted(stored) && accounts.isNotEmpty()) {
+            val encrypted = CredentialCipher.encryptOrPlain(stored)
+            if (encrypted != stored) {
+                prefs.edit().putString(KEY_ACCOUNTS, encrypted).commit()
+            }
         }
         return accounts
     }
@@ -83,22 +111,40 @@ class SodaSessionStore(context: Context) {
                     .put("nickname", account.nickname)
                     .put("avatarUrl", account.avatarUrl ?: "")
                     .put("customNickname", account.customNickname ?: "")
-                    .put("customAvatarUri", account.customAvatarUri ?: ""),
+                    .put("customAvatarUri", account.customAvatarUri ?: "")
+                    .put("accountHandle", account.accountHandle ?: "")
+                    .apply {
+                        account.membership?.let { info ->
+                            put(
+                                "membership",
+                                JSONObject()
+                                    .put("kind", info.kind.name)
+                                    .put("level", info.level ?: 0),
+                            )
+                        }
+                    },
             )
         }
+        val stored = DurableStore.safeString(prefs, KEY_ACCOUNTS)
+        val existingRaw = CredentialCipher.decryptOrPlain(stored)
+        if (stored != null && existingRaw == null) {
+            RunLog.warn("store", "汽水账号密文无法解密，已保留原数据，未覆写")
+            return
+        }
         if (accounts.isEmpty() &&
-            DurableStore.blocksEmptyOverwrite(
-                prefs.getString(KEY_ACCOUNTS, null),
-            )
+            DurableStore.blocksEmptyOverwrite(existingRaw)
         ) {
             DurableStore.backupCorruptPreference(
-                prefs, KEY_ACCOUNTS, prefs.getString(KEY_ACCOUNTS, null),
+                prefs, KEY_ACCOUNTS, existingRaw,
             )
             RunLog.warn("store", "汽水账号数据损坏，已保留原数据，未用空列表覆写")
             return
         }
         // commit(), not apply(): this is the login itself.
-        if (!prefs.edit().putString(KEY_ACCOUNTS, array.toString()).commit()) {
+        if (!prefs.edit().putString(
+                KEY_ACCOUNTS,
+                CredentialCipher.encryptOrPlain(array.toString()),
+            ).commit()) {
             RunLog.warn("store", "汽水账号保存失败（commit 未成功）")
         }
     }
@@ -113,9 +159,25 @@ class SodaSessionStore(context: Context) {
     fun upsertAccount(cookie: String, nickname: String = "", avatarUrl: String? = null): String {
         val trimmed = cookie.trim()
         require(hasSession(trimmed)) { "汽水登录态缺少 sessionid，请重新扫码登录" }
-        val id = accountId(trimmed)
         val existing = accounts()
-        val previous = existing.firstOrNull { it.id == id }
+        // No uid_tt: accountId falls back to a sessionid hash, and
+        // session rotation would mint a duplicate slot while the
+        // old one orphans. Reuse the slot owning this session (or
+        // migrate a fallback slot to the real uid when it appears).
+        val fields = cookieFields(trimmed)
+        val sessionIds = setOfNotNull(
+            fields["sessionid"], fields["sessionid_ss"],
+        )
+        val bySession = existing.firstOrNull { slot ->
+            val slotFields = cookieFields(slot.cookie)
+            setOfNotNull(
+                slotFields["sessionid"], slotFields["sessionid_ss"],
+            ).intersect(sessionIds).isNotEmpty()
+        }
+        val uid = fields["uid_tt"] ?: fields["uid_tt_ss"]
+        val id = uid?.takeIf { it.isNotEmpty() }
+            ?: bySession?.id ?: accountId(trimmed)
+        val previous = existing.firstOrNull { it.id == id } ?: bySession
         val merged = SavedAccount(
             id = id,
             cookie = trimmed,
@@ -123,17 +185,32 @@ class SodaSessionStore(context: Context) {
             avatarUrl = avatarUrl ?: previous?.avatarUrl,
             customNickname = previous?.customNickname,
             customAvatarUri = previous?.customAvatarUri,
+            accountHandle = previous?.accountHandle,
+            membership = previous?.membership,
         )
-        saveAccounts(existing.filter { it.id != id } + merged)
+        saveAccounts(existing.filter {
+            it.id != id && it.id != previous?.id
+        } + merged)
         if (!prefs.edit().putString(KEY_ACTIVE_ID, id).commit()) {
             RunLog.warn("store", "汽水当前账号保存失败（commit 未成功）")
         }
         return id
     }
 
-    /** Refreshes nickname/avatar of an existing slot without touching its cookie. */
+    /** Refreshes nickname/avatar/handle/membership of an existing
+     *  slot without touching its cookie. Null handle/membership
+     *  keeps the stored value (a profile payload without them
+     *  must not erase known data); [clearMembership] is the
+     *  explicit "platform says no VIP" verdict. */
     @Synchronized
-    fun updateProfile(id: String, nickname: String, avatarUrl: String?) {
+    fun updateProfile(
+        id: String,
+        nickname: String,
+        avatarUrl: String?,
+        accountHandle: String? = null,
+        membership: MembershipBadgeInfo? = null,
+        clearMembership: Boolean = false,
+    ) {
         val all = accounts()
         if (all.none { it.id == id }) return
         saveAccounts(
@@ -142,6 +219,14 @@ class SodaSessionStore(context: Context) {
                     it.copy(
                         nickname = if (nickname.isNotEmpty()) nickname else it.nickname,
                         avatarUrl = avatarUrl ?: it.avatarUrl,
+                        accountHandle = accountHandle
+                            ?.takeIf { handle -> handle.isNotBlank() }
+                            ?: it.accountHandle,
+                        membership = when {
+                            clearMembership -> null
+                            membership != null -> membership
+                            else -> it.membership
+                        },
                     )
                 } else {
                     it
@@ -172,8 +257,32 @@ class SodaSessionStore(context: Context) {
     /** Removes one slot locally; if it was active, the next slot becomes active. */
     @Synchronized
     fun removeAccount(id: String) {
+        val removed = accounts().firstOrNull { it.id == id }
         val remaining = accounts().filter { it.id != id }
         saveAccounts(remaining)
+        CredentialCipher.deleteLocalAvatarFile(
+            removed?.customAvatarUri,
+            appContext.filesDir, appContext.cacheDir,
+        )
+        val editor = prefs.edit()
+            .remove("$KEY_ACCOUNTS.corrupt-backup")
+            .remove("$KEY_OUTBOX.corrupt-backup")
+        DurableStore.safeString(prefs, KEY_OUTBOX)?.let { raw ->
+            val kept = runCatching {
+                val array = JSONArray(raw)
+                val out = JSONArray()
+                for (i in 0 until array.length()) {
+                    val row = array.optJSONObject(i) ?: continue
+                    if (row.optString("accountID") != id) out.put(row)
+                }
+                out
+            }.getOrNull()
+            if (kept != null) {
+                if (kept.length() == 0) editor.remove(KEY_OUTBOX)
+                else editor.putString(KEY_OUTBOX, kept.toString())
+            }
+        }
+        editor.commit()
         if (activeAccountId() == id) {
             val editor = prefs.edit()
             val next = remaining.lastOrNull()?.id
@@ -184,7 +293,8 @@ class SodaSessionStore(context: Context) {
         }
     }
 
-    fun activeAccountId(): String? = prefs.getString(KEY_ACTIVE_ID, null)
+    fun activeAccountId(): String? =
+        DurableStore.safeString(prefs, KEY_ACTIVE_ID)
 
     @Synchronized
     fun setActiveAccount(id: String) {
@@ -222,6 +332,8 @@ class SodaSessionStore(context: Context) {
                 customNickname = account.customNickname,
                 customAvatarUri = account.customAvatarUri,
                 active = account.id == activeId,
+                accountHandle = account.accountHandle,
+                membership = account.membership,
             )
         }
     }
@@ -269,8 +381,8 @@ class SodaSessionStore(context: Context) {
     // ---- PC device identity ----
 
     fun storedPcDevice(): PcDevice? {
-        val id = prefs.getString(KEY_PC_DEVICE_ID, null)
-        val install = prefs.getString(KEY_PC_INSTALL_ID, null)
+        val id = DurableStore.safeString(prefs, KEY_PC_DEVICE_ID)
+        val install = DurableStore.safeString(prefs, KEY_PC_INSTALL_ID)
         if (id.isNullOrEmpty() || install.isNullOrEmpty()) return null
         if (!id.all { it.isDigit() } || !install.all { it.isDigit() }) return null
         return PcDevice(id, install)
@@ -300,7 +412,7 @@ class SodaSessionStore(context: Context) {
     /** Stable fallback device id for applog when no PC device is registered. */
     @Synchronized
     fun applogFallbackDeviceId(): String {
-        prefs.getString(KEY_APPLOG_FALLBACK_DID, null)?.let {
+        DurableStore.safeString(prefs, KEY_APPLOG_FALLBACK_DID)?.let {
             if (it.isNotEmpty()) return it
         }
         val seed = (System.currentTimeMillis() % 10_000_000_000_000L)
@@ -311,7 +423,8 @@ class SodaSessionStore(context: Context) {
 
     // ---- report outbox (recently-played writes awaiting verification) ----
 
-    fun loadOutboxJson(): String? = prefs.getString(KEY_OUTBOX, null)
+    fun loadOutboxJson(): String? =
+        DurableStore.safeString(prefs, KEY_OUTBOX)
 
     fun backupCorruptOutbox(raw: String?) {
         DurableStore.backupCorruptPreference(prefs, KEY_OUTBOX, raw)

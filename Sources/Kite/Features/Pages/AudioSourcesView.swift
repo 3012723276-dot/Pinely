@@ -344,14 +344,27 @@ struct AudioSourcesView: View {
         } else if token.hasPrefix("plugin:"),
                   let plugin = pluginManager.plugin(
                     id: String(token.dropFirst("plugin:".count))) {
+            // The row shows the effective state: with the
+            // global 启用插件音源 switch off, an enabled
+            // plugin row must not still read as on. Turning
+            // a row on re-enables the global switch (that is
+            // what the tap means); turning one row off only
+            // disables that plugin, never the global switch
+            // for every other plugin.
             Toggle(plugin.manifest.name, isOn: Binding(
-                get: { plugin.isEnabled },
+                get: {
+                    plugin.isEnabled
+                        && settings.enablePluginAudioSources
+                },
                 set: { isEnabled in
                     guard draggingToken == nil else { return }
-                    pluginManager.setEnabled(
-                        isEnabled, pluginID: plugin.id)
                     if isEnabled {
                         settings.enablePluginAudioSources = true
+                        pluginManager.setEnabled(
+                            true, pluginID: plugin.id)
+                    } else if settings.enablePluginAudioSources {
+                        pluginManager.setEnabled(
+                            false, pluginID: plugin.id)
                     }
                 }
             ))

@@ -37,6 +37,11 @@ data class PlatformPlaylistsResult(
 
 object MyPlaylists {
 
+    /** Owner of a synced playlist, carried on the model itself
+     *  ([Playlist.ownerAccountId]) so same-id playlists from two
+     *  accounts never cross. */
+    fun ownerOf(playlist: Playlist): String? = playlist.ownerAccountId
+
     /**
      * Section order (iOS Beta33): 常用音乐软件 first, then the local
      * section (the page inserts it), then the remaining platforms in
@@ -96,9 +101,19 @@ object MyPlaylists {
         // ownPlaylist 只在这种已知自有来源打标: 创建=true,
         // 收藏=false (同名公开歌单不套我喜欢本机封面)。
         val created = summaries.filter { !it.subscribed }
-            .map { it.toPlaylist().copy(ownPlaylist = true) }
+            .map {
+                it.toPlaylist().copy(
+                    ownPlaylist = true,
+                    ownerAccountId = uid.toString(),
+                )
+            }
         val subscribed = summaries.filter { it.subscribed }
-            .map { it.toPlaylist().copy(ownPlaylist = false) }
+            .map {
+                it.toPlaylist().copy(
+                    ownPlaylist = false,
+                    ownerAccountId = uid.toString(),
+                )
+            }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.NETEASE,
             created = likedFirst(dedupe(created)),
@@ -124,12 +139,17 @@ object MyPlaylists {
         // Created / collected split already classified by the QQ
         // client (上一轮接的收藏接口）; reuse it read-only.
         val playlists = qq.userPlaylists()
-        val created = playlists.created.map { it.copy(ownPlaylist = true) }
+        val owner = qq.store.activeSlotId()
+        val created = playlists.created.map {
+            it.copy(ownPlaylist = true, ownerAccountId = owner)
+        }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.QQ,
             created = likedFirst(dedupe(created)),
             subscribed = dedupe(
-                playlists.subscribed.map { it.copy(ownPlaylist = false) },
+                playlists.subscribed.map {
+                    it.copy(ownPlaylist = false, ownerAccountId = owner)
+                },
                 exclude = created,
             ),
         )
@@ -158,7 +178,13 @@ object MyPlaylists {
             // 汽水同步到的都是自有歌单 (含抖音收藏)。
             created = likedFirst(
                 dedupe(
-                    soda.userPlaylists().map { it.copy(ownPlaylist = true) },
+                    soda.userPlaylists().map {
+                        it.copy(
+                            ownPlaylist = true,
+                            ownerAccountId =
+                                soda.sessionStore.activeAccountId(),
+                        )
+                    },
                 ),
             ),
         )
@@ -180,13 +206,19 @@ object MyPlaylists {
     fun likedFirst(playlists: List<Playlist>): List<Playlist> =
         playlists.sortedByDescending { isLikedPlaylist(it) }
 
-    /** One row per playlist id; created wins over subscribed. */
+    /** One row per platform+owner+id; created wins over
+     *  subscribed. Same id under two owners is two rows. */
     private fun dedupe(
         playlists: List<Playlist>,
         exclude: List<Playlist> = emptyList(),
     ): List<Playlist> {
-        val seen = exclude.mapTo(HashSet()) { it.id }
-        return playlists.filter { it.id.isNotBlank() && seen.add(it.id) }
+        fun key(playlist: Playlist): String =
+            "${playlist.platform.name}:${playlist.ownerAccountId ?: "-"}:" +
+                playlist.id
+        val seen = exclude.mapTo(HashSet()) { key(it) }
+        return playlists.filter {
+            it.id.isNotBlank() && seen.add(key(it))
+        }
     }
 
     /**
@@ -204,10 +236,14 @@ object MyPlaylists {
     ): List<Playlist> = coroutineScope {
         val netease = async {
             runCatching {
-                NeteaseRepository(context).allAccountPlaylists()
-                    .map {
-                        it.toPlaylist()
-                            .copy(ownPlaylist = !it.subscribed)
+                NeteaseRepository(context)
+                    .allAccountPlaylistsWithOwner()
+                    .map { (owner, summary) ->
+                        summary.toPlaylist()
+                            .copy(
+                                ownPlaylist = !summary.subscribed,
+                                ownerAccountId = owner,
+                            ) to owner
                     }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
@@ -222,10 +258,17 @@ object MyPlaylists {
                 client.store.slots().flatMap { slot ->
                     runCatching {
                         val result = client.api.userPlaylists(slot.id, slot.cookie)
-                        result.created.map { it.copy(ownPlaylist = true) } +
-                            result.subscribed.map {
-                                it.copy(ownPlaylist = false)
-                            }
+                        (result.created.map {
+                            it.copy(
+                                ownPlaylist = true,
+                                ownerAccountId = slot.id,
+                            )
+                        } + result.subscribed.map {
+                            it.copy(
+                                ownPlaylist = false,
+                                ownerAccountId = slot.id,
+                            )
+                        }).map { it to slot.id }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
                         RunLog.warn(
@@ -245,7 +288,12 @@ object MyPlaylists {
                 client.sessionStore.accounts().flatMap { account ->
                     runCatching {
                         client.userPlaylists(account.cookie)
-                            .map { it.copy(ownPlaylist = true) }
+                            .map {
+                                it.copy(
+                                    ownPlaylist = true,
+                                    ownerAccountId = account.id,
+                                ) to account.id
+                            }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
                         RunLog.warn(
@@ -257,10 +305,17 @@ object MyPlaylists {
                 }
             }
         }
+        // Dedupe key includes the owner: two accounts' same-id
+        // playlists are two rows, not one.
         val seen = HashSet<String>()
-        (likedFirst(netease.await()) + likedFirst(qq.await()) +
-            likedFirst(soda.await()))
-            .filter { it.id.isNotBlank() && seen.add("${it.platform.name}:${it.id}") }
+        (netease.await() + qq.await() + soda.await())
+            .sortedByDescending { isLikedPlaylist(it.first) }
+            .filter { (playlist, owner) ->
+                playlist.id.isNotBlank() && seen.add(
+                    "${playlist.platform.name}:$owner:${playlist.id}",
+                )
+            }
+            .map { it.first }
     }
 
     /**
@@ -276,21 +331,38 @@ object MyPlaylists {
         MusicPlatform.NETEASE -> {
             val id = playlist.id.toLongOrNull()
                 ?: error("网易云歌单打开失败，请稍后重试")
-            NeteaseRepository(context).playlistDetail(id)
+            NeteaseRepository(context)
+                .playlistDetail(id, playlist.ownerAccountId)
                 .tracks.map { it.toTrack() }
         }
         MusicPlatform.QQ -> {
             val qq = clients[MusicPlatform.QQ] as? QQPlatformClientImpl
                 ?: error("QQ音乐暂未接通")
-            qq.playlistDetail(playlist.id).tracks
+            val owner = playlist.ownerAccountId
+            if (owner != null) {
+                // Owner named but its cookie is gone: fail loudly
+                // instead of loading under the active account
+                // (same-id playlist of another account).
+                val ownerCookie = qq.store.slots()
+                    .firstOrNull { it.id == owner }?.cookie
+                    ?: error("QQ音乐账号已退出，请重新登录后打开歌单")
+                qq.playlistDetailFor(playlist.id, ownerCookie).tracks
+            } else {
+                qq.playlistDetail(playlist.id).tracks
+            }
         }
         MusicPlatform.SODA -> {
             val soda = clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
                 ?: error("汽水音乐暂未接通")
             // Soda detail throws on an empty track list; a playlist
             // the server itself reports as empty is genuinely empty.
+            val ownerCookie = playlist.ownerAccountId?.let { owner ->
+                soda.sessionStore.accounts()
+                    .firstOrNull { it.id == owner }?.cookie
+                    ?: error("汽水音乐账号已退出，请重新登录后打开歌单")
+            }
             try {
-                soda.playlistDetail(playlist).second
+                soda.playlistDetail(playlist, ownerCookie).second
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

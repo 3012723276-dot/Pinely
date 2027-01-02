@@ -255,7 +255,13 @@ class RoamingEngine(
     private val neteaseTrash: (suspend (Long) -> Unit)? = null,
 ) {
     private val mutex = Mutex()
-    private var generation = 0L
+    // Serialises batch fetches: concurrent nextBatch()/advance()
+    // used to fetch duplicate batches and both append.
+    private val fetchMutex = Mutex()
+    // Atomic: stop()/start() bump it from UI threads while fetch
+    // coroutines read it on IO threads; a plain var had no
+    // visibility guarantee, so stale batches could land.
+    private val generation = java.util.concurrent.atomic.AtomicLong(0L)
     private val recentKeys = ArrayDeque<String>()
 
     private val _state = MutableStateFlow(RoamingState())
@@ -272,7 +278,7 @@ class RoamingEngine(
         }
         RunLog.info("roaming", "漫游开始（${platform.displayName} · ${mode.title}）")
         mutex.withLock {
-            generation += 1
+            generation.incrementAndGet()
             recentKeys.clear()
             _state.value = RoamingState(
                 platform = platform,
@@ -313,18 +319,38 @@ class RoamingEngine(
     suspend fun onTrackFinished(): Track? = advanceInternal()
 
     /** Fetch and buffer one more batch without consuming the queue.
-     *  Returns the tracks actually added (after de-duplication). */
-    suspend fun nextBatch(): List<Track> {
+     *  Returns the tracks actually added (after de-duplication).
+     *  Callers that hand the batch to the player queue must then
+     *  [drainUpcoming]: the UI used to play nextBatch() results
+     *  while the engine kept them in upcoming forever, so the
+     *  buffer only ever grew and dedupe starved later batches. */
+    suspend fun nextBatch(): List<Track> = fetchMutex.withLock {
         val snapshot = _state.value
-        val ticket = generation
+        val ticket = generation.get()
         val batch = fetchBatchWithRetry(snapshot.platform, snapshot.mode)
-            ?: return emptyList()
-        return mutex.withLock {
-            if (ticket != generation) return@withLock emptyList()
+            ?: return@withLock emptyList()
+        mutex.withLock {
+            if (ticket != generation.get()) return@withLock emptyList()
             val fresh = dedupe(batch)
-            _state.update { it.copy(upcoming = it.upcoming + fresh) }
+            _state.update {
+                it.copy(
+                    upcoming = (it.upcoming + fresh)
+                        .take(MAX_UPCOMING),
+                )
+            }
             fresh
         }
+    }
+
+    /** Hands the buffered upcoming tracks to the caller and
+     *  clears the buffer (they now live in the player queue). */
+    suspend fun drainUpcoming(): List<Track> = mutex.withLock {
+        val drained = _state.value.upcoming
+        if (drained.isNotEmpty()) {
+            drained.forEach { remember(it) }
+            _state.update { it.copy(upcoming = emptyList()) }
+        }
+        drained
     }
 
     fun pause() {
@@ -353,7 +379,7 @@ class RoamingEngine(
             "漫游停止（${_state.value.platform.displayName} · " +
                 "${_state.value.mode.title}）",
         )
-        generation += 1
+        generation.incrementAndGet()
         _state.update {
             it.copy(
                 playback = RoamingPlaybackState.IDLE,
@@ -373,21 +399,34 @@ class RoamingEngine(
     suspend fun trash(track: Track) {
         if (_state.value.platform != MusicPlatform.NETEASE) return
         val id = track.id.toLongOrNull() ?: return
-        runCatching { neteaseTrash?.invoke(id) }
-            .onFailure {
-                RunLog.warn("roaming", "漫游不喜欢上报失败：《${track.title}》", it)
-            }
+        try {
+            neteaseTrash?.invoke(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            RunLog.warn("roaming", "漫游不喜欢上报失败：《${track.title}》", e)
+        }
     }
 
     private suspend fun advanceInternal(): Track? {
-        val ticket = generation
+        val ticket = generation.get()
         // Refill synchronously when the buffer is empty (iOS fmAdvance).
         if (_state.value.upcoming.isEmpty()) {
             val snapshot = _state.value
             _state.update { it.copy(playback = RoamingPlaybackState.LOADING) }
-            val batch = fetchBatchWithRetry(snapshot.platform, snapshot.mode)
-            if (ticket != generation) return null
-            if (batch.isNullOrEmpty()) {
+            val batch = fetchMutex.withLock {
+                // Another advance may have refilled while we queued.
+                if (_state.value.upcoming.isNotEmpty()) {
+                    null
+                } else {
+                    fetchBatchWithRetry(snapshot.platform, snapshot.mode)
+                }
+            }
+            if (ticket != generation.get()) return null
+            if (batch == null && _state.value.upcoming.isNotEmpty()) {
+                // Refill landed from the concurrent advance; fall
+                // through to consuming the head below.
+            } else if (batch.isNullOrEmpty()) {
                 RunLog.error(
                     "roaming",
                     "漫游取歌失败（${snapshot.platform.displayName} · " +
@@ -401,13 +440,17 @@ class RoamingEngine(
                 }
                 return null
             }
-            mutex.withLock {
-                if (ticket != generation) return null
-                _state.update { it.copy(upcoming = dedupe(batch)) }
+            if (!batch.isNullOrEmpty()) {
+                mutex.withLock {
+                    if (ticket != generation.get()) return null
+                    _state.update {
+                        it.copy(upcoming = dedupe(batch).take(MAX_UPCOMING))
+                    }
+                }
             }
         }
         val next = mutex.withLock {
-            if (ticket != generation) return@withLock null
+            if (ticket != generation.get()) return@withLock null
             val upcoming = _state.value.upcoming
             if (upcoming.isEmpty()) return@withLock null
             val head = upcoming.first()
@@ -424,7 +467,13 @@ class RoamingEngine(
         } ?: return null
         // Keep the buffer warm so the next advance is instant.
         if (_state.value.upcoming.size < REFILL_THRESHOLD) {
-            runCatching { nextBatch() }
+            try {
+                nextBatch()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RunLog.warn("roaming", "漫游预取下一批失败", e)
+            }
         }
         return next
     }
@@ -507,6 +556,7 @@ class RoamingEngine(
     companion object {
         /** Prefetch another batch when fewer than this many tracks remain. */
         const val REFILL_THRESHOLD = 2
+        private const val MAX_UPCOMING = 100
         private const val RECENT_MEMORY = 100
 
         /** Engine with only 网易云 wired; coordinator adds QQ/汽水 providers. */

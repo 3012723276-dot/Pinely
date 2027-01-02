@@ -164,13 +164,15 @@ final class NeteaseClient: @unchecked Sendable {
         if let token = new["MUSIC_U"], token != cookies["MUSIC_U"] {
             authEpoch += 1
             if !preservingSession || sessionBinding == nil { sessionBinding = Self.fingerprint(token) }
+            if new["__csrf"] == nil {
+                cookies.removeValue(forKey: "__csrf")
+            }
         }
         for (k, v) in new where k != Self.bindingKey { cookies[k] = v }
         var snapshot = cookies
         snapshot[Self.bindingKey] = sessionBinding
         cookieLock.unlock()
-        persist(snapshot)
-        return true
+        return persist(snapshot)
     }
 
     /// Commit a verified sign-in durably before changing the live cookie jar.
@@ -238,8 +240,11 @@ final class NeteaseClient: @unchecked Sendable {
         try commitAuthentication(snapshot, binding: nil)
     }
 
-    private func persist(_ snapshot: [String: String]) {
-        guard let cookieFileURL, let keychainAccount else { return }
+    @discardableResult
+    private func persist(_ snapshot: [String: String]) -> Bool {
+        guard let cookieFileURL, let keychainAccount else {
+            return true
+        }
         let plain = snapshot.filter {
             !["MUSIC_U", "__csrf", Self.bindingKey].contains($0.key)
         }
@@ -251,7 +256,15 @@ final class NeteaseClient: @unchecked Sendable {
             ["MUSIC_U", "__csrf"].contains($0.key)
         }
         auth[Self.bindingKey] = snapshot[Self.bindingKey]
-        _ = Self.keychainWrite(auth, account: keychainAccount)
+        let ok = Self.keychainWrite(auth, account: keychainAccount)
+        if !ok {
+            Task { @MainActor in
+                RunLogStore.shared.log(
+                    "网易云登录态写入钥匙串失败",
+                    level: .warning, category: "account")
+            }
+        }
+        return ok
     }
 
     private static func writeCookieFile(
@@ -352,11 +365,24 @@ final class NeteaseClient: @unchecked Sendable {
         let json = try JSONSerialization.data(withJSONObject: body)
         let form = NeteaseCrypto.weapi(payload: json)
 
-        var fullPath = path
-        if let csrf, !csrf.isEmpty {
-            fullPath += (fullPath.contains("?") ? "&" : "?") + "csrf_token=\(csrf)"
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "music.163.com"
+        let pathParts = path.split(separator: "?", maxSplits: 1)
+        components.path = "/weapi" + String(pathParts.first ?? "")
+        var queryItems: [URLQueryItem] = []
+        if pathParts.count > 1 {
+            queryItems = URLComponents(
+                string: "?\(pathParts[1])")?.queryItems ?? []
         }
-        let url = URL(string: "https://music.163.com/weapi\(fullPath)")!
+        if let csrf, !csrf.isEmpty {
+            queryItems.append(URLQueryItem(
+                name: "csrf_token", value: csrf))
+        }
+        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        guard let url = components.url else {
+            throw URLError(.badURL)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")

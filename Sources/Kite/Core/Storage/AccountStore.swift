@@ -32,7 +32,7 @@ final class AccountStore: ObservableObject {
     private var networkObserver: AnyCancellable?
 
     var likedSongsPlaylist: PlaylistSummary? {
-        userPlaylists.first(where: \.isLikedSongsList) ?? userPlaylists.first
+        userPlaylists.first(where: \.isLikedSongsList)
     }
 
     var createdPlaylists: [PlaylistSummary] {
@@ -151,20 +151,59 @@ final class AccountStore: ObservableObject {
         likedTrackIDs.contains(trackID)
     }
 
+    private var likeDesired: [Int: Bool] = [:]
+    private var likeRunning: Set<Int> = []
+
     func toggleLike(trackID: Int) async {
         guard isLoggedIn else {
             ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
             return
         }
-        let like = !likedTrackIDs.contains(trackID)
+        let target = !(likeDesired[trackID]
+            ?? likedTrackIDs.contains(trackID))
+        likeDesired[trackID] = target
+        if target { likedTrackIDs.insert(trackID) }
+        else { likedTrackIDs.remove(trackID) }
+        guard !likeRunning.contains(trackID) else { return }
+        likeRunning.insert(trackID)
+        defer { likeRunning.remove(trackID) }
+        while let desired = likeDesired[trackID] {
+            likeDesired[trackID] = nil
+            await performLike(trackID: trackID, like: desired)
+        }
+    }
+
+    private func performLike(trackID: Int, like: Bool) async {
+        guard let uid = profile?.userId else { return }
         let scope = offlineScope
-        // Optimistic update
-        if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
         do {
             try await NeteaseAPI.likeTrack(id: trackID, like: like)
+            var confirmed = false
+            for attempt in 1...2 {
+                if attempt > 1 {
+                    try? await Task.sleep(
+                        nanoseconds: 1_200_000_000)
+                }
+                if let ids = try? await NeteaseAPI
+                    .likedTrackIDs(uid: uid),
+                   ids.contains(trackID) == like {
+                    confirmed = true
+                    break
+                }
+            }
+            guard scope == offlineScope else { return }
+            if !confirmed, likeDesired[trackID] == nil {
+                if like { likedTrackIDs.remove(trackID) }
+                else { likedTrackIDs.insert(trackID) }
+                ToastCenter.shared.show(String(localized:
+                    "收藏同步未生效，已恢复原状态"))
+            }
         } catch {
             guard scope == offlineScope else { return }
-            if like { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
+            if likeDesired[trackID] == nil {
+                if like { likedTrackIDs.remove(trackID) }
+                else { likedTrackIDs.insert(trackID) }
+            }
             ToastCenter.shared.show(error.localizedDescription)
         }
         guard scope == offlineScope else { return }
@@ -254,6 +293,36 @@ final class AccountStore: ObservableObject {
         saveSnapshot()
     }
 
+    /// Imports a synced login as a SECOND saved account
+    /// without touching the live login: verified in
+    /// isolation exactly like `importLogin`, then stored in
+    /// its multi-account slot for the account switcher.
+    /// Previously sync import required being signed out, so
+    /// a second NetEase account could never be brought in.
+    func importLoginAsSavedSlot(
+        accountID: Int, cookies: [String: String],
+        authorization: () -> Bool
+    ) async throws {
+        guard accountID > 0,
+              cookies["MUSIC_U"]?.isEmpty == false
+        else { throw SyncError.invalidRecord }
+        guard authorization() else { throw CancellationError() }
+        let candidate = NeteaseClient(
+            configuration: .ephemeral, persistsCookies: false)
+        candidate.setCookies(cookies)
+        guard let verified = try await NeteaseAPI.userAccount(
+                using: candidate),
+              verified.userId == accountID
+        else { throw NeteaseAPIError.needLogin }
+        guard authorization() else { throw CancellationError() }
+        guard PlatformAccountStore.shared.saveNeteaseAccount(
+            userID: accountID,
+            cookies: candidate.authenticationCookies())
+        else {
+            throw PlatformAccountStore.AccountError.keychainFailed
+        }
+    }
+
     private func applyProfile(_ value: UserProfile?, binding: String?) {
         let oldID = profile?.userId
         profile = value
@@ -271,8 +340,14 @@ final class AccountStore: ObservableObject {
 
     private func saveSnapshot() {
         guard let profile, let binding = profileBinding, binding == NeteaseClient.shared.authenticationFingerprint else { return }
-        try? AccountSnapshotStorage.shared.save(.init(authenticationFingerprint: binding, profile: profile,
-                                                      likedTrackIDs: likedTrackIDs, playlists: userPlaylists, savedAt: Date()))
+        do {
+            try AccountSnapshotStorage.shared.save(.init(authenticationFingerprint: binding, profile: profile,
+                                                          likedTrackIDs: likedTrackIDs, playlists: userPlaylists, savedAt: Date()))
+        } catch {
+            RunLogStore.shared.log(
+                "账号快照保存失败：\(error.localizedDescription)",
+                level: .warning, category: "account")
+        }
     }
 
     /// Refresh the login cookie at most once per calendar day.
@@ -280,8 +355,9 @@ final class AccountStore: ObservableObject {
         let key = "auth.lastCookieRefresh"
         let today = Calendar.current.startOfDay(for: .now).timeIntervalSince1970
         guard UserDefaults.standard.double(forKey: key) < today else { return }
-        UserDefaults.standard.set(today, forKey: key)
-        await NeteaseAPI.refreshLogin()
+        if await NeteaseAPI.refreshLogin() {
+            UserDefaults.standard.set(today, forKey: key)
+        }
     }
 }
 

@@ -304,8 +304,15 @@ final class PluginManager: ObservableObject {
 
     func setEnabled(_ enabled: Bool, pluginID: String) {
         guard let index = plugins.firstIndex(where: { $0.id == pluginID }) else { return }
+        let previous = plugins[index].isEnabled
         plugins[index].isEnabled = enabled
-        persistIndex()
+        guard persistIndex() else {
+            // The toggle did not reach disk; roll back so the
+            // UI does not show a state that vanishes (or a
+            // disabled plugin that returns) next launch.
+            plugins[index].isEnabled = previous
+            return
+        }
         if !enabled {
             PluginRuntime.shared.invalidate(pluginID: pluginID)
         }
@@ -316,10 +323,14 @@ final class PluginManager: ObservableObject {
 
     func remove(pluginID: String) {
         guard let plugin = plugin(id: pluginID) else { return }
+        let previousPlugins = plugins
         plugins.removeAll { $0.id == pluginID }
+        guard persistIndex() else {
+            plugins = previousPlugins
+            return
+        }
         try? FileManager.default.removeItem(
             at: directory.appendingPathComponent("\(plugin.id).js"))
-        persistIndex()
         syncAudioSourceOrder()
         PluginRuntime.shared.invalidate(pluginID: pluginID)
         RunLogStore.shared.log("插件已删除：\(plugin.manifest.name)", category: "plugin")

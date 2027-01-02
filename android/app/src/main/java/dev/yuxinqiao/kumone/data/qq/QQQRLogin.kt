@@ -146,7 +146,12 @@ class QQQRLogin(
         emit(State.Waiting)
 
         var scannedEmitted = false
+        val deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS
         while (true) {
+            if (System.currentTimeMillis() > deadline) {
+                emit(State.Expired)
+                return
+            }
             delay(POLL_INTERVAL_MS)
             when (val result = pollQQ(qrsig, loginSig, jar)) {
                 PollResult.Waiting -> Unit
@@ -519,7 +524,12 @@ class QQQRLogin(
         emit(State.Waiting)
 
         var scannedEmitted = false
+        val deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS
         while (true) {
+            if (System.currentTimeMillis() > deadline) {
+                emit(State.Expired)
+                return
+            }
             // lp.open.weixin.qq.com long-polls server-side; short delay.
             delay(1_000)
             val pollUrl = QQHttp.queryUrl(
@@ -740,6 +750,7 @@ class QQQRLogin(
         private const val WECHAT_APP_ID = "wx48db31d50e334801"
         private const val PTLOGIN_REFERER = "https://xui.ptlogin2.qq.com/"
         private const val POLL_INTERVAL_MS = 2_000L
+        const val POLL_TIMEOUT_MS = 5 * 60_000L
 
         private val WANTED_COOKIE_NAMES = setOf(
             "uin", "p_uin", "skey", "p_skey", "p_lskey", "pt2gguin",

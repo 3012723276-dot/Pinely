@@ -15,8 +15,9 @@
  *   ADMIN_TOKEN     改口令用的管理员令牌（secret，自己生成一串随机字符）
  *   ALIPAY_CODE     口令兜底文案（var/secret，KV 里有值时以 KV 为准）
  *   ALIPAY_NOTE     口令兜底备注（可选）
- *   ALLOWED_ORIGIN  CORS 允许源，默认 *（安卓原生请求不受 CORS 限制，
- *                   这个头主要给将来可能的网页端用）
+ *   ALLOWED_ORIGIN  CORS 允许源；未配时不发 Allow-Origin（默认收紧，
+ *                   不再是 *）。安卓/iOS 原生请求不受 CORS 限制，
+ *                   收紧不影响 App 反馈；将来网页端要调再显式配源。
  *   FEEDBACK_KV     KV namespace 绑定（存口令 + 限流计数），可选但强烈建议绑
  *
  * 邮件走 Resend API。没配 RESEND_API_KEY / MAIL_FROM 时返回 503
@@ -91,8 +92,11 @@ interface AttachmentInput {
 // ---------------------------------------------------------------------------
 
 function corsHeaders(env: Env): Record<string, string> {
+  const origin = env.ALLOWED_ORIGIN?.trim();
   return {
-    "Access-Control-Allow-Origin": env.ALLOWED_ORIGIN?.trim() || "*",
+    // 未配 ALLOWED_ORIGIN 时不发 Allow-Origin：浏览器跨源读不到响应，
+    // 管理员改口令等接口不被任意网页借用；原生 App 不受 CORS 影响。
+    ...(origin ? { "Access-Control-Allow-Origin": origin } : {}),
     "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "86400",
@@ -200,6 +204,75 @@ function sanitizeFilename(name: string): string {
   return (cleaned || "attachment").slice(0, 120);
 }
 
+/** 解 base64 头部字节做魔数校验（只解前 ~768 字节，够认文件头）。 */
+function decodeBase64Head(compact: string): Uint8Array {
+  const head = compact.slice(0, 1024);
+  const aligned = head.slice(0, head.length - (head.length % 4));
+  try {
+    const binary = atob(aligned);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return new Uint8Array();
+  }
+}
+
+function startsWithBytes(bytes: Uint8Array, magic: number[], offset = 0): boolean {
+  return magic.every((b, i) => bytes[offset + i] === b);
+}
+
+/**
+ * 附件魔数校验：声明类型不可信。HTML/SVG 是可执行标记，伪装成
+ * 图片/文本附件转发到邮箱有钓鱼/脚本风险，一律拒；常见图片/PDF/ZIP/
+ * MP4 声明了就必须对得上文件头。认不出的类型（如日志文本、octet-stream）
+ * 只查标记伪装，不强认魔数，免得误杀调试包。
+ */
+function attachmentMagicOk(contentType: string, compact: string): boolean {
+  if (contentType === "text/html" || contentType === "image/svg+xml" ||
+      contentType === "application/xhtml+xml") {
+    return false;
+  }
+  const bytes = decodeBase64Head(compact);
+  if (bytes.length === 0) return false;
+  // 标记伪装：跳过 BOM/空白后以 HTML/SVG/XML 标记开头。
+  let start = 0;
+  if (startsWithBytes(bytes, [0xef, 0xbb, 0xbf])) start = 3;
+  while (start < bytes.length && bytes[start] <= 0x20) start++;
+  const headText = new TextDecoder().decode(bytes.slice(start, start + 512))
+    .toLowerCase();
+  if (headText.startsWith("<!doctype html") || headText.startsWith("<html") ||
+      headText.startsWith("<svg") || headText.startsWith("<script") ||
+      (headText.startsWith("<?xml") && headText.includes("<svg"))) {
+    return false;
+  }
+  switch (contentType) {
+    case "image/png":
+      return startsWithBytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case "image/jpeg":
+      return startsWithBytes(bytes, [0xff, 0xd8, 0xff]);
+    case "image/gif":
+      return headText.startsWith("gif87a") || headText.startsWith("gif89a");
+    case "image/webp":
+      return headText.startsWith("riff") && headText.slice(8, 12) === "webp";
+    case "image/bmp":
+      return headText.startsWith("bm");
+    case "application/pdf":
+      return headText.startsWith("%pdf-");
+    case "application/zip":
+      return startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04]) ||
+        startsWithBytes(bytes, [0x50, 0x4b, 0x05, 0x06]) ||
+        startsWithBytes(bytes, [0x50, 0x4b, 0x07, 0x08]);
+    case "video/mp4":
+    case "video/quicktime":
+      return headText.slice(4, 8) === "ftyp";
+    default:
+      // 其余 image/*（heic/avif 等）至少不能是标记（上面已查），
+      // 文件头五花八门不强认；text/*、json、octet-stream 同理。
+      return true;
+  }
+}
+
 function parseAttachments(
   value: unknown,
 ): { attachments: AttachmentInput[] } | { error: string; message: string } {
@@ -247,6 +320,12 @@ function parseAttachments(
         message: `单个附件不能超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`,
       };
     }
+    if (!attachmentMagicOk(contentType, compact)) {
+      return {
+        error: "attachment_type_not_allowed",
+        message: "附件内容与声明类型不符（HTML/SVG 不接受）",
+      };
+    }
     total += decodedBytes;
     if (total > MAX_ATTACHMENTS_TOTAL_BYTES) {
       return {
@@ -275,11 +354,39 @@ async function readJsonBody(
       response: errorResponse(env, 413, "payload_too_large", "提交内容太大了"),
     };
   }
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-    return {
-      response: errorResponse(env, 413, "payload_too_large", "提交内容太大了"),
-    };
+  // 流式限读：边读边数，超 8MB 立刻断流，不整包读进内存再查大小
+  // （无 Content-Length 的分块请求此前能把整包塞进来）。
+  let text: string;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return {
+          response: errorResponse(env, 413, "payload_too_large", "提交内容太大了"),
+        };
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    text = await request.text();
+    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      return {
+        response: errorResponse(env, 413, "payload_too_large", "提交内容太大了"),
+      };
+    }
   }
   let parsed: unknown;
   try {
@@ -307,53 +414,100 @@ function isHoneypotTripped(body: Record<string, unknown>): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// 限流：KV 计数优先；没绑 KV 时退回 isolate 内存计数。
-// 内存降级的局限：每个 Worker isolate 一份计数、重启即清零、多机房不共享，
-// 只能挡住最粗暴的刷量，正式部署请绑 KV。KV 本身是最终一致，计数在
-// 高并发下也可能少算——这是防滥用不是计费，够用。
+// 限流：KV 每请求独立 key 计数优先；没绑 KV 时退回 isolate 内存计数。
+// 方案与残余风险见 rateLimitKeyPrefix 上方注释。
 // ---------------------------------------------------------------------------
 
 const memoryRateLimit = new Map<string, { count: number; windowStart: number }>();
+const MEMORY_RATE_LIMIT_MAX_KEYS = 10_000;
+
+/**
+ * 限流计数（无 D1 权限、Pages 部署也没有 Rate Limiting binding 可配，
+ * 2027-01-03 实测 D1 API 401）：每请求独立 KV key
+ * （rl2:<bucket>:<subject哈希>:<窗口>:<uuid>，TTL 两倍窗口），
+ * 计数靠 list 前缀数 key。独立 key 没有读-改-写竞态，并发请求不会
+ * 互相覆盖把计数冲掉。残余风险：KV 最终一致，list 可能晚几十秒
+ * 看到刚写的 key，窗口内极端并发仍可超限一截——这是防滥用不是
+ * 计费；真要硬限流得给 token 加 D1 权限或配 CF Rate Limiting。
+ * 没绑 KV 时退回 isolate 内存计数（单机一份、重启清零、容量有界）。
+ */
+async function rateLimitKeyPrefix(bucket: string, subject: string): Promise<string> {
+  const windowId = Math.floor(Date.now() / 1000 / RATE_LIMIT_WINDOW_SECONDS);
+  const subjectHash = (await sha256Hex(subject)).slice(0, 32);
+  return `rl2:${bucket}:${subjectHash}:${windowId}:`;
+}
+
+async function peekRateLimit(
+  env: Env,
+  bucket: string,
+  subject: string,
+  limit: number,
+): Promise<number> {
+  if (env.FEEDBACK_KV) {
+    const prefix = await rateLimitKeyPrefix(bucket, subject);
+    // 只需知道是否到限，list 上限取 limit，不全量翻页。
+    const listed = await env.FEEDBACK_KV.list({ prefix, limit });
+    return listed.keys.length;
+  }
+  const entry = memoryRateLimit.get(`${bucket}:${subject}`);
+  if (!entry ||
+      Date.now() - entry.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
+    return 0;
+  }
+  return entry.count;
+}
+
+async function recordRateLimitEvent(
+  env: Env,
+  bucket: string,
+  subject: string,
+): Promise<void> {
+  if (env.FEEDBACK_KV) {
+    const prefix = await rateLimitKeyPrefix(bucket, subject);
+    await env.FEEDBACK_KV.put(`${prefix}${crypto.randomUUID()}`, "1", {
+      expirationTtl: RATE_LIMIT_WINDOW_SECONDS * 2,
+    });
+    return;
+  }
+  const now = Date.now();
+  const key = `${bucket}:${subject}`;
+  const entry = memoryRateLimit.get(key);
+  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
+    if (memoryRateLimit.size >= MEMORY_RATE_LIMIT_MAX_KEYS) {
+      for (const [k, v] of memoryRateLimit) {
+        if (now - v.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
+          memoryRateLimit.delete(k);
+        }
+      }
+      // 还满就淘汰最旧的，Map 不许无限长。
+      while (memoryRateLimit.size >= MEMORY_RATE_LIMIT_MAX_KEYS) {
+        const oldest = memoryRateLimit.keys().next().value;
+        if (oldest === undefined) break;
+        memoryRateLimit.delete(oldest);
+      }
+    }
+    memoryRateLimit.set(key, { count: 1, windowStart: now });
+    return;
+  }
+  entry.count += 1;
+}
 
 async function checkRateLimit(
   env: Env,
   bucket: string,
-  ip: string,
+  subject: string,
   limit: number,
 ): Promise<boolean> {
-  const windowId = Math.floor(Date.now() / 1000 / RATE_LIMIT_WINDOW_SECONDS);
-  const key = `rl:${bucket}:${ip}:${windowId}`;
-  if (env.FEEDBACK_KV) {
-    const current = Number((await env.FEEDBACK_KV.get(key)) ?? "0");
-    if (current >= limit) return false;
-    await env.FEEDBACK_KV.put(key, String(current + 1), {
-      expirationTtl: RATE_LIMIT_WINDOW_SECONDS * 2,
-    });
-    return true;
-  }
-  const now = Date.now();
-  const entry = memoryRateLimit.get(key);
-  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
-    // 顺手清掉过期键，避免 Map 无限长。
-    for (const [k, v] of memoryRateLimit) {
-      if (now - v.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1000) {
-        memoryRateLimit.delete(k);
-      }
-    }
-    memoryRateLimit.set(key, { count: 1, windowStart: now });
-    return true;
-  }
-  if (entry.count >= limit) return false;
-  entry.count += 1;
+  if ((await peekRateLimit(env, bucket, subject, limit)) >= limit) return false;
+  await recordRateLimitEvent(env, bucket, subject);
   return true;
 }
 
 function clientIp(request: Request): string {
-  return (
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown"
-  );
+  // 只信 Cloudflare 注入的 cf-connecting-ip；x-forwarded-for 客户端
+  // 可伪造，拿它限流等于把限流桶交给攻击者选。无 cf 头（本地调试）
+  // 统一 unknown 共用一桶。
+  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -491,7 +645,8 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   const ts = Date.now();
   let stored = false;
   if (env.FEEDBACK_KV) {
-    await env.FEEDBACK_KV.put(`feedback:${ts}`, JSON.stringify({title,content,version,device,contact,log,deviceInfo,attachments:parsedAttachments.attachments.map(a=>({filename:a.filename,contentType:a.contentType,decodedBytes:a.decodedBytes})),receivedAt:new Date(ts).toISOString()}));
+    // 随机后缀防同毫秒并发互相覆盖；90 天 TTL 不永久堆积（邮件才是正本）。
+    await env.FEEDBACK_KV.put(`feedback:${ts}:${crypto.randomUUID()}`, JSON.stringify({title,content,version,device,contact,log,deviceInfo,attachments:parsedAttachments.attachments.map(a=>({filename:a.filename,contentType:a.contentType,decodedBytes:a.decodedBytes})),receivedAt:new Date(ts).toISOString()}), { expirationTtl: 90 * 24 * 3600 });
     stored = true;
   }
   let mailed = false;
@@ -595,7 +750,7 @@ async function handleReportAlipayCode(
 
   const ts = Date.now();
   let stored = false;
-  if (env.FEEDBACK_KV) { await env.FEEDBACK_KV.put(`alipay-report:${ts}`, JSON.stringify({code,note,version,device,deviceInfo,receivedAt:new Date(ts).toISOString()})); stored=true; }
+  if (env.FEEDBACK_KV) { await env.FEEDBACK_KV.put(`alipay-report:${ts}:${crypto.randomUUID()}`, JSON.stringify({code,note,version,device,deviceInfo,receivedAt:new Date(ts).toISOString()}), { expirationTtl: 90 * 24 * 3600 }); stored=true; }
   let mailed=false;
   if (env.RESEND_API_KEY?.trim()) { const mail=await sendMail(env,"Pinely 支付宝红包口令赞赏",lines.join("\n")); mailed=mail.ok; if(!mail.ok&&!stored) return errorResponse(env,mail.status,mail.error,mail.message); }
   if(!stored&&!mailed) return errorResponse(env,503,"mail_not_configured","邮件服务还没配置好，请先用邮件直接发送");
@@ -629,9 +784,15 @@ async function handlePutAlipayCode(
       "管理员令牌还没配置，不能改口令",
     );
   }
+  // 失败限流：同 IP 每小时错 10 次就封窗，防在线猜令牌；
+  // 成功不计数，管理员正常改口令不受影响。
+  if ((await peekRateLimit(env, "admin-auth", clientIp(request), 10)) >= 10) {
+    return errorResponse(env, 429, "rate_limited", "尝试太频繁了，过一会儿再试");
+  }
   const auth = request.headers.get("authorization") ?? "";
   const presented = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : "";
   if (!presented || !(await tokensEqual(presented, adminToken))) {
+    await recordRateLimitEvent(env, "admin-auth", clientIp(request));
     return errorResponse(env, 401, "unauthorized", "管理员令牌不对");
   }
   if (!env.FEEDBACK_KV) {
@@ -661,8 +822,16 @@ async function handlePutAlipayCode(
 /**
  * 匿名投票（远程公告 poll）：不登录、不记身份。客户端生成随机
  * voterToken 存本机，服务端只存 SHA-256(announcementId:token) 哈希
- * 防同一 token 重复投，计数存 KV。清数据换 token 能再投，这是
- * 匿名方案的固有限制。
+ * 防同一 token 重复投。清数据换 token 能再投，这是匿名方案的固有限制。
+ *
+ * 计数不存汇总数：每张选票是独立 KV key（vote:<id>:voter:<hash>，
+ * 选项放 value 和 metadata 里），票数靠 list 前缀 + metadata 现算。
+ * 这样没有「读汇总→加一→写回」的竞态，并发投票不会互相覆盖丢票；
+ * 同一 token 并发投两个选项也只落同一个 key、只算一票。D1 原子自增
+ * 本来更强，但当前 Cloudflare token 没有 D1 权限（API 401），先用
+ * 这个方案。残余风险：KV 最终一致，list 可能晚几十秒才看到新选票，
+ * 所以投票响应里强制把自己这票算进去；极端情况下同一 token 在
+ * 一致性窗口内改投别的选项会覆盖原选票（仍只算一票，不会多算）。
  */
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest(
@@ -674,35 +843,379 @@ async function sha256Hex(text: string): Promise<string> {
     .join("");
 }
 
-async function readVoteCounts(env: Env, id: string): Promise<number[]> {
-  if (!env.FEEDBACK_KV) return [];
-  const raw = await env.FEEDBACK_KV.get(`vote:${id}:counts`);
-  if (!raw) return [];
+/**
+ * 全量对账票数：list 全部选票 key，按 metadata 里的选项计数。
+ * 只在汇总 key 缺失/过期时跑（见 getVoteCounts），不再每票全量 list。
+ * optionCount 已知时过滤掉旧公告残留的越界选项票。
+ * 无 metadata 的旧选票读 value 兜底并回填 metadata（每轮最多回填
+ * 20 张、最多读 200 张，防旧数据把配额打爆；没轮到的下轮对账再迁）。
+ */
+async function tallyVoteCounts(
+  env: Env,
+  id: string,
+  optionCount?: number,
+): Promise<{ counts: number[]; ballotKeys: Set<string> }> {
+  const counts: number[] = [];
+  const ballotKeys = new Set<string>();
+  if (!env.FEEDBACK_KV) return { counts, ballotKeys };
+  const prefix = `vote:${id}:voter:`;
+  let cursor: string | undefined;
+  let legacyReads = 0;
+  let legacyBackfills = 0;
+  // 最多翻 50 页（每页 1000），防异常数据把请求拖死。
+  for (let page = 0; page < 50; page++) {
+    const listed = await env.FEEDBACK_KV.list({ prefix, cursor, limit: 1000 });
+    for (const key of listed.keys) {
+      ballotKeys.add(key.name);
+      const meta = key.metadata as { o?: unknown } | undefined;
+      let option = typeof meta?.o === "number" ? meta.o : null;
+      if (option === null && legacyReads < 200) {
+        legacyReads++;
+        const raw = await env.FEEDBACK_KV.get(key.name);
+        const parsed = raw === null ? NaN : Number(raw);
+        option = Number.isInteger(parsed) ? parsed : null;
+        if (option !== null && legacyBackfills < 20) {
+          legacyBackfills++;
+          // 回填 metadata，下轮对账不用再逐张读 value。
+          await env.FEEDBACK_KV.put(key.name, String(option), {
+            metadata: { o: option },
+          }).catch(() => undefined);
+        }
+      }
+      if (option !== null && option >= 0 && option <= 19 &&
+          (optionCount === undefined || option < optionCount)) {
+        while (counts.length <= option) counts.push(0);
+        counts[option] += 1;
+      }
+    }
+    if (listed.list_complete) break;
+    cursor = listed.cursor;
+  }
+  if (optionCount !== undefined) {
+    while (counts.length < optionCount) counts.push(0);
+    counts.length = Math.min(counts.length, optionCount);
+  }
+  return { counts, ballotKeys };
+}
+
+/**
+ * 增量汇总 key vote:<id>:counts（{counts, updatedAt}）：新票只读它、
+ * 加一、写回，不再每票全量 list 选票。并发加一是读-改-写、可能
+ * 少算，靠 GET 侧汇总过期（30 秒）后全量对账修正；选票 key 才是
+ * 真相，汇总只是缓存。汇总写失败不否定已落盘的选票。
+ */
+interface VoteSummary {
+  counts: number[];
+  updatedAt: number;
+}
+
+const VOTE_SUMMARY_FRESH_MS = 30_000;
+
+async function readVoteSummary(env: Env, id: string): Promise<VoteSummary | null> {
+  if (!env.FEEDBACK_KV) return null;
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.map((n) => (typeof n === "number" && n >= 0 ? Math.floor(n) : 0))
-      : [];
+    const raw = await env.FEEDBACK_KV.get(`vote:${id}:counts`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<VoteSummary>;
+    if (!Array.isArray(parsed.counts) ||
+        typeof parsed.updatedAt !== "number") {
+      return null;
+    }
+    const counts = parsed.counts.slice(0, 20).map((n) =>
+      typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0);
+    return { counts, updatedAt: parsed.updatedAt };
   } catch {
-    return [];
+    return null;
   }
 }
 
-async function handleGetVote(url: URL, env: Env): Promise<Response> {
+async function writeVoteSummary(
+  env: Env,
+  id: string,
+  counts: number[],
+): Promise<void> {
+  if (!env.FEEDBACK_KV) return;
+  await env.FEEDBACK_KV.put(
+    `vote:${id}:counts`,
+    JSON.stringify({ counts, updatedAt: Date.now() } satisfies VoteSummary),
+  ).catch(() => undefined);
+}
+
+// GET /vote 的短缓存（单 isolate 内存，10 秒），容量有界防 Map 无限长。
+const voteCountsMemoryCache = new Map<
+  string,
+  { at: number; counts: number[] }
+>();
+const VOTE_COUNTS_CACHE_MAX = 100;
+
+function setVoteCountsCache(id: string, counts: number[]): void {
+  voteCountsMemoryCache.delete(id);
+  voteCountsMemoryCache.set(id, { at: Date.now(), counts });
+  while (voteCountsMemoryCache.size > VOTE_COUNTS_CACHE_MAX) {
+    const oldest = voteCountsMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    voteCountsMemoryCache.delete(oldest);
+  }
+}
+
+function padCounts(counts: number[], optionCount?: number): number[] {
+  const out = counts.slice(0, optionCount ?? 20);
+  if (optionCount !== undefined) {
+    while (out.length < optionCount) out.push(0);
+  }
+  return out;
+}
+
+/**
+ * 读票数：内存缓存（10 秒）→ 汇总 key 新鲜（30 秒）直接用 →
+ * 汇总缺失/过期才全量对账并回写汇总。这样 GET 刷量最多每 30 秒
+ * 触发一次全量 list（再加 GET 本身的 IP 限流），打不爆 KV 配额。
+ */
+async function getVoteCounts(
+  env: Env,
+  id: string,
+  optionCount?: number,
+): Promise<number[]> {
+  const cached = voteCountsMemoryCache.get(id);
+  if (cached && Date.now() - cached.at < 10_000) {
+    return padCounts(cached.counts, optionCount);
+  }
+  const summary = await readVoteSummary(env, id);
+  if (summary && Date.now() - summary.updatedAt < VOTE_SUMMARY_FRESH_MS) {
+    const counts = padCounts(summary.counts, optionCount);
+    setVoteCountsCache(id, counts);
+    return counts;
+  }
+  const { counts } = await tallyVoteCounts(env, id, optionCount);
+  await writeVoteSummary(env, id, counts);
+  setVoteCountsCache(id, counts);
+  return counts;
+}
+
+async function handleGetVote(
+  request: Request,
+  url: URL,
+  env: Env,
+): Promise<Response> {
   const id = (url.searchParams.get("id") ?? "").trim();
   if (!id || id.length > 100) {
     return errorResponse(env, 400, "invalid_id", "公告 id 无效");
   }
-  return jsonResponse(env, 200, { ok: true, counts: await readVoteCounts(env, id) });
+  // GET 也限流：此前无限流刷 GET 能把 KV list 配额打爆。
+  const allowed = await checkRateLimit(env, "vote-get", clientIp(request), 300);
+  if (!allowed) {
+    return errorResponse(env, 429, "rate_limited", "查询太频繁了，过一会儿再试");
+  }
+  // 当前公告对得上时按它的选项数过滤旧票；对不上/拉不到仍返回
+  // 已有票数（客户端可能在看旧公告结果），只封顶 20 项。
+  const ann = await loadAnnouncementForVote(env).catch(() => null);
+  const optionCount = ann && ann.id === id ? ann.optionCount : undefined;
+  const counts = await getVoteCounts(env, id, optionCount);
+  return jsonResponse(env, 200, { ok: true, counts });
 }
 
-async function handlePostVote(request: Request, env: Env): Promise<Response> {
+interface AnnouncementSnapshot {
+  id: string;
+  enabled: boolean;
+  optionCount: number;
+  /** null = 不限平台（缺失或空数组）；否则小写平台名列表。 */
+  platforms: string[] | null;
+  minVersion: string;
+  maxVersion: string;
+}
+
+const ANNOUNCEMENT_URL =
+  "https://raw.githubusercontent.com/3012723276-dot/Pinely/refs/heads/main/announcement.json";
+const ANNOUNCEMENT_CACHE_KV_KEY = "announcement:cache";
+// GitHub 拉不到时最多用 24 小时内的缓存公告校验，再旧就拒绝投票，
+// 绝不跳过校验放行。
+const ANNOUNCEMENT_CACHE_MAX_AGE_MS = 24 * 3600 * 1000;
+let announcementMemoryCache: { at: number; ann: AnnouncementSnapshot } | null =
+  null;
+
+/**
+ * 解析 announcement.json 成校验需要的最小形状，口径与安卓端一致、
+ * 严格校验保留原始下标：id ≤100、标题 ≤200、正文 ≤10000；poll 出现
+ * 时 options 必须是 ≤20 个非空字符串（每项 ≤200，空数组=普通公告无投票），含空字符串选项/非
+ * 字符串/超 20 整份公告无效——绝不滤掉空项让下标错位。platforms
+ * 出现时必须是字符串数组（空数组=不限），min/maxVersion 出现时
+ * 必须是 ≤64 的字符串，类型不对整份无效。形状不对返回 null，
+ * 当拉取失败处理（投票拒绝，不跳过校验）。
+ * 注：iOS 端仍是滤空项/截 20 的旧口径，公告作者不能发含空选项的
+ * poll，否则 iOS 能点、后端拒投（iOS 对齐不在本轮范围）。
+ */
+function parseAnnouncementSnapshot(raw: unknown): AnnouncementSnapshot | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const ann = raw as Record<string, unknown>;
+  if (typeof ann.id !== "string" || !ann.id.trim() ||
+      ann.id.trim().length > 100) {
+    return null;
+  }
+  if (typeof ann.title !== "string" || !ann.title.trim() ||
+      ann.title.trim().length > 200) {
+    return null;
+  }
+  if (typeof ann.body !== "string" || !ann.body.trim() ||
+      ann.body.trim().length > 10_000) {
+    return null;
+  }
+  if (typeof ann.enabled !== "boolean") return null;
+  let platforms: string[] | null = null;
+  if (ann.platforms !== undefined) {
+    if (!Array.isArray(ann.platforms) || ann.platforms.length > 10 ||
+        ann.platforms.some((p) =>
+          typeof p !== "string" || !p.trim() || p.trim().length > 20)) {
+      return null;
+    }
+    const list = (ann.platforms as string[])
+      .map((p) => p.trim().toLowerCase());
+    platforms = list.length > 0 ? list : null;
+  }
+  for (const key of ["minVersion", "maxVersion"] as const) {
+    const value = ann[key];
+    if (value !== undefined &&
+        (typeof value !== "string" || value.trim().length > 64)) {
+      return null;
+    }
+  }
+  let optionCount = 0;
+  if (ann.poll !== undefined && ann.poll !== null) {
+    if (typeof ann.poll !== "object" || Array.isArray(ann.poll)) return null;
+    const options = (ann.poll as Record<string, unknown>).options;
+    if (!Array.isArray(options) || options.length > 20 ||
+        options.some((o) =>
+          typeof o !== "string" || !o.trim() || o.trim().length > 200)) {
+      return null;
+    }
+    optionCount = options.length;
+  }
+  return {
+    id: ann.id.trim(),
+    enabled: ann.enabled,
+    optionCount,
+    platforms,
+    minVersion: typeof ann.minVersion === "string" ? ann.minVersion.trim() : "",
+    maxVersion: typeof ann.maxVersion === "string" ? ann.maxVersion.trim() : "",
+  };
+}
+
+/** 快照形状校验（KV 缓存里存的是已解析快照，不是公告原文）。 */
+function coerceAnnouncementSnapshot(value: unknown): AnnouncementSnapshot | null {
+  const snap = value as Partial<AnnouncementSnapshot> | null;
+  if (!snap || typeof snap.id !== "string" || !snap.id.trim() ||
+      snap.id.trim().length > 100 ||
+      typeof snap.enabled !== "boolean" ||
+      typeof snap.optionCount !== "number" ||
+      !Number.isInteger(snap.optionCount) ||
+      snap.optionCount < 0 || snap.optionCount > 20) {
+    return null;
+  }
+  const platforms = snap.platforms === null || snap.platforms === undefined
+    ? null
+    : Array.isArray(snap.platforms) &&
+        snap.platforms.every((p) => typeof p === "string")
+      ? snap.platforms
+      : undefined;
+  if (platforms === undefined) return null;
+  return {
+    id: snap.id.trim(),
+    enabled: snap.enabled,
+    optionCount: snap.optionCount,
+    platforms,
+    minVersion: typeof snap.minVersion === "string" ? snap.minVersion : "",
+    maxVersion: typeof snap.maxVersion === "string" ? snap.maxVersion : "",
+  };
+}
+
+/**
+ * 拿当前公告做投票校验：内存缓存 60 秒 → 现拉 GitHub（成功就刷新
+ * KV 缓存，best-effort：缓存写失败绝不否定刚拉到的新公告、更不
+ * 回退到 24 小时旧快照）→ 拉不到用 KV 里最近一次成功的公告 →
+ * 都没有返回 null，调用方拒绝投票，不许跳过 id/选项校验。
+ */
+async function loadAnnouncementForVote(
+  env: Env,
+  ctx?: ExecutionContext,
+): Promise<AnnouncementSnapshot | null> {
+  if (
+    announcementMemoryCache &&
+    Date.now() - announcementMemoryCache.at < 60_000
+  ) {
+    return announcementMemoryCache.ann;
+  }
+  try {
+    const res = await fetch(ANNOUNCEMENT_URL, {
+      // 边缘缓存 60 秒，别每次投票都打 GitHub。
+      cf: { cacheTtl: 60, cacheEverything: true },
+    } as RequestInit);
+    if (res.ok) {
+      const ann = parseAnnouncementSnapshot(await res.json());
+      if (ann) {
+        announcementMemoryCache = { at: Date.now(), ann };
+        if (env.FEEDBACK_KV) {
+          const put = env.FEEDBACK_KV.put(
+            ANNOUNCEMENT_CACHE_KV_KEY,
+            JSON.stringify({ fetchedAt: Date.now(), ann }),
+          ).catch(() => undefined);
+          // waitUntil 后台写，写失败也不影响本次用新公告校验。
+          if (ctx) ctx.waitUntil(put);
+        }
+        return ann;
+      }
+    }
+  } catch {
+    // 落到 KV 缓存兜底。
+  }
+  if (env.FEEDBACK_KV) {
+    try {
+      const raw = await env.FEEDBACK_KV.get(ANNOUNCEMENT_CACHE_KV_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          fetchedAt?: unknown;
+          ann?: unknown;
+        };
+        const ann = coerceAnnouncementSnapshot(parsed.ann);
+        if (
+          ann &&
+          typeof parsed.fetchedAt === "number" &&
+          Date.now() - parsed.fetchedAt <= ANNOUNCEMENT_CACHE_MAX_AGE_MS
+        ) {
+          announcementMemoryCache = { at: Date.now(), ann };
+          return ann;
+        }
+      }
+    } catch {
+      // 缓存也坏了就拒绝投票。
+    }
+  }
+  return null;
+}
+
+/** 版本号比较：去 v 前缀、按段比数字（与双端 compareAppVersions 同口径）。 */
+function compareVersions(a: string, b: string): number {
+  const pa = a.trim().replace(/^[vV]/, "").split(".");
+  const pb = b.trim().replace(/^[vV]/, "").split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const na = Number.parseInt(pa[i] ?? "0", 10) || 0;
+    const nb = Number.parseInt(pb[i] ?? "0", 10) || 0;
+    if (na !== nb) return na < nb ? -1 : 1;
+  }
+  return 0;
+}
+
+async function handlePostVote(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+): Promise<Response> {
   if (!env.FEEDBACK_KV) {
     return errorResponse(env, 503, "kv_not_configured", "投票后端还没配置好");
   }
   const parsed = await readJsonBody(request, env);
-  if (parsed.response) return parsed.response;
-  const body = parsed.body ?? {};
+  if ("response" in parsed) return parsed.response;
+  const body = parsed.body;
   const id = typeof body.announcementId === "string" ? body.announcementId.trim() : "";
   const token = typeof body.voterToken === "string" ? body.voterToken.trim() : "";
   const option = body.optionIndex;
@@ -711,21 +1224,120 @@ async function handlePostVote(request: Request, env: Env): Promise<Response> {
       option < 0 || option > 19) {
     return errorResponse(env, 400, "invalid_vote", "投票参数无效");
   }
-  const voterKey = `vote:${id}:voter:${await sha256Hex(`${id}:${token}`)}`;
-  const counts = await readVoteCounts(env, id);
-  while (counts.length <= option) counts.push(0);
-  const previous = await env.FEEDBACK_KV.get(voterKey);
-  if (previous !== null) {
+  // platform/version 定向校验：新客户端传 platform+version，后端按
+  // 公告 platforms/min/max 复核，防直接调 API 绕过定向给别的端/
+  // 版本刷票。缺失兼容旧版客户端放行（定向不是安全边界，id/选项/
+  // 启用状态照样严格校验）；传了就必须是合法值且落在定向范围内。
+  const platform = body.platform;
+  const version = body.version;
+  if (platform !== undefined &&
+      (typeof platform !== "string" ||
+        !["ios", "android"].includes(platform.trim().toLowerCase()))) {
+    return errorResponse(env, 400, "invalid_vote", "投票参数无效");
+  }
+  if (version !== undefined &&
+      (typeof version !== "string" || !version.trim() ||
+        version.trim().length > 64)) {
+    return errorResponse(env, 400, "invalid_vote", "投票参数无效");
+  }
+  // 校验公告 id、启用状态与选项数跟当前 announcement.json 一致，
+  // 防预埋/刷不存在的票；公告关了（enabled=false）不再接受投票。
+  const ann = await loadAnnouncementForVote(env, ctx);
+  if (!ann) {
+    return errorResponse(
+      env, 503, "announcement_unavailable", "公告校验暂时不可用，请稍后重试",
+    );
+  }
+  if (ann.id !== id || option >= ann.optionCount) {
+    return errorResponse(env, 400, "invalid_vote", "投票参数无效");
+  }
+  if (!ann.enabled) {
+    return errorResponse(env, 403, "announcement_disabled", "这条公告已经关闭投票");
+  }
+  if (typeof platform === "string" && ann.platforms &&
+      !ann.platforms.includes(platform.trim().toLowerCase())) {
+    return errorResponse(env, 403, "announcement_not_targeted", "这条公告不面向当前平台");
+  }
+  if (typeof version === "string") {
+    if (ann.minVersion && compareVersions(version, ann.minVersion) < 0) {
+      return errorResponse(env, 403, "announcement_not_targeted", "当前版本不在公告范围内");
+    }
+    if (ann.maxVersion && compareVersions(version, ann.maxVersion) > 0) {
+      return errorResponse(env, 403, "announcement_not_targeted", "当前版本不在公告范围内");
+    }
+  }
+  // 限流：按 voter token 10 次/小时（正常一票加几次重试足够），
+  // 按 IP 200 次/小时（共享出口/校园网多人共用一个 IP 不互顶，
+  // 单 IP 轮换 token 刷票也封顶 200 票/小时）。
+  const tokenHash = await sha256Hex(`${id}:${token}`);
+  const tokenAllowed = await checkRateLimit(
+    env, "vote-token", tokenHash, 10,
+  );
+  if (!tokenAllowed) {
+    return errorResponse(env, 429, "rate_limited", "投票太频繁了，过一会儿再试");
+  }
+  const ipAllowed = await checkRateLimit(env, "vote-ip", clientIp(request), 200);
+  if (!ipAllowed) {
+    return errorResponse(env, 429, "rate_limited", "投票太频繁了，过一会儿再试");
+  }
+  const voterKey = `vote:${id}:voter:${tokenHash}`;
+  const previous = await env.FEEDBACK_KV.getWithMetadata<{ o?: unknown; t?: unknown }>(
+    voterKey,
+  );
+  if (previous.value !== null) {
+    const previousOption = Number(previous.value);
+    const ballotAt = typeof previous.metadata?.t === "number"
+      ? previous.metadata.t
+      : null;
+    const summary = await readVoteSummary(env, id);
+    let counts: number[];
+    if (summary && Date.now() - summary.updatedAt < VOTE_SUMMARY_FRESH_MS) {
+      counts = padCounts(summary.counts, ann.optionCount);
+      // 汇总可能还没算进自己这票（汇总写失败/并发少算且未到对账
+      // 时机）：选票时间晚于汇总更新时间就强制补上。
+      if (Number.isInteger(previousOption) &&
+          previousOption >= 0 && previousOption < ann.optionCount &&
+          ballotAt !== null && summary.updatedAt < ballotAt) {
+        counts[previousOption] += 1;
+      }
+    } else {
+      const tallied = await tallyVoteCounts(env, id, ann.optionCount);
+      counts = tallied.counts;
+      if (!tallied.ballotKeys.has(voterKey) &&
+          Number.isInteger(previousOption) &&
+          previousOption >= 0 && previousOption < ann.optionCount) {
+        counts[previousOption] += 1;
+      }
+      await writeVoteSummary(env, id, counts);
+    }
+    setVoteCountsCache(id, counts);
     return jsonResponse(env, 200, {
       ok: true,
       alreadyVoted: true,
-      optionIndex: Number(previous),
+      optionIndex: previousOption,
       counts,
     });
   }
-  counts[option] += 1;
-  await env.FEEDBACK_KV.put(voterKey, String(option));
-  await env.FEEDBACK_KV.put(`vote:${id}:counts`, JSON.stringify(counts));
+  // 选票独立 key 落盘即算一票，没有汇总计数竞态。
+  await env.FEEDBACK_KV.put(voterKey, String(option), {
+    metadata: { o: option, t: Date.now() },
+  });
+  // 增量更新汇总，不全量 list；汇总缺失（首次/旧数据迁移）才对账
+  // 一次播种，之后每票只动汇总 key。
+  let counts: number[];
+  const summary = await readVoteSummary(env, id);
+  if (summary) {
+    counts = padCounts(summary.counts, ann.optionCount);
+    counts[option] += 1;
+    await writeVoteSummary(env, id, counts);
+  } else {
+    const tallied = await tallyVoteCounts(env, id, ann.optionCount);
+    counts = tallied.counts;
+    // list 最终一致可能还没看到自己这票，响应与汇总都强制算上。
+    if (!tallied.ballotKeys.has(voterKey)) counts[option] += 1;
+    await writeVoteSummary(env, id, counts);
+  }
+  setVoteCountsCache(id, counts);
   return jsonResponse(env, 200, {
     ok: true,
     alreadyVoted: false,
@@ -735,7 +1347,7 @@ async function handlePostVote(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -752,8 +1364,7 @@ export default {
           ok: true,
           service: "pinely-feedback",
           version: 1,
-          mailConfigured: Boolean(env.RESEND_API_KEY?.trim() && env.MAIL_FROM?.trim()),
-          kvConfigured: Boolean(env.FEEDBACK_KV),
+          // 不再泄露 mail/KV 是否配置（配置布尔已去掉，只报 ok 与端点）。
           endpoints: [
             "POST /feedback",
             "GET /alipay-code",
@@ -782,8 +1393,8 @@ export default {
         return await handleReportAlipayCode(request, env);
       }
       if (path === "/vote") {
-        if (request.method === "GET") return await handleGetVote(url, env);
-        if (request.method === "POST") return await handlePostVote(request, env);
+        if (request.method === "GET") return await handleGetVote(request, url, env);
+        if (request.method === "POST") return await handlePostVote(request, env, ctx);
         return errorResponse(env, 405, "method_not_allowed", "这个接口只支持 GET / POST");
       }
       return errorResponse(env, 404, "not_found", "没有这个接口");

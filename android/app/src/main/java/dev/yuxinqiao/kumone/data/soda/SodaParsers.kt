@@ -246,6 +246,38 @@ internal object SodaParsers {
         )
     }
 
+    /**
+     * Stable 我喜欢 identity when the payload marks it (is_liked /
+     * favorite type flags), instead of title matching. Null when
+     * the payload carries no such marker.
+     */
+    fun likedPlaylistIdIn(data: ByteArray): String? {
+        val root = parseRoot(data) ?: return null
+        var found: String? = null
+        walk(root, 0) { dict ->
+            if (found != null) return@walk true
+            val marked = listOf(
+                "is_liked", "is_favorite", "is_default", "liked",
+                "favorite",
+            ).any { key ->
+                dict.optBoolean(key, false) ||
+                    (intValue(dict, key) ?: 0L) > 0L
+            } || str(dict, "playlist_type", "type", "scene")
+                ?.lowercase() in setOf(
+                    "liked", "favorite", "favourite", "like",
+                    "my_favorite", "default",
+                )
+            if (marked) {
+                playlistFrom(dict)?.let {
+                    found = it.id
+                    return@walk true
+                }
+            }
+            false
+        }
+        return found
+    }
+
     fun collectPlaylists(root: Any?): List<Playlist> {
         val playlists = mutableListOf<Playlist>()
         val seen = HashSet<String>()
@@ -353,9 +385,17 @@ internal object SodaParsers {
         var found: String? = null
         walk(root, 0) { dict ->
             if (found != null) return@walk true
-            idStr(dict, "user_id", "uid")?.let {
-                found = it
-                return@walk true
+            // Only user-shaped dicts: a song/artist row's uid must
+            // not become the account id.
+            val userShaped = dict.has("nickname") ||
+                dict.has("nick_name") || dict.has("is_luna_user") ||
+                dict.has("unique_id") || dict.has("avatar_url") ||
+                dict.has("user_name")
+            if (userShaped) {
+                idStr(dict, "user_id", "uid")?.let {
+                    found = it
+                    return@walk true
+                }
             }
             if ((dict.has("nickname") || dict.has("is_luna_user"))) {
                 idStr(dict, "id")?.let {
@@ -376,11 +416,18 @@ internal object SodaParsers {
         var vipLevel: Int? = null
         var handle: String? = null
         walk(root, 0) { dict ->
+            // User-shaped dicts only: generic name/pic_url grabbed
+            // song/artist rows from mixed payloads.
+            val userShaped = dict.has("nickname") ||
+                dict.has("nick_name") || dict.has("is_luna_user") ||
+                dict.has("unique_id") || dict.has("avatar_url") ||
+                dict.has("user_name") || dict.has("vip_level")
+            if (!userShaped) return@walk false
             if (nickname == null) {
-                nickname = str(dict, "nickname", "nick_name", "nick", "user_name", "name")
+                nickname = str(dict, "nickname", "nick_name", "nick", "user_name")
             }
             if (avatar == null) {
-                avatar = str(dict, "avatar_url", "avatar", "avatar_thumb", "thumb_url", "head_url", "pic_url")
+                avatar = str(dict, "avatar_url", "avatar", "avatar_thumb", "head_url")
                     ?.takeIf { it.startsWith("https://") }
                 if (avatar == null) {
                     val wrapped = dict.optJSONObject("avatar")
@@ -492,6 +539,32 @@ internal object SodaParsers {
                 dict, "play_count", "playCount", "listen_count", "listenCount", "count",
              )?.takeIf { it > 0 }?.toInt() ?: return@walk false
             if (seen.add(track.id)) rows += track to plays
+            true
+        }
+        return rows.sortedByDescending { it.second }
+    }
+
+    /** Recent counts keeping played-at (ms) when the row carries it. */
+    fun parseRecentPlayCountsTimed(
+        data: ByteArray,
+    ): List<Triple<Track, Int, Long?>> {
+        val root = parseRoot(data) ?: return emptyList()
+        val rows = mutableListOf<Triple<Track, Int, Long?>>()
+        val seen = HashSet<String>()
+        walk(root, 0) { dict ->
+            val track = trackFrom(dict) ?: return@walk false
+            val plays = intValue(
+                dict, "play_count", "playCount", "listen_count",
+                "listenCount", "count",
+            )?.takeIf { it > 0 }?.toInt() ?: return@walk false
+            val rawTime = intValue(
+                dict, "play_time", "played_at", "last_play_time",
+                "last_played_at", "timestamp", "time",
+            )?.takeIf { it > 0 }
+            val playedAtMs = rawTime?.let {
+                if (it > 10_000_000_000L) it else it * 1000L
+            }
+            if (seen.add(track.id)) rows += Triple(track, plays, playedAtMs)
             true
         }
         return rows.sortedByDescending { it.second }
@@ -652,9 +725,14 @@ internal object SodaParsers {
      * PlayAuth is unusable; a plain entry beats an encrypted one at the
      * same bitrate.
      */
-    fun bestPlayInfoStream(root: Any?): PlayableStream? {
+    fun bestPlayInfoStream(
+        root: Any?,
+        maxBitrate: Int = Int.MAX_VALUE,
+    ): PlayableStream? {
         var bestBitrate = -1
         var best: PlayableStream? = null
+        var lowestBitrate = Int.MAX_VALUE
+        var lowest: PlayableStream? = null
         fun consider(entry: JSONObject) {
             val raw = str(entry, "MainPlayUrl", "main_play_url", "BackupPlayUrl", "backup_play_url")
                 ?: return
@@ -663,6 +741,13 @@ internal object SodaParsers {
             val encryption = str(entry, "EncryptionMethod", "encryption_method") ?: ""
             if (playAuth == null && encryption.isNotEmpty()) return
             val bitrate = (intValue(entry, "Bitrate", "bitrate") ?: 0L).toInt()
+            // Settings → 音质 caps the rung; when every stream is
+            // above the cap the lowest still plays (never fail).
+            if (bitrate in 1 until lowestBitrate) {
+                lowestBitrate = bitrate
+                lowest = PlayableStream(raw, playAuth)
+            }
+            if (bitrate > maxBitrate) return
             val current = best
             if (current != null) {
                 if (bitrate < bestBitrate) return
@@ -681,7 +766,7 @@ internal object SodaParsers {
             }
             false
         }
-        return best
+        return best ?: lowest
     }
 
     /**
@@ -691,9 +776,12 @@ internal object SodaParsers {
      * its key); then any real audio-file URL (never the GetPlayInfo API
      * URL itself).
      */
-    fun parsePlayableStream(data: ByteArray): PlayableStream? {
+    fun parsePlayableStream(
+        data: ByteArray,
+        maxBitrate: Int = Int.MAX_VALUE,
+    ): PlayableStream? {
         val root = parseRoot(data) ?: return null
-        bestPlayInfoStream(root)?.let { return it }
+        bestPlayInfoStream(root, maxBitrate)?.let { return it }
         val hasSpade = findString(root, listOf("spade_a", "PlayAuth", "play_auth")) != null
         if (!hasSpade) {
             findString(root, listOf("main_url", "mainUrl", "MainPlayUrl", "BackupPlayUrl"))

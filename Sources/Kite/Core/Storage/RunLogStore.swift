@@ -63,9 +63,35 @@ final class RunLogStore: ObservableObject {
         self.entries = Self.trimmed(Self.load(from: fileURL), capacity: self.capacity)
     }
 
+    static let maxMessageLength = 2000
+
+    /// Redacts credential-shaped values before storage:
+    /// cookie/token/key/password assignments, Bearer,
+    /// long hex/base64 blobs, URL query strings.
+    nonisolated static func redacted(_ message: String) -> String {
+        var text = message
+        let patterns: [(String, String)] = [
+            (#"(?i)(cookie|token|password|passwd|secret|authst|qm_keyst|qqmusic_key|p_skey|skey|sessionid|music_u|__csrf|vkey|access[_-]?token|refresh[_-]?token)\s*[:=]\s*[^\s;,\]]+"#,
+             "$1=***"),
+            (#"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#, "Bearer ***"),
+            (#"https?://[^\s'\"]+\?[^\s'\"]+"#, "URL?***"),
+            (#"\b[A-Fa-f0-9]{32,}\b"#, "***"),
+            (#"\b[A-Za-z0-9+/=_-]{48,}\b"#, "***"),
+        ]
+        for (pattern, replacement) in patterns {
+            text = text.replacingOccurrences(
+                of: pattern, with: replacement,
+                options: .regularExpression)
+        }
+        if text.count > maxMessageLength {
+            text = String(text.prefix(maxMessageLength)) + "…"
+        }
+        return text
+    }
+
     func log(_ message: String, level: Level = .info, category: String = "app",
              date: Date = Date()) {
-        entries.append(Entry(date: date, level: level, category: category, message: message))
+        entries.append(Entry(date: date, level: level, category: category, message: Self.redacted(message)))
         entries = Self.trimmed(entries, capacity: capacity)
         persist()
     }
@@ -92,7 +118,11 @@ final class RunLogStore: ObservableObject {
               let decoded = try? JSONDecoder().decode([Entry].self, from: data) else {
             return []
         }
-        return decoded
+        return decoded.map {
+            Entry(id: $0.id, date: $0.date, level: $0.level,
+                  category: $0.category,
+                  message: redacted($0.message))
+        }
     }
 
     private func persist() {

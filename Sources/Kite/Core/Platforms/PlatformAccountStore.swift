@@ -29,6 +29,12 @@ final class PlatformAccountStore: ObservableObject {
         qqCookie.flatMap(Self.parseUin)
     }
 
+    /// Serializes every read-modify-write of the account
+    /// slots: a background cookie refresh racing a delete
+    /// must not resurrect the deleted account, and two
+    /// logins must not lose each other's slot.
+    private nonisolated static let mutationLock = NSRecursiveLock()
+
     private nonisolated static let service = "im.missuo.Kite.platform-accounts"
     private nonisolated static let qqCookieAccount = "qqmusic-cookie"
     private nonisolated static let qishuiCookieAccount = "qishui-cookie"
@@ -93,9 +99,21 @@ final class PlatformAccountStore: ObservableObject {
         return []
     }
 
+    /// True when a slot list exists but does not decode:
+    /// it is quarantined read-only — saves refuse rather
+    /// than overwrite every saved account with the
+    /// recovered/empty view.
+    nonisolated static func accountsCorrupt(key: String) -> Bool {
+        guard let raw = keychainRead(account: key) else { return false }
+        guard let data = raw.data(using: .utf8) else { return true }
+        return (try? JSONDecoder().decode(
+            [SavedAccount].self, from: data)) == nil
+    }
+
     private nonisolated static func saveAccounts(
         _ accounts: [SavedAccount], key: String
     ) -> Bool {
+        if accountsCorrupt(key: key) { return false }
         guard let data = try? JSONEncoder().encode(accounts),
               let raw = String(data: data, encoding: .utf8)
         else { return false }
@@ -126,7 +144,8 @@ final class PlatformAccountStore: ObservableObject {
     /// Stable per-account id for 汽水 from uid_tt when present.
     nonisolated static func qishuiAccountID(_ cookie: String) -> String {
         let fields = cookieFields(cookie)
-        if let uid = fields["uid_tt"] ?? fields["uid_tt_ss"],
+        if let uid = fields["uid_tt"] ?? fields["uid_tt_ss"]
+                ?? fields["luna_open_id"] ?? fields["open_id"],
            !uid.isEmpty {
             return uid
         }
@@ -161,11 +180,40 @@ final class PlatformAccountStore: ObservableObject {
     private nonisolated static func activeAccount(
         _ accounts: [SavedAccount], platform: String
     ) -> SavedAccount? {
-        if let id = activeID(platform: platform),
-           let match = accounts.first(where: { $0.id == id }) {
-            return match
+        let candidate: SavedAccount?
+        if let id = activeID(platform: platform) {
+            // Stale active id: never silently become
+            // somebody else (accounts.first).
+            candidate = accounts.first(where: { $0.id == id })
+        } else {
+            // No recorded choice is only unambiguous with
+            // a single slot (legacy migration).
+            candidate = accounts.count == 1 ? accounts.first : nil
         }
-        return accounts.first
+        guard let candidate else { return nil }
+        // Stored cookie must belong to the slot id.
+        switch platform {
+        case "qqmusic":
+            guard parseUin(candidate.cookie) == candidate.id
+            else { return nil }
+        case "qishui":
+            let fields = cookieFields(candidate.cookie)
+            if fields["uid_tt"] != nil
+                || fields["uid_tt_ss"] != nil
+                || fields["luna_open_id"] != nil {
+                guard qishuiAccountID(candidate.cookie)
+                        == candidate.id else { return nil }
+            }
+        case "netease":
+            guard let data = candidate.cookie.data(using: .utf8),
+                  let cookies = try? JSONDecoder().decode(
+                      [String: String].self, from: data),
+                  cookies["MUSIC_U"]?.isEmpty == false
+            else { return nil }
+        default:
+            break
+        }
+        return candidate
     }
 
     nonisolated static var activeQQAccountID: String? {
@@ -181,6 +229,11 @@ final class PlatformAccountStore: ObservableObject {
         id: String, cookie: String, key: String,
         accounts: [SavedAccount], platform: String
     ) -> Bool {
+        mutationLock.lock(); defer { mutationLock.unlock() }
+        // Re-read under lock: caller's snapshot may predate
+        // another login/delete.
+        let accounts = loadAccounts(
+            key: key, legacyKey: "unused-legacy-\(key)") { $0 }
         var list = accounts
         if let index = list.firstIndex(where: { $0.id == id }) {
             list[index].cookie = cookie
@@ -200,7 +253,7 @@ final class PlatformAccountStore: ObservableObject {
         guard let slot = Self.qqAccounts().first(
             where: { $0.id == id }),
               Self.isPlausibleQQCookie(slot.cookie),
-              Self.parseUin(slot.cookie).map({ $0 == id }) ?? true
+              Self.parseUin(slot.cookie) == id
         else { return false }
         Self.setActiveID(id, platform: "qqmusic")
         syncPublished()
@@ -224,6 +277,8 @@ final class PlatformAccountStore: ObservableObject {
     /// a deletion that never persisted.
     @discardableResult
     func removeQQAccount(id: String) -> Bool {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
         var list = Self.qqAccounts()
         list.removeAll { $0.id == id }
         guard Self.saveAccounts(list, key: Self.qqAccountsAccount)
@@ -240,6 +295,8 @@ final class PlatformAccountStore: ObservableObject {
 
     @discardableResult
     func removeQishuiAccount(id: String) -> Bool {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
         var list = Self.qishuiAccounts()
         list.removeAll { $0.id == id }
         guard Self.saveAccounts(
@@ -296,6 +353,8 @@ final class PlatformAccountStore: ObservableObject {
 
     @discardableResult
     func removeNeteaseAccount(userID: Int) -> Bool {
+        Self.mutationLock.lock()
+        defer { Self.mutationLock.unlock() }
         var list = Self.neteaseAccounts()
         list.removeAll { $0.id == String(userID) }
         let saved = Self.saveAccounts(
@@ -333,8 +392,7 @@ final class PlatformAccountStore: ObservableObject {
     ) -> String? {
         guard let slot = qqAccounts().first(
             where: { $0.id == accountID }),
-              parseUin(slot.cookie).map({ $0 == accountID })
-                  ?? true
+              parseUin(slot.cookie) == accountID
         else { return nil }
         return slot.cookie
     }
@@ -404,9 +462,15 @@ final class PlatformAccountStore: ObservableObject {
 
     nonisolated static func parseUin(_ cookie: String) -> String? {
         guard var uin = cookieFields(cookie)["uin"] else { return nil }
+        uin = uin.trimmingCharacters(in: .whitespaces)
         if uin.hasPrefix("o") { uin.removeFirst() }
-        let digits = uin.filter(\.isNumber)
-        return digits.isEmpty ? nil : digits
+        // Strict: the whole value must be digits. Extracting
+        // digits from an encrypted/alphanumeric uin invents
+        // an identity that belongs to nobody.
+        guard !uin.isEmpty, uin.allSatisfy(\.isNumber),
+              uin.contains(where: { $0 != "0" }) else { return nil }
+        let trimmed = uin.drop(while: { $0 == "0" })
+        return String(trimmed)
     }
 
     nonisolated static func cookieFields(_ cookie: String) -> [String: String] {
@@ -472,6 +536,7 @@ final class PlatformAccountStore: ObservableObject {
         refreshed: [String: String],
         expectedAccountID: String? = nil
     ) {
+        mutationLock.lock(); defer { mutationLock.unlock() }
         // Target the slot the refresh was fetched for, even
         // if another account is active now; writing it
         // directly never flips the active id.
@@ -569,8 +634,27 @@ final class PlatformAccountStore: ObservableObject {
         host: String, domain: String
     ) -> Bool {
         var host = host.lowercased()
+            .trimmingCharacters(in: .whitespaces)
         if host.hasPrefix(".") { host.removeFirst() }
-        let domain = domain.lowercased()
+        var domain = domain.lowercased()
+            .trimmingCharacters(in: .whitespaces)
+        if domain.hasPrefix(".") { domain.removeFirst() }
+        if domain.hasSuffix(".") { domain.removeLast() }
+        // Reject public suffixes / malformed domains:
+        // Domain=com, Domain=.com.cn, ports, userinfo,
+        // empty labels must never scope a cookie.
+        let labels = domain.split(separator: ".",
+                                  omittingEmptySubsequences: false)
+        guard labels.count >= 2,
+              labels.allSatisfy({ !$0.isEmpty }),
+              !domain.contains(":"), !domain.contains("@"),
+              !domain.contains("/"), !domain.contains(" "),
+              !["com.cn", "net.cn", "org.cn", "gov.cn",
+                "co.jp", "co.uk", "com.hk", "com.tw",
+                "com.au", "co.kr"].contains(domain),
+              !host.isEmpty, !host.contains(":"),
+              !host.contains("@")
+        else { return false }
         return host == domain || host.hasSuffix("." + domain)
     }
 
@@ -686,12 +770,117 @@ private final class CredentialRedirectGuard: NSObject,
         var request = request
         let fromHost = response.url?.host?.lowercased()
         let toHost = request.url?.host?.lowercased()
-        if fromHost != toHost {
+        let downgrade = response.url?.scheme?.lowercased()
+                == "https"
+            && request.url?.scheme?.lowercased() != "https"
+        let portChange = (response.url?.port ?? 443)
+            != (request.url?.port ?? 443)
+        if fromHost != toHost || downgrade || portChange {
             for header in ["Cookie", "access-token",
                            "Authorization"] {
                 request.setValue(nil, forHTTPHeaderField: header)
             }
         }
         completionHandler(request)
+    }
+}
+
+/// Secondary credentials (vkey cache, report outboxes,
+/// session uid/sid, device ids) in Keychain, migrating
+/// any plaintext UserDefaults copy on first read and
+/// deleting the plaintext afterwards.
+enum SecureSecondaryStore {
+    private static let service = "im.missuo.Kite.secondary"
+
+    static func string(forKey key: String) -> String? {
+        if let value = read(account: key) { return value }
+        if let legacy = UserDefaults.standard.string(forKey: key),
+           !legacy.isEmpty {
+            if write(legacy, account: key) {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            return legacy
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func setString(_ value: String?, forKey key: String) -> Bool {
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let value, !value.isEmpty else {
+            delete(account: key)
+            return true
+        }
+        return write(value, account: key)
+    }
+
+    static func data(forKey key: String) -> Data? {
+        if let raw = read(account: key) {
+            return Data(base64Encoded: raw)
+        }
+        if let legacy = UserDefaults.standard.data(forKey: key) {
+            if write(legacy.base64EncodedString(), account: key) {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            return legacy
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func setData(_ value: Data?, forKey key: String) -> Bool {
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let value else {
+            delete(account: key)
+            return true
+        }
+        return write(value.base64EncodedString(), account: key)
+    }
+
+    private static func read(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(
+                query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func write(_ value: String,
+                              account: String) -> Bool {
+        let identity: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let update: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(
+            identity as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var query = identity
+        query[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        query[kSecValueData as String] = Data(value.utf8)
+        return SecItemAdd(query as CFDictionary, nil)
+            == errSecSuccess
+    }
+
+    private static func delete(account: String) {
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ] as CFDictionary)
     }
 }

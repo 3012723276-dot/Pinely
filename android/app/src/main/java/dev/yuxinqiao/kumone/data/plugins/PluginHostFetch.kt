@@ -12,10 +12,12 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -25,13 +27,21 @@ import org.json.JSONObject
  * - HTTPS only (initial URL and every redirect hop; plain `http://`
  *   endpoints embedded in some lx scripts are upgraded to https
  *   before anything is sent, same as iOS).
- * - `Cookie` / `Authorization` request headers are stripped, and no cookie
- *   jar is kept: scripts can never see or send account credentials.
- * - 10 s timeouts, 2 MB response cap, bounded request body/headers,
- *   a global concurrency cap (a script's Promise.all fan-out used to
- *   open unbounded sockets), and no literal private/loopback hosts
- *   (a script must not probe the LAN / cloud metadata address).
- * - No file, keychain, or account objects exist on the JS side at all.
+ * - Credential-shaped request headers are stripped (cookie /
+ *   authorization family, see [isCredentialHeader]), sensitive
+ *   custom headers are dropped when a redirect crosses hosts, and
+ *   `Set-Cookie` & friends never reach the script: scripts can
+ *   never see or send account credentials. A script's own API
+ *   token header (e.g. 星海 `X-Token`) is not credential-shaped in
+ *   that sense and still passes on the original host.
+ * - Script-requested timeout honoured within 1-30 s as the OUTER
+ *   bound too (the old fixed 10 s outer timeout contradicted a
+ *   30 s script timeout and abandoned the blocking socket);
+ *   cancellation disconnects the live connection so the semaphore
+ *   slot and socket are actually released.
+ * - 2 MB response cap, bounded request body/headers, a global
+ *   concurrency cap, and no literal private/loopback hosts in any
+ *   spelling (see [PrivateHostGuard]).
  *
  * Everything crosses the JS boundary as JSON strings, so the QuickJS
  * binding only ever maps `String` values.
@@ -46,6 +56,149 @@ internal fun upgradeHttpUrl(raw: String): String {
     val port = if (url.port == 80) -1 else url.port
     return runCatching { URL("https", url.host, port, url.file).toString() }
         .getOrDefault("https://" + trimmed.substring("http://".length))
+}
+
+/**
+ * Literal private / loopback / link-local / reserved host detection
+ * for every spelling a URL parser (or the OS resolver behind
+ * ExoPlayer) accepts: dotted decimal, short forms (`127.1`),
+ * single-number (`2130706433`), hex (`0x7f000001`), octal
+ * (`0177.0.0.1`), IPv6 (`::1`, `fe80::…`, `fc00::/7`) and
+ * IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:7f00:1`).
+ * Hostnames that merely resolve private (DNS rebinding) are not
+ * caught: HttpURLConnection re-resolves, so a check-then-connect
+ * guard would be TOCTOU theatre; literal targets (metadata IP,
+ * router/LAN addresses, localhost names) are blocked.
+ */
+internal object PrivateHostGuard {
+
+    fun isPrivateUrl(raw: String): Boolean {
+        val url = runCatching { URL(raw.trim()) }.getOrNull() ?: return true
+        val host = url.host
+        if (host.isNullOrEmpty()) return true
+        return isPrivateHost(host)
+    }
+
+    fun isPrivateHost(host: String): Boolean {
+        var lower = host.lowercase().trim().trim('[', ']')
+        if (lower.endsWith(".")) lower = lower.dropLast(1)
+        // Zone id (fe80::1%25en0 / fe80::1%en0).
+        lower = lower.substringBefore("%25").substringBefore('%')
+        if (lower.isEmpty()) return true
+        if (lower == "localhost" || lower.endsWith(".localhost") ||
+            lower.endsWith(".local") || lower.endsWith(".internal") ||
+            lower.endsWith(".home.arpa") || lower == "broadcasthost"
+        ) {
+            return true
+        }
+        if (':' in lower) return isPrivateIpv6(lower)
+        val ipv4 = parseIpv4Literal(lower)
+        if (ipv4 != null) return isPrivateIpv4(ipv4)
+        // A numeric-looking host that failed to parse (overflow,
+        // bad octal) is not a hostname we trust either.
+        if (lower.all { it.isDigit() || it == '.' } ||
+            lower.startsWith("0x")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /** inet_aton semantics: 1-4 parts, each decimal / octal
+     *  (leading 0) / hex (0x); the last part fills the remaining
+     *  bytes. Null when [host] is not an IPv4 literal at all. */
+    private fun parseIpv4Literal(host: String): Long? {
+        val parts = host.split('.')
+        if (parts.size > 4 || parts.any { it.isEmpty() }) return null
+        val values = LongArray(parts.size)
+        for ((index, part) in parts.withIndex()) {
+            values[index] = when {
+                part.startsWith("0x") -> part.drop(2).toLongOrNull(16)
+                part.length > 1 && part.startsWith("0") ->
+                    part.toLongOrNull(8)
+                part.all { it.isDigit() } -> part.toLongOrNull()
+                else -> null
+            } ?: return null
+            if (values[index] < 0) return null
+        }
+        val lastBits = 32 - 8 * (parts.size - 1)
+        for (i in 0 until parts.size - 1) {
+            if (values[i] > 255) return null
+        }
+        if (values.last() >= (1L shl lastBits)) return null
+        var address = values.last()
+        for (i in 0 until parts.size - 1) {
+            address = address or (values[i] shl (24 - 8 * i))
+        }
+        return address
+    }
+
+    private fun isPrivateIpv4(address: Long): Boolean {
+        val a = (address shr 24) and 0xff
+        val b = (address shr 16) and 0xff
+        return when (a) {
+            0L, 10L, 127L -> true
+            100L -> b in 64..127
+            169L -> b == 254L
+            172L -> b in 16..31
+            192L -> b == 168L || b == 0L || b == 2L || b == 88L
+            198L -> b in 18..19 || b == 51L
+            203L -> b == 0L
+            else -> a >= 224L
+        }
+    }
+
+    private fun isPrivateIpv6(host: String): Boolean {
+        // IPv4-mapped / compatible tail: ::ffff:127.0.0.1
+        val tail = host.substringAfterLast(':')
+        if ('.' in tail) {
+            val ipv4 = parseIpv4Literal(tail) ?: return true
+            val prefix = host.dropLast(tail.length + 1)
+            if (prefix == "::ffff" || prefix == "::" ||
+                prefix == "0:0:0:0:0:ffff" || prefix == "0:0:0:0:0:0"
+            ) {
+                return isPrivateIpv4(ipv4)
+            }
+            return true
+        }
+        val groups = expandIpv6(host) ?: return true
+        if (groups.all { it == 0 }) return true
+        if (groups.dropLast(1).all { it == 0 } && groups.last() == 1) {
+            return true
+        }
+        // ::ffff:7f00:1 mapped form.
+        if (groups[0] == 0 && groups[1] == 0 && groups[2] == 0 &&
+            groups[3] == 0 && groups[4] == 0 && groups[5] == 0xffff
+        ) {
+            val ipv4 = (groups[6].toLong() shl 16) or groups[7].toLong()
+            return isPrivateIpv4(ipv4)
+        }
+        val first = groups[0]
+        return first in 0xfe80..0xfebf || // link-local fe80::/10
+            first in 0xfc00..0xfdff || // unique-local fc00::/7
+            first in 0xff00..0xffff || // multicast
+            first == 0x2001 && groups[1] == 0x0db8 // documentation
+    }
+
+    private fun expandIpv6(host: String): IntArray? {
+        val halves = host.split("::")
+        if (halves.size > 2) return null
+        fun parseSide(side: String): List<Int>? {
+            if (side.isEmpty()) return emptyList()
+            return side.split(':').map { part ->
+                if (part.isEmpty() || part.length > 4) return null
+                part.toIntOrNull(16) ?: return null
+            }
+        }
+        val left = parseSide(halves[0]) ?: return null
+        if (halves.size == 1) {
+            return if (left.size == 8) left.toIntArray() else null
+        }
+        val right = parseSide(halves[1]) ?: return null
+        if (left.size + right.size > 7) return null
+        val zeros = List(8 - left.size - right.size) { 0 }
+        return (left + zeros + right).toIntArray()
+    }
 }
 
 internal object PluginHostFetch {
@@ -66,21 +219,88 @@ internal object PluginHostFetch {
     private val allowedMethods =
         setOf("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS")
 
-    /** Early-delivery cap for a Range probe, from the requested
-     *  `bytes=start-end` length clamped to [32 KB, 256 KB]; null when
-     *  the request carries no Range header. */
-    private fun rangeCapBytes(headers: JSONObject?): Int? {
-        if (headers == null) return null
-        val keys = headers.keys()
-        var range: String? = null
-        while (keys.hasNext()) {
-            val key = keys.next()
-            if (key.equals("Range", ignoreCase = true)) {
-                range = headers.optString(key)
-                break
+    /** Headers that carry account credentials and must never leave
+     *  through a script fetch, in any spelling. Deliberately NOT
+     *  bare `token`/`x-token`: bundled sources authenticate to
+     *  their own backend with one, and the script already knows
+     *  that value; what must not leak is the user's platform
+     *  session (cookie/authorization family). */
+    private fun isCredentialHeader(lowerName: String): Boolean =
+        lowerName in setOf(
+            "cookie", "cookie2", "set-cookie", "set-cookie2",
+            "authorization", "proxy-authorization",
+            "www-authenticate", "proxy-authenticate",
+            "x-cookie", "x-authorization", "x-auth-token",
+            "x-session-token", "x-session-id", "x-csrf-token",
+            "x-xsrf-token", "csrf-token", "xsrf-token",
+        ) || lowerName.endsWith("-cookie") ||
+            lowerName.endsWith("-authorization")
+
+    /** Custom headers dropped when a redirect crosses hosts: the
+     *  script aimed them at the first host, a redirect must not
+     *  spray its tokens/referer at a third party. */
+    private fun isSensitiveHeader(lowerName: String): Boolean =
+        isCredentialHeader(lowerName) ||
+            lowerName.contains("token") ||
+            lowerName.contains("api-key") ||
+            lowerName.contains("apikey") ||
+            lowerName.contains("secret") ||
+            lowerName.contains("password") ||
+            lowerName.contains("credential") ||
+            lowerName.contains("signature") ||
+            lowerName in setOf("referer", "origin", "x-requested-with")
+
+    /** Response headers never handed to a script. */
+    private fun isSensitiveResponseHeader(lowerName: String): Boolean =
+        lowerName in setOf(
+            "set-cookie", "set-cookie2",
+            "www-authenticate", "proxy-authenticate",
+        )
+
+    /** Normalises headers from the shapes scripts actually pass:
+     *  a JSON object, an array of [name, value] pairs, or an array
+     *  of {name/key, value} objects (fetch Headers serialisations).
+     *  The array forms used to be silently dropped whole. */
+    private fun headerPairs(options: JSONObject): List<Pair<String, String>> {
+        val pairs = mutableListOf<Pair<String, String>>()
+        options.optJSONObject("headers")?.let { headers ->
+            val keys = headers.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = headers.opt(key)
+                if (value is JSONArray) {
+                    for (i in 0 until value.length()) {
+                        pairs += key to value.optString(i)
+                    }
+                } else {
+                    pairs += key to headers.optString(key)
+                }
             }
         }
-        if (range.isNullOrEmpty()) return null
+        options.optJSONArray("headers")?.let { array ->
+            for (i in 0 until array.length()) {
+                when (val item = array.opt(i)) {
+                    is JSONArray -> if (item.length() >= 2) {
+                        pairs += item.optString(0) to item.optString(1)
+                    }
+                    is JSONObject -> {
+                        val name = item.optString("name")
+                            .ifEmpty { item.optString("key") }
+                        if (name.isNotEmpty()) {
+                            pairs += name to item.optString("value")
+                        }
+                    }
+                }
+            }
+        }
+        return pairs
+    }
+
+    private fun rangeCapBytes(pairs: List<Pair<String, String>>): Int? {
+        val range = pairs.firstOrNull {
+            it.first.equals("Range", ignoreCase = true)
+        }?.second ?: return null
+        if (range.isEmpty()) return null
         val match = Regex("""bytes=(\d+)-(\d*)""").find(range)
             ?: return RANGE_EARLY_BYTES
         val start = match.groupValues[1].toLongOrNull() ?: 0L
@@ -95,15 +315,20 @@ internal object PluginHostFetch {
         ).toInt()
     }
 
+    /** Requested timeout (lx `timeout`, ms or seconds), clamped. */
+    private fun requestedTimeoutMs(options: JSONObject): Int {
+        val requested = options.optDouble("timeout", Double.NaN)
+        if (requested.isNaN()) return FETCH_TIMEOUT_MS
+        val ms = if (requested > 100) requested else requested * 1000
+        return ms.toInt().coerceIn(1_000, 30_000)
+    }
+
     /**
-     * Runs one host fetch. [optionsJson] is the lx/kite options object
-     * (`{method, headers, body, form}`) serialised by the JS prelude.
-     *
-     * Returns a JSON string: `{statusCode, headers, body}` on success
-     * (body is the raw text; the prelude JSON-parses it for lx callers,
-     * matching iOS), or `{error: "…"}` on failure. Never throws except on
-     * coroutine cancellation, so the JS side does not depend on how the
-     * binding maps Kotlin exceptions to promise rejections.
+     * Runs one host fetch. Returns a JSON string
+     * `{statusCode, headers, body, bodyBase64}` or `{error: "…"}`.
+     * `bodyBase64` carries binary responses the UTF-8 `body` would
+     * mangle. Never throws except on coroutine cancellation;
+     * cancelling disconnects the live socket.
      */
     suspend fun fetch(urlString: String, optionsJson: String): String {
         if (urlString.length > MAX_URL_CHARS ||
@@ -111,90 +336,116 @@ internal object PluginHostFetch {
         ) {
             return errorJson("fetch request too large")
         }
+        val options = runCatching { JSONObject(optionsJson) }
+            .getOrDefault(JSONObject())
+        val timeoutMs = requestedTimeoutMs(options)
+        val activeConnection =
+            java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
         return try {
-            // Bounded fan-out: queue for a slot, but not forever —
-            // a script flooding fetches gets an error it can handle
-            // instead of pinning threads/sockets without limit.
-            val result = withTimeoutOrNull(FETCH_TIMEOUT_MS.toLong()) {
+            // Outer bound = script timeout + semaphore queue time.
+            // The old fixed 10 s outer timeout fired while a 30 s
+            // script fetch was legitimately still running, and the
+            // abandoned blocking read kept its socket/semaphore.
+            val result = withTimeoutOrNull(timeoutMs + 5_000L) {
                 fetchSemaphore.withPermit {
-                    withContext(Dispatchers.IO) {
-                        fetchBlocking(urlString, optionsJson)
+                    coroutineScope {
+                        val work = async(Dispatchers.IO) {
+                            fetchBlocking(
+                                urlString, options, timeoutMs,
+                                activeConnection,
+                            )
+                        }
+                        work.invokeOnCompletion { cause ->
+                            if (cause is CancellationException) {
+                                runCatching {
+                                    activeConnection.get()?.disconnect()
+                                }
+                            }
+                        }
+                        work.await()
                     }
                 }
             }
-            result ?: errorJson("fetch concurrency limit")
+            if (result == null) {
+                runCatching { activeConnection.get()?.disconnect() }
+                errorJson("fetch timed out")
+            } else {
+                result
+            }
         } catch (e: CancellationException) {
+            runCatching { activeConnection.get()?.disconnect() }
             throw e
         } catch (e: Exception) {
             errorJson(e.message ?: "fetch failed")
         }
     }
 
-    private fun fetchBlocking(urlString: String, optionsJson: String): String {
+    private fun fetchBlocking(
+        urlString: String,
+        options: JSONObject,
+        fetchTimeoutMs: Int,
+        activeConnection: java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>,
+    ): String {
         var url = parseUpgradedHttpsUrl(urlString)
             ?: return errorJson("Only http/https URLs are allowed")
-        val options = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
-        // lx scripts pass `timeout` (ms) per request; honour it
-        // within sane bounds instead of always cutting at 10 s.
-        val requestedTimeout = options.optDouble("timeout", Double.NaN)
-        val fetchTimeoutMs = if (requestedTimeout.isNaN()) {
-            FETCH_TIMEOUT_MS
-        } else {
-            val ms = if (requestedTimeout > 100) requestedTimeout
-            else requestedTimeout * 1000
-            ms.toInt().coerceIn(1_000, 30_000)
-        }
         val method = options.optString("method").uppercase().ifEmpty { "GET" }
         if (method !in allowedMethods) return errorJson("method not allowed")
-        val headers = options.optJSONObject("headers")
-        val bodyText: String? = when {
-            options.has("body") && !options.isNull("body") -> options.optString("body")
-            options.optJSONObject("form") != null -> formEncoded(options.optJSONObject("form")!!)
+        val pairs = headerPairs(options)
+        if (pairs.size > MAX_HEADERS) return errorJson("too many headers")
+        for ((key, value) in pairs) {
+            if (value.length > MAX_HEADER_VALUE_CHARS ||
+                value.any { it == '\r' || it == '\n' } ||
+                key.any { it == '\r' || it == '\n' || it == ':' }
+            ) {
+                return errorJson("invalid header")
+            }
+        }
+        // Body: string, form object, or a byte array (binary POSTs
+        // used to be stringified into "[1,2,3]" garbage).
+        val bodyBytes: ByteArray? = when {
+            options.has("body") && !options.isNull("body") -> {
+                when (val body = options.opt("body")) {
+                    is JSONArray -> ByteArray(body.length()) { i ->
+                        (body.optInt(i) and 0xff).toByte()
+                    }
+                    is JSONObject -> body.toString()
+                        .toByteArray(Charsets.UTF_8)
+                    else -> options.optString("body")
+                        .toByteArray(Charsets.UTF_8)
+                }
+            }
+            options.optJSONObject("form") != null ->
+                formEncoded(options.optJSONObject("form")!!)
+                    .toByteArray(Charsets.UTF_8)
             else -> null
         }
+        if (bodyBytes != null && bodyBytes.size > MAX_REQUEST_BODY_BYTES) {
+            return errorJson("fetch request body too large")
+        }
 
-        // Total deadline across redirect hops (iOS v0.1.9 fetch
-        // speedup): each hop only gets the time still left.
         val deadlineMs = System.currentTimeMillis() + fetchTimeoutMs
         var redirectCount = 0
         var reuseConnection = false
+        var crossHost = false
         while (true) {
             val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
             if (remainingMs <= 0) return errorJson("fetch timed out")
             val connection = (url.openConnection() as HttpURLConnection).apply {
-                // Cap the connect phase: a hung DNS/TCP/TLS handshake
-                // used to eat the script's whole request budget
-                // (9 s for Dialen) before failing over to its next
-                // line. 4 s is generous for a connect; the read phase
-                // keeps the remaining total deadline.
                 connectTimeout = minOf(remainingMs, CONNECT_TIMEOUT_MS)
                 readTimeout = remainingMs
                 instanceFollowRedirects = false
                 requestMethod = if (redirectCount == 0) method else "GET"
                 useCaches = false
             }
+            activeConnection.set(connection)
             try {
-                if (headers != null) {
-                    if (headers.length() > MAX_HEADERS) {
-                        return errorJson("too many headers")
-                    }
-                    val keys = headers.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val lower = key.lowercase()
-                        // Never forward credential-shaped headers from a script.
-                        if (lower == "cookie" || lower == "authorization") continue
-                        val value = headers.optString(key)
-                        if (value.length > MAX_HEADER_VALUE_CHARS ||
-                            value.any { it == '\r' || it == '\n' } ||
-                            key.any { it == '\r' || it == '\n' || it == ':' }
-                        ) {
-                            return errorJson("invalid header")
-                        }
-                        connection.setRequestProperty(key, value)
-                    }
+                for ((key, value) in pairs) {
+                    val lower = key.lowercase()
+                    if (isCredentialHeader(lower)) continue
+                    if (crossHost && isSensitiveHeader(lower)) continue
+                    connection.setRequestProperty(key, value)
                 }
-                if (bodyText != null && redirectCount == 0 &&
+                if (bodyBytes != null && redirectCount == 0 &&
                     method != "GET" && method != "HEAD"
                 ) {
                     if (options.optJSONObject("form") != null &&
@@ -204,48 +455,39 @@ internal object PluginHostFetch {
                             "Content-Type", "application/x-www-form-urlencoded",
                         )
                     }
-                    val bytes = bodyText.toByteArray(Charsets.UTF_8)
-                    if (bytes.size > MAX_REQUEST_BODY_BYTES) {
-                        return errorJson("fetch request body too large")
-                    }
                     connection.doOutput = true
-                    connection.setFixedLengthStreamingMode(bytes.size)
-                    connection.outputStream.use { it.write(bytes) }
+                    connection.setFixedLengthStreamingMode(bodyBytes.size)
+                    connection.outputStream.use { it.write(bodyBytes) }
                 }
 
                 val status = connection.responseCode
                 if (status in 300..399) {
                     val location = connection.getHeaderField("Location")
-                    if (location.isNullOrEmpty() || redirectCount >= MAX_REDIRECTS) {
+                    if (location.isNullOrEmpty() ||
+                        redirectCount >= MAX_REDIRECTS
+                    ) {
                         return errorJson("Too many redirects")
                     }
-                    // Redirect hops are upgraded back to https, like
-                    // the iOS fetch delegate does, so a chain cannot
-                    // bounce down to plain http mid-flight.
-                    url = parseUpgradedHttpsUrl(URL(url, location).toString())
-                        ?: return errorJson("Only http/https URLs are allowed")
+                    val next = parseUpgradedHttpsUrl(
+                        URL(url, location).toString(),
+                    ) ?: return errorJson("Only http/https URLs are allowed")
+                    if (!next.host.equals(url.host, ignoreCase = true)) {
+                        crossHost = true
+                    }
+                    url = next
                     redirectCount++
                     continue
                 }
 
-                // HEAD (Dialen's link verify) has no body; reading
-                // inputStream anyway risks an IOException on some
-                // servers and a pointless extra wait.
                 val isHead = redirectCount == 0 && method == "HEAD"
                 val stream = when {
                     isHead -> null
                     status >= 400 -> connection.errorStream
                     else -> connection.inputStream
                 }
-                // Streaming cap (iOS v0.1.9): truncate at 2 MB and
-                // deliver what arrived instead of failing. A Range
-                // probe only needs status/headers (Dialen asks
-                // bytes=0-0): cap by the requested range length,
-                // clamped, instead of always pulling 256 KB of audio
-                // through a possibly slow CDN per verify.
-                val rangeCapBytes = rangeCapBytes(headers)
+                val rangeCapBytes = rangeCapBytes(pairs)
                 var fullyRead = isHead
-                val bodyBytes = stream?.use { input ->
+                val responseBytes = stream?.use { input ->
                     val buffer = ByteArrayOutputStream()
                     val chunk = ByteArray(16 * 1024)
                     while (true) {
@@ -267,18 +509,13 @@ internal object PluginHostFetch {
                     }
                     buffer.toByteArray()
                 } ?: ByteArray(0)
-                // Keep-alive: disconnect() after a fully-read body
-                // throws away the pooled connection, so every small
-                // request in a fallback chain paid a fresh TLS
-                // handshake (the exact thing iOS's shared session
-                // fixed). Only cut the connection when we stopped
-                // early; the finally below honours this flag.
                 if (fullyRead) reuseConnection = true
 
                 val responseHeaders = JSONObject()
                 var headerCount = 0
                 for ((key, values) in connection.headerFields) {
                     if (key == null || headerCount >= MAX_HEADERS) continue
+                    if (isSensitiveResponseHeader(key.lowercase())) continue
                     headerCount++
                     responseHeaders.put(
                         key,
@@ -289,9 +526,16 @@ internal object PluginHostFetch {
                 return JSONObject()
                     .put("statusCode", status)
                     .put("headers", responseHeaders)
-                    .put("body", String(bodyBytes, Charsets.UTF_8))
+                    .put("body", String(responseBytes, Charsets.UTF_8))
+                    .put(
+                        "bodyBase64",
+                        android.util.Base64.encodeToString(
+                            responseBytes, android.util.Base64.NO_WRAP,
+                        ),
+                    )
                     .toString()
             } finally {
+                activeConnection.compareAndSet(connection, null)
                 if (!reuseConnection) connection.disconnect()
                 reuseConnection = false
             }
@@ -299,57 +543,22 @@ internal object PluginHostFetch {
     }
 
     /**
-     * Plain-http URLs (plugin fetch targets, redirect hops) are
-     * upgraded to https instead of refused: lx scripts routinely
-     * embed `http://` endpoints whose hosts serve the same path
-     * over TLS. Any other scheme is rejected.
+     * Plain-http URLs are upgraded to https instead of refused.
+     * Any other scheme, a missing host, or a literal private host
+     * (any spelling, see [PrivateHostGuard]) is rejected — for the
+     * initial URL and every redirect hop alike.
      */
     private fun parseUpgradedHttpsUrl(raw: String): URL? {
         val url = runCatching { URL(raw.trim()) }.getOrNull() ?: return null
         if (url.host.isNullOrEmpty()) return null
-        if (isPrivateHost(url.host)) return null
+        if (PrivateHostGuard.isPrivateHost(url.host)) return null
         return when {
             url.protocol.equals("https", ignoreCase = true) -> url
             url.protocol.equals("http", ignoreCase = true) -> runCatching {
-                // An explicit :80 would point TLS at the plain-http port.
-                // `file` is path+query verbatim, so percent-encoding
-                // survives the scheme swap untouched.
                 val port = if (url.port == 80) -1 else url.port
                 URL("https", url.host, port, url.file)
             }.getOrNull()
             else -> null
-        }
-    }
-
-    /** Literal loopback/private/link-local hosts and local names.
-     *  Hostnames that merely resolve private (DNS rebinding) are not
-     *  caught here — HttpURLConnection re-resolves, so a check-then-
-     *  connect guard would be TOCTOU theatre; literal targets (the
-     *  metadata IP, router/LAN addresses, localhost) are blocked. */
-    private fun isPrivateHost(host: String): Boolean {
-        val lower = host.lowercase().trim('[', ']')
-        if (lower == "localhost" || lower.endsWith(".localhost") ||
-            lower.endsWith(".local") || lower.endsWith(".internal")
-        ) {
-            return true
-        }
-        if (lower == "::1" || lower.startsWith("fe80:") ||
-            lower.startsWith("fc") && lower.contains(':') ||
-            lower.startsWith("fd") && lower.contains(':')
-        ) {
-            return true
-        }
-        val parts = lower.split('.')
-        if (parts.size != 4) return false
-        val octets = parts.map { it.toIntOrNull() ?: return false }
-        if (octets.any { it !in 0..255 }) return true
-        return when (octets[0]) {
-            0, 10, 127 -> true
-            172 -> octets[1] in 16..31
-            192 -> octets[1] == 168
-            169 -> octets[1] == 254
-            100 -> octets[1] in 64..127
-            else -> false
         }
     }
 

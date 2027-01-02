@@ -75,6 +75,7 @@ import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.userFacingMessage
 import dev.yuxinqiao.kumone.data.plugins.PluginManager
+import dev.yuxinqiao.kumone.data.soda.SodaAudioDecryptor
 import dev.yuxinqiao.kumone.ui.I18n
 import dev.yuxinqiao.kumone.ui.PinelyBackHandler
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
@@ -315,6 +316,13 @@ private fun PercentSliderRow(
 ) {
     var editing by remember { mutableStateOf(false) }
     var editText by remember { mutableStateOf("") }
+    // NaN/无穷（存档污染、手动编辑）不能进 Slider/显示：UI 侧钳到
+    // 范围内，NaN 按下限。背景色强度与雪花四滑杆共用这一道。
+    val safeValue = if (value.isFinite()) {
+        value.coerceIn(minPercent / 100f, maxPercent / 100f)
+    } else {
+        minPercent / 100f
+    }
     Column(
         modifier = Modifier.padding(
             start = 14.dp, end = 14.dp, top = 6.dp, bottom = 9.dp,
@@ -327,7 +335,7 @@ private fun PercentSliderRow(
                 .combinedClickable(
                     onClick = {},
                     onLongClick = {
-                        editText = "${Math.round(value * 100)}"
+                        editText = "${Math.round(safeValue * 100)}"
                         editing = true
                     },
                 ),
@@ -340,14 +348,20 @@ private fun PercentSliderRow(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "${Math.round(value * 100)}%",
+                text = "${Math.round(safeValue * 100)}%",
                 fontSize = 12.5.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Slider(
-            value = value,
-            onValueChange = { onValueChange(it) },
+            value = safeValue,
+            onValueChange = {
+                if (it.isFinite()) {
+                    onValueChange(
+                        it.coerceIn(minPercent / 100f, maxPercent / 100f),
+                    )
+                }
+            },
             valueRange = (minPercent / 100f)..(maxPercent / 100f),
             // 1% steps (iOS step 0.01): 149 ticks for 50%–200%,
             // 99 for 50%–150%.
@@ -401,7 +415,9 @@ private fun PercentSliderRow(
                         val percent = editText.trim()
                             .replace("%", "")
                             .toDoubleOrNull()
-                        if (percent != null) {
+                        // "NaN" 能被 toDoubleOrNull 解析，coerceIn(NaN)
+                        // 还是 NaN，必须先挡有限性。
+                        if (percent != null && percent.isFinite()) {
                             val clamped = percent.coerceIn(
                                 minPercent.toDouble(),
                                 maxPercent.toDouble(),
@@ -460,21 +476,29 @@ private fun SettingsMainPage(
                         dir,
                         "background-${System.currentTimeMillis()}.img",
                     )
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { output -> input.copyTo(output) }
-                    } ?: error("unreadable")
+                    // 大小上限：无限复制能把存储塞爆；超 20MB 直接拒。
+                    val copied = context.contentResolver.openInputStream(uri)
+                        ?.use { input ->
+                            input.readBytesLimited(20 * 1024 * 1024)
+                        } ?: error("unreadable")
+                    target.writeBytes(copied)
                     // Validate it decodes before keeping it.
                     val bounds = BitmapFactory.Options().apply {
                         inJustDecodeBounds = true
                     }
                     BitmapFactory.decodeFile(target.absolutePath, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                        bounds.outWidth > 12_000 || bounds.outHeight > 12_000
+                    ) {
                         target.delete()
                         error("undecodable")
                     }
-                    // Drop the previous copy so replaced images do not pile up.
-                    settings.customBackgroundPath?.let { old ->
-                        if (old != target.absolutePath) File(old).delete()
+                    // Drop every previous copy in the dir (not just the
+                    // recorded path) so replaced images never pile up.
+                    dir.listFiles()?.forEach { sibling ->
+                        if (sibling.absolutePath != target.absolutePath) {
+                            sibling.deleteRecursively()
+                        }
                     }
                     target.absolutePath
                 }.getOrNull()
@@ -1094,9 +1118,10 @@ private fun directorySize(file: File): Long {
 /**
  * Real on-disk accounting. Android layout today: downloads in
  * filesDir/downloads, plugin scripts in filesDir/Plugins, decrypted soda
- * audio in cacheDir/PinelySodaDecrypted (歌曲缓存); the rest of cacheDir
- * counts as 图片缓存 (covers are memory-cached only for now, so this is
- * whatever else the system cache holds). 应用数据 is the remainder of
+ * audio in cacheDir/PinelySodaDecrypted (歌曲缓存); 图片缓存 is only
+ * cacheDir/covers (the disk cover cache) — updates/support/shared
+ * dirs in cacheDir are not image cache and must survive clearing it.
+ * 应用数据 is the remainder of
  * filesDir. Clearing deletes the real files.
  */
 private fun computeStorage(context: Context): StorageSnapshot {
@@ -1109,7 +1134,7 @@ private fun computeStorage(context: Context): StorageSnapshot {
     val plugins = directorySize(pluginsDir)
     val musicCache = directorySize(musicCacheDir)
     val cacheTotal = directorySize(cacheDir)
-    val imageCache = (cacheTotal - musicCache).coerceAtLeast(0L)
+    val imageCache = directorySize(File(cacheDir, "covers"))
     val filesTotal = directorySize(filesDir)
     val appData = (filesTotal - downloads - plugins).coerceAtLeast(0L)
     val stat = runCatching { StatFs(filesDir.absolutePath) }.getOrNull()
@@ -1158,16 +1183,23 @@ private fun StorageSpacePage(settings: AppSettings, onBack: () -> Unit) {
         reload()
     }
 
-    fun clear(target: File, exclude: File? = null) {
+    fun clear(target: File, skipProtected: Boolean = false) {
         if (clearing) return
         clearing = true
         scope.launch {
             withContext(Dispatchers.IO) {
-                target.listFiles()?.forEach { child ->
-                    if (exclude == null || child.absolutePath != exclude.absolutePath) {
-                        child.deleteRecursively()
+                fun deleteTree(file: File) {
+                    if (file.isDirectory) {
+                        file.listFiles()?.forEach { deleteTree(it) }
+                        file.delete() // only succeeds once empty
+                    } else if (!skipProtected ||
+                        !SodaAudioDecryptor.isProtected(file)
+                    ) {
+                        // 正在播放的解密缓存文件不能删，删了播到一半断。
+                        file.delete()
                     }
                 }
+                target.listFiles()?.forEach { deleteTree(it) }
             }
             reload()
             clearing = false
@@ -1293,10 +1325,9 @@ private fun StorageSpacePage(settings: AppSettings, onBack: () -> Unit) {
                     showDivider = false,
                     onClick = if ((snapshot?.imageCache ?: 0L) > 0 && !clearing) {
                         {
-                            clear(
-                                context.cacheDir,
-                                exclude = File(context.cacheDir, "PinelySodaDecrypted"),
-                            )
+                            // 只清图片缓存目录；整个 cacheDir 里还有
+                            // updates 更新包等，清图片不能连带删掉。
+                            clear(File(context.cacheDir, "covers"))
                         }
                     } else {
                         null
@@ -1360,7 +1391,12 @@ private fun StorageSpacePage(settings: AppSettings, onBack: () -> Unit) {
                     showChevron = false,
                     showDivider = false,
                     onClick = if ((snapshot?.musicCache ?: 0L) > 0 && !clearing) {
-                        { clear(File(context.cacheDir, "PinelySodaDecrypted")) }
+                        {
+                            clear(
+                                File(context.cacheDir, "PinelySodaDecrypted"),
+                                skipProtected = true,
+                            )
+                        }
                     } else {
                         null
                     },
@@ -2191,8 +2227,10 @@ private fun BugReportPage(
             }) + "）"
         return listOf(
             header,
+            // 手动粘贴的日志同样脱敏：用户可能粘进带 Cookie/token
+            // 的原文，不能因为是手粘的就绕过 RunLog.redact。
             logText.trim().takeIf { it.isNotEmpty() }
-                ?.let { "手动粘贴的日志：\n$it" } ?: "",
+                ?.let { "手动粘贴的日志：\n${RunLog.redact(it)}" } ?: "",
             shown.joinToString("\n") { it.exportLine() },
         ).filter { it.isNotBlank() }.joinToString("\n\n")
     }
@@ -2413,7 +2451,7 @@ private fun BugReportPage(
                         val submittedLog = if (attachRunLog) {
                             buildAttachedLog(tailOnly = false)
                         } else {
-                            logText.trim()
+                            RunLog.redact(logText.trim())
                         }
                         val files = attachments
                         scope.launch {
@@ -2521,8 +2559,13 @@ private fun BugReportPage(
                             scope.launch {
                                 val uri = withContext(Dispatchers.IO) {
                                     runCatching {
+                                        // FileProvider 只开放
+                                        // cache/shared-logs/。
+                                        val dir = File(
+                                            context.cacheDir, "shared-logs",
+                                        ).apply { mkdirs() }
                                         val file = File(
-                                            context.cacheDir,
+                                            dir,
                                             "pinely-log-" +
                                                 "${System.currentTimeMillis()}.log",
                                         )

@@ -63,15 +63,17 @@ final class LoginSync {
         let (newFile, newKey) = try await Task.detached(priority: .userInitiated) {
             try LoginKeyFile.make(passphrase: passphrase)
         }.value
-        // Save locally first: if the keychain write fails, the
-        // folder's remote key must not already be replaced by one
-        // this device cannot unlock. A remote failure after a local
-        // save only leaves an orphan local secret, overwritten by
-        // the next createKey attempt.
-        try keyStore.save(newKey.secret, newKey.id)
+        // Remote first, local replace only after it lands:
+        // the keychain save deletes the old local key, so
+        // saving first and then failing remotely destroyed
+        // the only local copy of the still-current folder
+        // key. If the local save fails after the remote
+        // write, this device stays unlocked in memory and
+        // can re-unlock with the passphrase it just set.
         try await repository.writeLoginKey(newFile, connectionID: connectionID)
         keyFile = newFile
         key = newKey
+        try keyStore.save(newKey.secret, newKey.id)
     }
 
     func read(repository: SyncRepository, connectionID: UUID, clock: SyncRevisionClock) async throws {

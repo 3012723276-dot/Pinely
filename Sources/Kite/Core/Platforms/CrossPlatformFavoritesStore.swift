@@ -29,8 +29,49 @@ final class CrossPlatformFavoritesStore: ObservableObject {
         safeToPersist = loaded.safeToPersist
     }
 
+    /// Account that owns a favorite record: stamped at
+    /// toggle time. Legacy records (no stamp) belong to
+    /// whoever is active now — first toggle re-stamps.
+    static func ownerAccountID(of ref: PlatformTrackRef) -> String? {
+        ref.extra?["pinelyAccountID"]
+    }
+
+    private func currentAccountID(for platformID: String) -> String? {
+        switch platformID {
+        case QQMusicClient.platformID:
+            return PlatformAccountStore.activeQQAccountID
+        case SodaMusicClient.platformID:
+            return PlatformAccountStore.activeQishuiAccountID
+        default:
+            return nil
+        }
+    }
+
+    private func stamped(_ ref: PlatformTrackRef) -> PlatformTrackRef {
+        var ref = ref
+        if let account = currentAccountID(for: ref.platformID) {
+            var extra = ref.extra ?? [:]
+            extra["pinelyAccountID"] = account
+            ref.extra = extra
+        }
+        return ref
+    }
+
+    private func isOwnedByCurrent(_ stored: PlatformTrackRef) -> Bool {
+        guard let owner = Self.ownerAccountID(of: stored)
+        else { return true } // legacy, unscoped
+        return owner == currentAccountID(for: stored.platformID)
+    }
+
     func contains(_ ref: PlatformTrackRef) -> Bool {
-        favorites.contains { $0.id == ref.id }
+        favorites.contains {
+            $0.id == ref.id && isOwnedByCurrent($0)
+        }
+    }
+
+    /// Favorites visible to the current accounts only.
+    var visibleFavorites: [PlatformTrackRef] {
+        favorites.filter(isOwnedByCurrent)
     }
 
     /// Returns the new favorite state. The local heart flips
@@ -41,9 +82,12 @@ final class CrossPlatformFavoritesStore: ObservableObject {
     /// state and says so — never fake success.
     @discardableResult
     func toggle(_ ref: PlatformTrackRef) -> Bool {
+        let ref = stamped(ref)
         let favorite: Bool
         if contains(ref) {
-            favorites.removeAll { $0.id == ref.id }
+            favorites.removeAll {
+                $0.id == ref.id && isOwnedByCurrent($0)
+            }
             favorite = false
         } else {
             favorites.insert(ref, at: 0)
@@ -54,11 +98,39 @@ final class CrossPlatformFavoritesStore: ObservableObject {
         return favorite
     }
 
+    /// Explicit target state (platform 我喜欢 page: row
+    /// is liked on the platform even when not in the
+    /// local list — tapping must UNLIKE, not add).
+    func setFavorite(_ ref: PlatformTrackRef, _ favorite: Bool) {
+        let ref = stamped(ref)
+        if favorite {
+            if !contains(ref) { favorites.insert(ref, at: 0) }
+        } else {
+            favorites.removeAll {
+                $0.id == ref.id && isOwnedByCurrent($0)
+            }
+        }
+        persist()
+        syncToPlatform(ref, favorite: favorite)
+    }
+
     func remove(_ ref: PlatformTrackRef) {
-        favorites.removeAll { $0.id == ref.id }
+        let ref = stamped(ref)
+        favorites.removeAll {
+            $0.id == ref.id && isOwnedByCurrent($0)
+        }
         persist()
         syncToPlatform(ref, favorite: false)
     }
+
+    // Per-track serial sync: rapid taps coalesce to the
+    // LAST desired state; a running sync finishes its
+    // write+readback before the next target executes, so
+    // out-of-order completions cannot flip the platform
+    // state back.
+    private var syncDesired: [String: (ref: PlatformTrackRef,
+                                       favorite: Bool)] = [:]
+    private var syncRunning: Set<String> = []
 
     /// Write + read-back verify, mirroring Android Beta13:
     /// QQ can answer code 0 while dropping a write and a bare
@@ -68,6 +140,22 @@ final class CrossPlatformFavoritesStore: ObservableObject {
     /// silently skipped, for the two account platforms.
     private func syncToPlatform(_ ref: PlatformTrackRef,
                                 favorite: Bool) {
+        let key = ref.id + "|" + (Self.ownerAccountID(of: ref) ?? "")
+        syncDesired[key] = (ref, favorite)
+        guard !syncRunning.contains(key) else { return }
+        syncRunning.insert(key)
+        Task { @MainActor [weak self] in
+            while let self, let job = self.syncDesired[key] {
+                self.syncDesired[key] = nil
+                await self.performSync(job.ref,
+                                       favorite: job.favorite)
+            }
+            self?.syncRunning.remove(key)
+        }
+    }
+
+    private func performSync(_ ref: PlatformTrackRef,
+                             favorite: Bool) async {
         // Only the shared store speaks for the signed-in
         // account; injected-directory stores (tests) stay local.
         guard self === Self.shared else { return }
@@ -80,30 +168,37 @@ final class CrossPlatformFavoritesStore: ObservableObject {
         default:
             return
         }
-        Task { @MainActor in
-            do {
+        let accountID = Self.ownerAccountID(of: ref)
+        do {
                 if ref.platformID == QQMusicClient.platformID {
-                    guard PlatformAccountStore.storedQQUin != nil
+                    guard let accountID,
+                          PlatformAccountStore.qqCookie(
+                              accountID: accountID) != nil
                     else {
                         throw SyncError.signedOut(platformName)
                     }
                     try await QQMusicClient.setLiked(
-                        ref: ref, favorite: favorite)
+                        ref: ref, favorite: favorite,
+                        expectedAccountID: accountID)
                     try await Self.verify(platformName) {
                         try await QQMusicClient.likedContains(
-                            trackID: ref.trackID) == favorite
+                            trackID: ref.trackID,
+                            expectedAccountID: accountID) == favorite
                     }
                 } else {
-                    guard PlatformAccountStore
-                            .activeQishuiAccountID != nil
+                    guard let accountID,
+                          PlatformAccountStore.qishuiCookie(
+                              accountID: accountID) != nil
                     else {
                         throw SyncError.signedOut(platformName)
                     }
                     try await SodaMusicClient.setLiked(
-                        ref: ref, favorite: favorite)
+                        ref: ref, favorite: favorite,
+                        expectedAccountID: accountID)
                     try await Self.verify(platformName) {
                         try await SodaMusicClient.likedContains(
-                            ref: ref) == favorite
+                            ref: ref,
+                            expectedAccountID: accountID) == favorite
                     }
                 }
                 RunLogStore.shared.log(
@@ -118,7 +213,6 @@ final class CrossPlatformFavoritesStore: ObservableObject {
                 ToastCenter.shared.show(
                     error.localizedDescription)
             }
-        }
     }
 
     private enum SyncError: LocalizedError {
@@ -162,7 +256,10 @@ final class CrossPlatformFavoritesStore: ObservableObject {
     /// (newest) wins, order preserved.
     static func deduplicated(_ refs: [PlatformTrackRef]) -> [PlatformTrackRef] {
         var seen = Set<String>()
-        return refs.filter { seen.insert($0.id).inserted }
+        return refs.filter {
+            seen.insert($0.id + "|"
+                + (ownerAccountID(of: $0) ?? "")).inserted
+        }
     }
 
     private func persist() {

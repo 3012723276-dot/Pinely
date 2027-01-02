@@ -10,27 +10,45 @@ enum TrackSearchMatcher {
         if fields.contains(where: {
             $0.localizedStandardContains(query)
         }) { return true }
-        // 拼音只认字母数字查询（中文查询走上面的原文匹配）。
-        let latin = query.lowercased().filter {
+        // 拼音只认字母数字查询（中文查询走上面的原文匹配）；
+        // 空格/撇号是音节分隔，先去掉再比（"gu du"、"g'd"）。
+        let compact = query.filter {
+            !$0.isWhitespace && $0 != "'" && $0 != "’"
+        }
+        let latin = compact.lowercased().filter {
             $0.isLetter && $0.isASCII || $0.isNumber
         }
-        guard !latin.isEmpty, latin.count == query.count else {
+        guard !latin.isEmpty, latin.count == compact.count else {
             return false
         }
         return fields.contains { field in
-            let (initials, full) = pinyinKeys(for: field)
-            return initials.contains(latin) || full.contains(latin)
+            let (initials, syllables) = pinyinKeys(for: field)
+            if initials.contains(latin) { return true }
+            // Full pinyin must start at a syllable
+            // boundary, not mid-syllable across tokens.
+            for start in syllables.indices {
+                var joined = ""
+                for syllable in syllables[start...] {
+                    joined += syllable
+                    if joined == latin
+                        || joined.hasPrefix(latin) {
+                        return true
+                    }
+                    if joined.count > latin.count { break }
+                }
+            }
+            return false
         }
     }
 
     // MARK: - Pinyin keys (cached: filtering runs per keystroke)
 
     private static let lock = NSLock()
-    private static var cache: [String: (initials: String, full: String)] = [:]
+    private static var cache: [String: (initials: String, syllables: [String])] = [:]
 
     private static func pinyinKeys(
         for text: String
-    ) -> (initials: String, full: String) {
+    ) -> (initials: String, syllables: [String]) {
         lock.lock()
         if let cached = cache[text] {
             lock.unlock()
@@ -46,13 +64,13 @@ enum TrackSearchMatcher {
         CFStringTransform(mutable, nil,
                           kCFStringTransformStripDiacritics, false)
         var initials = ""
-        var full = ""
+        var syllables: [String] = []
         for token in (mutable as String).lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
             if let first = token.first { initials.append(first) }
-            full += token
+            syllables.append(String(token))
         }
-        let keys = (initials, full)
+        let keys = (initials, syllables)
 
         lock.lock()
         if cache.count > 4096 { cache.removeAll() }

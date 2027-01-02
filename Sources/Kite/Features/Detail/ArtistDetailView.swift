@@ -59,7 +59,7 @@ struct ArtistDetailView: View {
         #else
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: artistID) {
+        .task(id: "\(artistID):\(account.authenticatedAccountID ?? 0)") {
             await load()
         }
     }
@@ -314,12 +314,30 @@ struct ArtistDetailView: View {
         .buttonStyle(.interactiveCard)
     }
 
+    @State private var followBusy = false
+
     private func toggleFollow() {
+        guard !followBusy else { return }
+        followBusy = true
+        let target = !isFollowed
+        let accountID = account.authenticatedAccountID
         Task {
+            defer { followBusy = false }
             do {
-                try await NeteaseAPI.subscribeArtist(id: artistID, subscribe: !isFollowed)
-                isFollowed.toggle()
-                ToastCenter.shared.show(isFollowed ? AppLanguageBundle.localizedString("已关注歌手") : AppLanguageBundle.localizedString("已取消关注"))
+                try await NeteaseAPI.subscribeArtist(
+                    id: artistID, subscribe: target)
+                let readback = try await NeteaseAPI
+                    .artist(id: artistID)
+                guard account.authenticatedAccountID
+                        == accountID else { return }
+                isFollowed = readback.artist.followed
+                ToastCenter.shared.show(
+                    isFollowed == target
+                        ? (target
+                            ? AppLanguageBundle.localizedString("已关注歌手")
+                            : AppLanguageBundle.localizedString("已取消关注"))
+                        : AppLanguageBundle.localizedString(
+                            "关注状态未生效，请重试"))
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
             }

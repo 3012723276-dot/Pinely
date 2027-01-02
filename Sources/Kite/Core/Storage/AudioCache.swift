@@ -92,6 +92,11 @@ actor AudioCache {
     private var leases: [UUID: URL] = [:]
     private var clearAfterRelease: Set<URL> = []
     private var maximumSizeMB = AudioCache.defaultMaximumSizeMB
+    /// In-memory index of completed entries. The full directory
+    /// scan (with orphan cleanup) runs once; usage/enforce/
+    /// cachedTrackIDs reuse this instead of rescanning O(n)
+    /// metadata files on every call. Mutations keep it current.
+    private var cachedEntries: [AudioCacheEntry]?
 
     /// Where the cache lives, for storage accounting.
     nonisolated var directory: URL { cacheDirectory }
@@ -146,6 +151,7 @@ actor AudioCache {
             clearAfterRelease.insert(entry.fileURL)
             // Metadata goes now so no new lookup can hit it;
             // the file itself follows on release.
+            cachedEntries?.removeAll { $0.metadata.trackID == trackID }
             let metadataURL = metadataURL(for: trackID)
             if fileManager.fileExists(atPath: metadataURL.path) {
                 try fileManager.removeItem(at: metadataURL)
@@ -264,6 +270,10 @@ actor AudioCache {
             }
         }
         let entry = AudioCacheEntry(fileURL: finalFileURL, metadata: metadata)
+        if cachedEntries != nil {
+            cachedEntries?.removeAll { $0.metadata.trackID == session.trackID }
+            cachedEntries?.append(entry)
+        }
         let leaseID = retain(entry)
         do {
             try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
@@ -294,6 +304,7 @@ actor AudioCache {
 
     func clear() throws {
         let entries = try completedEntries()
+        cachedEntries = nil
         for entry in entries {
             if leases.values.contains(entry.fileURL) {
                 clearAfterRelease.insert(entry.fileURL)
@@ -315,7 +326,13 @@ actor AudioCache {
     }
 
     private func enforce(maximumBytes: Int64) throws {
-        let entries = try completedEntries().map { entry in
+        let completed = try completedEntries()
+        // Fast path from the in-memory index: no stat calls when
+        // already within budget (the common release() case).
+        if completed.reduce(Int64(0), { $0 + $1.metadata.byteCount }) <= maximumBytes {
+            return
+        }
+        let entries = completed.map { entry in
             (entry, try allocatedSize(of: entry.fileURL), try modificationDate(of: entry.fileURL))
         }
         var bytes = entries.reduce(into: Int64(0)) { $0 += $1.1 }
@@ -373,6 +390,7 @@ actor AudioCache {
     }
 
     private func completedEntries() throws -> [AudioCacheEntry] {
+        if let cachedEntries { return cachedEntries }
         try ensureDirectories()
         let cacheContents = try fileManager.contentsOfDirectory(
             at: cacheDirectory,
@@ -421,6 +439,7 @@ actor AudioCache {
             try fileManager.removeItem(at: fileURL)
             print("Audio cache removed orphaned file \(fileURL.lastPathComponent).")
         }
+        cachedEntries = entries
         return entries
     }
 
@@ -466,6 +485,7 @@ actor AudioCache {
     }
 
     private func removeEntry(_ entry: AudioCacheEntry) throws {
+        cachedEntries?.removeAll { $0.metadata.trackID == entry.metadata.trackID }
         try removeFileIfPresent(at: entry.fileURL)
         let metadataURL = metadataURL(for: entry.metadata.trackID)
         if fileManager.fileExists(atPath: metadataURL.path) {
@@ -475,15 +495,13 @@ actor AudioCache {
 
     private func removeCompletedFile(at fileURL: URL) throws {
         try removeFileIfPresent(at: fileURL)
-        let metadataFiles = try fileManager.contentsOfDirectory(
-            at: cacheDirectory,
-            includingPropertiesForKeys: nil
-        ).filter { $0.pathExtension == "json" }
-        for metadataFile in metadataFiles {
-            let metadata = try JSONDecoder().decode(AudioCacheMetadata.self, from: Data(contentsOf: metadataFile))
-            if try completedFileURL(for: metadata) == fileURL {
-                try fileManager.removeItem(at: metadataFile)
-                return
+        // Resolve metadata through the in-memory index instead of
+        // decoding every metadata file in the directory.
+        if let entry = try completedEntries().first(where: { $0.fileURL == fileURL }) {
+            cachedEntries?.removeAll { $0.metadata.trackID == entry.metadata.trackID }
+            let metadataURL = metadataURL(for: entry.metadata.trackID)
+            if fileManager.fileExists(atPath: metadataURL.path) {
+                try fileManager.removeItem(at: metadataURL)
             }
         }
     }

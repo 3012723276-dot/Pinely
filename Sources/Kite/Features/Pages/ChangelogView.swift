@@ -6,9 +6,13 @@ import SwiftUI
 /// Entry point is iOS-only (Settings → 关于， between 运行日志 and 检查更新）.
 struct ChangelogView: View {
     @State private var markdown = ChangelogData.embeddedMarkdown
+    /// Parsed once per markdown change, not on every body pass.
+    @State private var releases: [Release] =
+        ChangelogView.parse(ChangelogData.embeddedMarkdown)
 
     private struct Release: Identifiable {
         let id: String
+        let version: String
         let title: String
         let sections: [(heading: String, items: [String])]
     }
@@ -25,11 +29,25 @@ struct ChangelogView: View {
         return ["0.1.61", "0.1.6"].contains(version) ? version : nil
     }
 
+    /// 第一个正式版段落的版本号（CHANGELOG 新到旧排列，即最新版）。
+    private static func firstFormalVersion(in markdown: String) -> String? {
+        for rawLine in markdown.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("## ") else { continue }
+            let headingVersion = String(line.dropFirst(3))
+                .components(separatedBy: " - ").first ?? ""
+            if let version = formalVersion(fromHeading: headingVersion) {
+                return version
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         ScrollView {
             // 每次更新一张独立卡片，卡片之间留大间隔，
             // 两次更新的条目不会连成一片看混。
-            VStack(alignment: .leading, spacing: 28) {
+            LazyVStack(alignment: .leading, spacing: 28) {
                 ForEach(releases) { release in
                     releaseCard(release)
                 }
@@ -40,6 +58,9 @@ struct ChangelogView: View {
         }
         .navigationTitle("更新日志")
         .task { await refresh() }
+        .onChange(of: markdown) { text in
+            releases = Self.mergedReleases(remote: text)
+        }
     }
 
     private func releaseCard(_ release: Release) -> some View {
@@ -82,12 +103,52 @@ struct ChangelogView: View {
         let url = URL(string: "https://raw.githubusercontent.com/3012723276-dot/Pinely/refs/heads/main/CHANGELOG.md")!
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 2 * 1024 * 1024,
               let text = String(data: data, encoding: .utf8),
               text.contains("## iOS ") else { return }
+        // 远程副本比内嵌快照旧（main 还没推新版日志等）时不覆盖，
+        // 免得新版日志在软件里消失。
+        if let remoteTop = Self.firstFormalVersion(in: text),
+           let embeddedTop = Self.firstFormalVersion(in: ChangelogData.embeddedMarkdown),
+           ReleaseChecker.isNewer(embeddedTop, than: remoteTop) {
+            return
+        }
+        // Remote copy must actually parse; a truncated/garbled
+        // file must not replace the embedded snapshot. Older
+        // segments missing remotely are merged back from the
+        // embedded copy in mergedReleases, so a remote file that
+        // only carries the newest segment cannot erase history.
+        guard !Self.parse(text).isEmpty else { return }
         markdown = text
     }
 
-    private var releases: [Release] {
+    /// Remote segments first (newest), then any embedded segment
+    /// the remote copy lacks, de-duplicated by version. Titles
+    /// are rebuilt after merging so v旧版 → v新版 stays correct.
+    private static func mergedReleases(remote: String) -> [Release] {
+        var seen = Set<String>()
+        var merged: [Release] = []
+        for release in parse(remote) + parse(ChangelogData.embeddedMarkdown)
+        where seen.insert(release.version).inserted {
+            merged.append(release)
+        }
+        return retitled(merged)
+    }
+
+    private static func retitled(_ releases: [Release]) -> [Release] {
+        releases.enumerated().map { index, entry in
+            let title = index + 1 < releases.count
+                ? "v\(releases[index + 1].version) → v\(entry.version)"
+                : "v\(entry.version)"
+            // Index in the id keeps duplicate-version segments
+            // from colliding in ForEach even before de-dup.
+            return Release(id: "\(index)-\(entry.version)",
+                           version: entry.version, title: title,
+                           sections: entry.sections)
+        }
+    }
+
+    private static func parse(_ markdown: String) -> [Release] {
         var parsed: [(version: String, sections: [(String, [String])])] = []
         var version: String?
         var sections: [(String, [String])] = []
@@ -164,13 +225,13 @@ struct ChangelogView: View {
             }
         }
         flushRelease()
-        // CHANGELOG 新到旧排列，标题「v旧版 → v新版」用下一段的版本号拼，
-        // 最旧一段只写自己（如 v0.1.6）。
-        return parsed.enumerated().map { index, entry in
-            let title = index + 1 < parsed.count
-                ? "v\(parsed[index + 1].version) → v\(entry.version)"
-                : "v\(entry.version)"
-            return Release(id: title, title: title, sections: entry.sections)
-        }
+        // Duplicate version segments keep only the first (newest
+        // copy); retitled() also makes ids unique by index.
+        var seen = Set<String>()
+        let unique = parsed.filter { seen.insert($0.version).inserted }
+        return retitled(unique.map {
+            Release(id: $0.version, version: $0.version, title: "",
+                    sections: $0.sections)
+        })
     }
 }

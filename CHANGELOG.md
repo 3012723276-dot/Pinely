@@ -16,6 +16,44 @@
 ·Added many unknown bugs.
 ·Added remote announcements: important notices can be pushed to the app and shown once on launch, with optional anonymous polls.
 
+### **Fixed**
+
+·Fixed update checking failing entirely when a later release page request was rate-limited.
+·Fixed concurrent update checks overwriting each other.
+·Fixed the changelog showing older online content over the newer built-in copy.
+·Fixed loose same-name matching playing the wrong version; live, instrumental and cover versions are no longer played as the original track.
+·Fixed favorite syncing possibly applying to the wrong account and rapid taps scrambling the favorite state; syncing is now separated per account.
+·Fixed data from the previous account showing after switching accounts; pages now refresh for the current account.
+·Fixed incorrect listening-report figures; NetEase and QQ Music now show platform-synced data only, and the Qishui Music weekly report uses real listening data.
+·Fixed short listens not counting toward listening time; however long you listen now counts.
+·Fixed the audio-source chain possibly hanging silently for minutes; sources are now tried one by one in order with an overall time limit.
+·Fixed plugins being able to impersonate built-in platforms and imported plugins impersonating built-in audio sources; both are now blocked.
+·Fixed corrupted local-playlist or download data wiping the whole list; only the damaged part is now isolated and the rest is recovered.
+·Fixed old search results overwriting newer ones.
+·Fixed inaccurate liked-song detection, so favorite states now show correctly.
+·Fixed playlists and artist pages loading only part of their songs; songs are now paged in until complete.
+·Fixed membership badges being shown by mistake for non-members.
+·Fixed incorrect lyric timing offsets and lyric ordering.
+·Fixed incorrect roaming counts and buffering.
+·Fixed duplicate songs in the queue, previous-track history, and losing the queue and playback position after manually switching audio sources.
+·Fixed snow accumulating in advance on hidden pages and stacking in multiple layers, with better snowfall performance.
+·Fixed a crash when an audio-source server returned bad data.
+·Fixed the player not rotating to landscape when opened from Settings.
+·Fixed returning from an album opened from the player landing in the wrong place; it now returns to the player.
+·Fixed local-music imports creating duplicates and failed imports leaving partial data; imports now deduplicate and roll back on failure.
+·Fixed synced sign-in being unable to import a second account, and strengthened the sync passphrase requirements.
+·Fixed Qishui Music giving up before finishing its same-name fallback; the fallback now runs to completion before a track is treated as unplayable.
+·Fixed turning off pyncmd in Audio Sources having no effect.
+
+### **Improved**
+
+·Improved listening-time reporting: both the queue's platform and the platform actually playing are credited, with the same platform counted only once.
+·Improved landscape Cover Flow: large lists scroll more smoothly and position resets are more accurate.
+·Improved the image cache with a size limit, so it no longer grows without bound.
+·Improved account-credential security: credentials are stored encrypted and migrated to the Keychain, and run logs are redacted.
+·Improved IPA update downloads: they can now be cancelled and no longer freeze the interface.
+·Improved offline playback for platform tracks, which can now play from the download cache.
+
 The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
 
 ---
@@ -27,6 +65,44 @@ The above is only an introduction to the general content of this update. Please 
 ·新增许多未知Bug。
 ·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次，还可以带匿名投票。
 
+### **修复**
+
+·修复检查更新时后面发布页请求被限流就整次失败。
+·修复多次检查更新并发互相覆盖结果。
+·修复更新日志联网拉到旧内容时覆盖软件内较新的日志。
+·修复同名匹配不严会播错版本的问题，不再把 Live 版、伴奏版、翻唱版当原曲播放。
+·修复收藏同步可能串到其他账号、连点收藏状态会乱的问题，现在按账号分开同步。
+·修复多账号切换后数据串号的问题，切换账号后页面会跟着当前账号刷新。
+·修复听歌报告口径不对的问题，网易云和 QQ音乐只显示平台同步数据，汽水音乐周报按真实听歌数据统计。
+·修复短听一首歌不结算听歌时长的问题，听多久都会记上。
+·修复音源链可能静默卡好几分钟的问题，现在按顺序依次试每个音源并有总时长上限。
+·修复插件可以冒充内置平台、导入的插件可以冒充内置音源的问题，现在都会被拦下。
+·修复本地歌单或下载数据损坏时整表被清空的问题，现在只隔离损坏的那部分，其余数据正常恢复。
+·修复搜索时旧结果盖掉新结果的问题。
+·修复「我喜欢」识别不准的问题，收藏状态显示得更准确。
+·修复歌单和歌手页歌曲加载不完整的问题，现在会分页把歌曲加载全。
+·修复会员标识误报的问题，不是会员不再显示会员标识。
+·修复歌词时间偏移和排序不对的问题。
+·修复漫游计数和缓冲不对的问题。
+·修复播放队列里重复歌曲、上一首历史和手动切换音源后队列与进度丢失的问题。
+·修复雪花在隐藏页面预积、多层叠加的问题，雪花性能也更好了。
+·修复音源服务器返回坏数据会导致软件崩溃的问题。
+·修复从设置页进入播放页不能横屏的问题。
+·修复播放页跳转专辑后返回位置不对的问题，现在准确回到播放页。
+·修复本地音乐导入会重复、导入失败还会留下残缺数据的问题，现在自动去重、失败回滚。
+·修复同步登录导不进第二个账号的问题，并加强了同步口令的强度要求。
+·修复汽水音乐同名兜底没走完就放弃的问题，现在会把兜底路走完再判定播不了。
+·修复查看音源里关掉 pyncmd 不生效的问题。
+
+### **改进**
+
+·改进听歌时长上报，队列所在平台和实际发声的平台都会记时长，同一平台只记一次。
+·改进横屏封面流，大列表滑动更流畅，位置重置更准确。
+·改进图片缓存，给缓存加上限，不再无限占空间。
+·改进账号凭据安全，凭据加密保存并迁移到钥匙串，运行日志也会脱敏。
+·改进 IPA 更新下载，可以取消，也不再卡住界面。
+·改进平台歌曲离线播放，可以走下载缓存离线听。
+
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 
 ### Android 0.1.5
@@ -36,10 +112,45 @@ The above is only an introduction to the general content of this update. Please 
 ·Added many unknown bugs.
 ·Added remote announcements: important notices can be pushed to the app and shown once on launch, with optional anonymous polls.
 ·Added a "View Changelog" button to the update dialog, so you can see what changed in the new version before updating.
+·Added loop and shuffle mode buttons to the player, and the chosen mode is remembered.
+·Added plugin platforms and an aggregate option to search, so you can search by plugin platform or across platforms.
 
 ### **Fixed**
 
 ·Fixed in-app update downloads wrongly reporting an invalid download address when the shared release page tag differs from the Android version.
+·Fixed the update changelog dialog showing the wrong version's changelog when the new version was not found.
+·Fixed update checking failing entirely when a later release page request was rate-limited.
+·Fixed tapping Check for Updates doing nothing while an automatic update check was already running.
+·Fixed older changelog entries disappearing after the online changelog loaded.
+·Fixed loose same-name matching playing the wrong version; live, instrumental and cover versions are no longer played as the original track.
+·Fixed favorite syncing possibly applying to the wrong account and rapid taps scrambling the favorite state; syncing is now separated per account.
+·Fixed data from the previous account showing after switching accounts; pages now refresh for the current account.
+·Fixed incorrect listening-report figures; NetEase and QQ Music now show platform-synced data only, and the Qishui Music weekly report uses real listening data.
+·Fixed short listens not counting toward listening time; however long you listen now counts.
+·Fixed the audio-source chain possibly hanging silently for minutes; sources are now tried strictly one at a time in order instead of all at once.
+·Fixed plugins being able to impersonate built-in platforms and imported plugins impersonating built-in audio sources; both are now blocked.
+·Fixed corrupted local-playlist or download data wiping the whole list; only the damaged part is now isolated and the rest is recovered.
+·Fixed old search results overwriting newer ones.
+·Fixed inaccurate liked-song detection, so favorite states now show correctly.
+·Fixed playlists and artist pages loading only part of their songs; songs are now paged in until complete.
+·Fixed membership badges being shown by mistake for non-members.
+·Fixed incorrect lyric timing offsets and lyric ordering.
+·Fixed incorrect roaming counts and buffering.
+·Fixed duplicate songs in the queue, previous-track history, and losing the queue and playback position after manually switching audio sources.
+·Fixed snow accumulating in advance on hidden pages and stacking in multiple layers, with better snowfall performance.
+·Fixed incorrect shuffle order.
+·Fixed the audio-quality setting having no effect; the chosen quality is now actually used.
+·Fixed a security issue with deep-link tickets.
+·Fixed issues with the notification controls, lock-screen lyrics and sleep timer.
+·Fixed clearing the cache wrongly deleting the downloaded update package.
+
+### **Improved**
+
+·Improved listening-time reporting: both the queue's platform and the platform actually playing are credited, with the same platform counted only once.
+·Improved landscape Cover Flow: large lists scroll more smoothly and position resets are more accurate.
+·Improved the image cache with a size limit, so it no longer grows without bound.
+·Improved account-credential security: credentials are stored encrypted with the Keystore, and run logs are redacted.
+·Improved account-row subtitles to show more complete information.
 
 The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
 
@@ -52,10 +163,45 @@ The above is only an introduction to the general content of this update. Please 
 ·新增许多未知Bug。
 ·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次，还可以带匿名投票。
 ·新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。
+·新增播放页循环和随机模式按钮，选的模式会记住。
+·新增搜索里的插件平台和聚合档，可以按插件平台或聚合搜索。
 
 ### **修复**
 
 ·修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。
+·修复更新日志弹窗找不到新版时拿别的版本日志冒充。
+·修复检查更新时后面发布页请求被限流就整次失败。
+·修复自动检查更新进行中时手动点检查更新没反应的问题。
+·修复更新日志联网加载后本地已有的旧版日志消失。
+·修复同名匹配不严会播错版本的问题，不再把 Live 版、伴奏版、翻唱版当原曲播放。
+·修复收藏同步可能串到其他账号、连点收藏状态会乱的问题，现在按账号分开同步。
+·修复多账号切换后数据串号的问题，切换账号后页面会跟着当前账号刷新。
+·修复听歌报告口径不对的问题，网易云和 QQ音乐只显示平台同步数据，汽水音乐周报按真实听歌数据统计。
+·修复短听一首歌不结算听歌时长的问题，听多久都会记上。
+·修复音源链可能静默卡好几分钟的问题，现在严格按顺序一个一个试，不再一窝蜂一起试。
+·修复插件可以冒充内置平台、导入的插件可以冒充内置音源的问题，现在都会被拦下。
+·修复本地歌单或下载数据损坏时整表被清空的问题，现在只隔离损坏的那部分，其余数据正常恢复。
+·修复搜索时旧结果盖掉新结果的问题。
+·修复「我喜欢」识别不准的问题，收藏状态显示得更准确。
+·修复歌单和歌手页歌曲加载不完整的问题，现在会分页把歌曲加载全。
+·修复会员标识误报的问题，不是会员不再显示会员标识。
+·修复歌词时间偏移和排序不对的问题。
+·修复漫游计数和缓冲不对的问题。
+·修复播放队列里重复歌曲、上一首历史和手动切换音源后队列与进度丢失的问题。
+·修复雪花在隐藏页面预积、多层叠加的问题，雪花性能也更好了。
+·修复随机播放洗牌顺序不对的问题。
+·修复音质设置不生效的问题，选的音质现在真的会用上。
+·修复深链票据的安全问题。
+·修复通知栏、锁屏歌词和睡眠定时不对的问题。
+·修复清理缓存会误删更新安装包的问题。
+
+### **改进**
+
+·改进听歌时长上报，队列所在平台和实际发声的平台都会记时长，同一平台只记一次。
+·改进横屏封面流，大列表滑动更流畅，位置重置更准确。
+·改进图片缓存，给缓存加上限，不再无限占空间。
+·改进账号凭据安全，凭据用 Keystore 加密保存，运行日志也会脱敏。
+·改进账号列表每行副标题显示的信息更完整。
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 

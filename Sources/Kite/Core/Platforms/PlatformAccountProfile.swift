@@ -382,7 +382,13 @@ final class PlatformAccountProfileStore: ObservableObject {
     /// repairs the header selection against what remains signed in.
     func remove(platformID: String,
                 remaining: [PlatformAccountInfo]) {
-        if platformID.hasPrefix(SodaMusicClient.platformID) {
+        // Legacy Soda overrides die only with the last
+        // Soda account, not any one of several.
+        if platformID.hasPrefix(SodaMusicClient.platformID),
+           !remaining.contains(where: {
+               $0.platformID == SodaMusicClient.platformID
+           }),
+           PlatformAccountStore.shared.qishuiAccountIDs.isEmpty {
             setCustomSodaAvatar(nil)
             setCustomSodaNickname(nil)
         }
@@ -545,12 +551,16 @@ final class PlatformAccountProfileStore: ObservableObject {
                 membership: MembershipBadgeInfo.netease(
                     vipType: profile.vipType),
                 signature: profile.signature)
-            if let vip = await NeteaseAPI.vipMembership(),
-               NeteaseClient.shared.authenticationFingerprint
+            let vipState = await NeteaseAPI.vipMembershipState()
+            if NeteaseClient.shared.authenticationFingerprint
                    == fingerprint,
                AccountStore.shared.authenticatedAccountID
-                   == profile.userId {
-                info.membership = vip
+                   == profile.userId,
+               vipState.authoritative {
+                // Authoritative payload: expired membership
+                // clears the badge instead of falling back
+                // to a stale vipType.
+                info.membership = vipState.badge
             }
             if AccountStore.shared.authenticatedAccountID
                 == profile.userId {
@@ -561,8 +571,7 @@ final class PlatformAccountProfileStore: ObservableObject {
         if let active = PlatformAccountStore.activeQQAccountID {
             if var info = try? await QQMusicClient.accountProfile(),
                PlatformAccountStore.activeQQAccountID == active,
-               info.accountID == active || info.accountID.isEmpty {
-                info.accountID = active
+               info.accountID == active {
                 profiles[info.id] = info
             }
         }
@@ -570,8 +579,7 @@ final class PlatformAccountProfileStore: ObservableObject {
         if let active = PlatformAccountStore.activeQishuiAccountID {
             if var info = try? await SodaMusicClient.accountProfile(),
                PlatformAccountStore.activeQishuiAccountID == active,
-               info.accountID == active || info.accountID.isEmpty {
-                info.accountID = active
+               info.accountID == active {
                 profiles[info.id] = info
             }
         }

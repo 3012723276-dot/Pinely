@@ -53,6 +53,37 @@ struct LocalPlaylistEntry: Codable, Hashable, Identifiable {
     }
 }
 
+private struct LossySkip: Decodable {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if (try? container.decodeNil()) == true { return }
+        if (try? container.decode(Bool.self)) != nil { return }
+        if (try? container.decode(Double.self)) != nil { return }
+        if (try? container.decode(String.self)) != nil { return }
+        if var array = try? decoder.unkeyedContainer() {
+            while !array.isAtEnd {
+                _ = try? array.decode(LossySkip.self)
+            }
+            return
+        }
+        if let object = try? decoder.container(
+            keyedBy: DynamicKey.self) {
+            for key in object.allKeys {
+                _ = try? object.decode(
+                    LossySkip.self, forKey: key)
+            }
+        }
+    }
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+        }
+        init?(intValue: Int) { return nil }
+    }
+}
+
 struct LocalAggregatePlaylist: Codable, Hashable, Identifiable {
     var id: UUID
     var name: String
@@ -86,7 +117,25 @@ struct LocalAggregatePlaylist: Codable, Hashable, Identifiable {
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         intro = (try? c.decode(String.self, forKey: .intro)) ?? ""
         coverData = try? c.decode(Data.self, forKey: .coverData)
-        entries = (try? c.decode([LocalPlaylistEntry].self, forKey: .entries)) ?? []
+        // Per-entry recovery: one corrupt entry must not
+        // silently empty the whole playlist.
+        if var container = try? c.nestedUnkeyedContainer(
+            forKey: .entries) {
+            var recovered: [LocalPlaylistEntry] = []
+            while !container.isAtEnd {
+                if let entry = try? container.decode(
+                    LocalPlaylistEntry.self) {
+                    recovered.append(entry)
+                } else {
+                    // Skip the corrupt element.
+                    _ = try? container.decode(
+                        LossySkip.self)
+                }
+            }
+            entries = recovered
+        } else {
+            entries = []
+        }
         createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? createdAt
     }
@@ -102,6 +151,7 @@ struct LocalPlaylistBackup: Codable {
     /// Sanity caps so a hostile/corrupt file cannot bloat the library.
     static let maxEntries = 5000
     static let maxCoverBytes = 8 * 1024 * 1024
+    static let maxBackupBytes = 32 * 1024 * 1024
 
     var format: String
     var version: Int
@@ -113,6 +163,9 @@ struct LocalPlaylistBackup: Codable {
         case unsupportedVersion(Int)
         case emptyName
         case noRestorableTracks
+        /// Import decoded fine but could not be saved to
+        /// disk — not a backup-format problem.
+        case persistenceFailed
 
         var errorDescription: String? {
             switch self {
@@ -124,6 +177,8 @@ struct LocalPlaylistBackup: Codable {
                 return String(localized: "备份文件里的歌单没有名称")
             case .noRestorableTracks:
                 return String(localized: "备份文件里没有可恢复的歌曲")
+            case .persistenceFailed:
+                return String(localized: "导入的歌单保存失败，请检查存储空间后重试")
             }
         }
     }
@@ -143,6 +198,9 @@ struct LocalPlaylistBackup: Codable {
     /// oversized cover dropped. The returned playlist gets a fresh id so
     /// importing never overwrites an existing playlist.
     static func decode(_ data: Data) throws -> LocalAggregatePlaylist {
+        guard data.count <= maxBackupBytes else {
+            throw BackupError.notABackup
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let backup: LocalPlaylistBackup
@@ -164,9 +222,18 @@ struct LocalPlaylistBackup: Codable {
             playlist.coverData = nil
         }
         var seen = Set<String>()
+        var seenIDs = Set<UUID>()
         playlist.entries = Array(playlist.entries
             .filter { $0.isRestorable && seen.insert($0.identityKey).inserted }
             .prefix(maxEntries))
+            .map { entry in
+                var entry = entry
+                if !seenIDs.insert(entry.id).inserted {
+                    entry.id = UUID()
+                    seenIDs.insert(entry.id)
+                }
+                return entry
+            }
         guard !playlist.entries.isEmpty else {
             throw BackupError.noRestorableTracks
         }
@@ -202,6 +269,25 @@ final class LocalAggregatePlaylistStore: ObservableObject {
             decoder: decoder)
         playlists = loaded.elements
         safeToPersist = loaded.safeToPersist
+        // Entries dropped by lossy decode: keep a corrupt
+        // backup copy before any save overwrites them.
+        if let data = try? Data(contentsOf: indexURL),
+           let raw = try? JSONSerialization.jsonObject(with: data)
+               as? [[String: Any]] {
+            let rawCount = raw.reduce(0) {
+                $0 + (($1["entries"] as? [Any])?.count ?? 0)
+            }
+            let kept = playlists.reduce(0) { $0 + $1.entries.count }
+            if rawCount > kept {
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = indexURL.appendingPathExtension(
+                    "corrupt-entries-\(stamp)")
+                try? data.write(to: backup, options: .atomic)
+                RunLogStore.shared.log(
+                    "本地歌单有\(rawCount - kept)条损坏记录已隔离备份，其余已恢复",
+                    level: .warning, category: "local-playlists")
+            }
+        }
     }
 
     func playlist(id: UUID) -> LocalAggregatePlaylist? {
@@ -302,7 +388,10 @@ final class LocalAggregatePlaylistStore: ObservableObject {
                 existing: playlists.map(\.name)),
             intro: intro, entries: entries)
         playlists.insert(playlist, at: 0)
-        persist()
+        guard persistAndWait() else {
+            playlists.removeAll { $0.id == playlist.id }
+            return (playlist, 0)
+        }
         return (playlist, entries.count)
     }
 
@@ -347,7 +436,10 @@ final class LocalAggregatePlaylistStore: ObservableObject {
         playlist.name = Self.uniqueName(
             playlist.name, existing: playlists.map(\.name))
         playlists.insert(playlist, at: 0)
-        persist()
+        guard persistAndWait() else {
+            playlists.removeAll { $0.id == playlist.id }
+            throw LocalPlaylistBackup.BackupError.persistenceFailed
+        }
         return playlist
     }
 
@@ -369,19 +461,85 @@ final class LocalAggregatePlaylistStore: ObservableObject {
         persist()
     }
 
-    private func persist() {
-        guard safeToPersist else { return }
-        do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(playlists)
-            try data.write(to: indexURL, options: .atomic)
-        } catch {
-            RunLogStore.shared.log(
-                "本地聚合歌单保存失败：\(error.localizedDescription)",
-                level: .warning, category: "local-playlists")
+    /// Background encode/write: persist() used to encode
+    /// every playlist on the MainActor on each mutation.
+    /// Normal mutations coalesce to the newest snapshot;
+    /// imports use persistAndWait so a save failure is
+    /// reported (and rolled back) instead of claimed.
+    private let persistQueue = DispatchQueue(
+        label: "im.missuo.Kite.local-playlists-persist",
+        qos: .utility)
+    private var pendingPersist: DispatchWorkItem?
+
+    private nonisolated static func writePlaylists(
+        _ playlists: [LocalAggregatePlaylist],
+        directory: URL, indexURL: URL
+    ) throws {
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(playlists)
+        try data.write(to: indexURL, options: .atomic)
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
+        guard safeToPersist else { return false }
+        let snapshot = playlists
+        let directory = directory
+        let indexURL = indexURL
+        pendingPersist?.cancel()
+        let work = DispatchWorkItem {
+            do {
+                try Self.writePlaylists(
+                    snapshot, directory: directory,
+                    indexURL: indexURL)
+            } catch {
+                Task { @MainActor in
+                    RunLogStore.shared.log(
+                        "本地聚合歌单保存失败：\(error.localizedDescription)",
+                        level: .warning,
+                        category: "local-playlists")
+                }
+            }
         }
+        pendingPersist = work
+        persistQueue.async(execute: work)
+        return true
+    }
+
+    /// Encode/write off the MainActor but wait for the
+    /// result (import paths must know whether it landed).
+    @discardableResult
+    private func persistAndWait() -> Bool {
+        guard safeToPersist else { return false }
+        pendingPersist?.cancel()
+        pendingPersist = nil
+        let snapshot = playlists
+        let directory = directory
+        let indexURL = indexURL
+        var failure: Error?
+        persistQueue.sync {
+            do {
+                try Self.writePlaylists(
+                    snapshot, directory: directory,
+                    indexURL: indexURL)
+            } catch {
+                failure = error
+            }
+        }
+        if let failure {
+            RunLogStore.shared.log(
+                "本地聚合歌单保存失败：\(failure.localizedDescription)",
+                level: .warning, category: "local-playlists")
+            return false
+        }
+        return true
+    }
+
+    /// Waits for queued background writes (tests/termination).
+    func flushPendingPersistence() {
+        persistQueue.sync {}
     }
 }

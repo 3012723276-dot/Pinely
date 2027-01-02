@@ -73,20 +73,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.yuxinqiao.kumone.data.AppSettings
 import dev.yuxinqiao.kumone.data.AudioQuality
-import dev.yuxinqiao.kumone.data.LocalStore
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.NowPlayingMode
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
-import dev.yuxinqiao.kumone.data.plugins.InstalledPlugin
-import dev.yuxinqiao.kumone.data.plugins.PluginAudioSources
-import dev.yuxinqiao.kumone.data.plugins.PluginManager
-import dev.yuxinqiao.kumone.data.plugins.PluginQuality
-import dev.yuxinqiao.kumone.data.plugins.PluginRuntime
-import dev.yuxinqiao.kumone.data.plugins.PreviewDetector
 import dev.yuxinqiao.kumone.playback.PlayerEngine
+import dev.yuxinqiao.kumone.playback.RepeatMode as PlaybackRepeatMode
 import dev.yuxinqiao.kumone.ui.PinelyColors
 import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
@@ -149,8 +144,10 @@ data class PluginSourceOption(
  * replays the current track from that source only, through
  * [PlayerEngine.replayCurrentWith]; a source that cannot serve the track
  * leaves the current stream playing. [pluginSources] /
- * [onSwitchPluginSource] let the coordinator inject its own list and
- * handler; by default the menu loads the installed plugins itself.
+ * [onSwitchPluginSource] are injected by the coordinator, which owns
+ * the single PluginManager/PluginRuntime: this menu used to build its
+ * own manager (main-thread index IO + bundled seeding in composition)
+ * and a fresh runtime per switch that was never closed.
  * While a source is being matched the rows show the matching state and
  * cannot be tapped again.
  *
@@ -183,31 +180,10 @@ fun PlayerMoreMenu(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var expanded by remember(track.key) { mutableStateOf<PlayerMenuSection?>(null) }
 
-    // Enabled plugin audio sources. Both switches must be on (the
-    // plugin's own and its 查看音源 row), plus the master 设置 switch —
-    // the same gate AudioSourceScheduler applies on the grey chain.
-    val pluginManager = remember(context) {
-        PluginManager(
-            context,
-            logger = { level, message -> RunLog.log(level, "plugin", message) },
-        )
-    }
-    val enabledPlugins: List<InstalledPlugin> = remember(
-        context,
-        settings.enablePluginAudioSources,
-    ) {
-        if (!settings.enablePluginAudioSources) {
-            emptyList()
-        } else {
-            val rows = LocalStore(context).audioSources()
-                .associateBy { it.id }
-            pluginManager.enabledAudioSourcePlugins.filter { plugin ->
-                rows[PluginAudioSources.token(plugin.id)]?.enabled != false
-            }
-        }
-    }
-    val pluginOptions: List<PluginSourceOption> = pluginSources
-        ?: enabledPlugins.map { PluginSourceOption(id = it.id, name = it.manifest.name) }
+    // Enabled plugin audio sources, injected by the coordinator
+    // (plugin switch on, 查看音源 row present AND on, master switch
+    // on — a missing row is not "enabled").
+    val pluginOptions: List<PluginSourceOption> = pluginSources.orEmpty()
     val engine = PlayerEngine.activeInstance
     val matching = engine?.isResolving == true
     val matchingName = engine?.resolvingSourceName
@@ -348,13 +324,7 @@ fun PlayerMoreMenu(
                                     if (onSwitchPluginSource != null) {
                                         onSwitchPluginSource(option)
                                     } else {
-                                        switchToPluginSource(
-                                            pluginManager = pluginManager,
-                                            enabledPlugins = enabledPlugins,
-                                            option = option,
-                                            settings = settings,
-                                            message = message,
-                                        )
+                                        message(t("这个插件音源已经关掉了，去插件页打开再试"))
                                     }
                                 },
                             )
@@ -532,61 +502,6 @@ fun PlayerMoreMenu(
                 modifier = Modifier.matchParentSize(),
             )
         }
-    }
-}
-
-/**
- * Manual plugin-source switch: replay the current track through this
- * plugin only. Preview streams are rejected (grey-track rule); any
- * failure keeps the current stream playing and says so in plain words.
- */
-private fun switchToPluginSource(
-    pluginManager: PluginManager,
-    enabledPlugins: List<InstalledPlugin>,
-    option: PluginSourceOption,
-    settings: AppSettings,
-    message: (String) -> Unit,
-) {
-    val engine = PlayerEngine.activeInstance
-    if (engine == null || engine.currentTrack == null) {
-        message(t("当前没有正在播放的歌曲"))
-        return
-    }
-    val plugin = enabledPlugins.firstOrNull { it.id == option.id }
-        ?: pluginManager.enabledAudioSourcePlugins.firstOrNull { it.id == option.id }
-    if (plugin == null) {
-        message(t("这个插件音源已经关掉了，去插件页打开再试"))
-        return
-    }
-    val runtime = PluginRuntime(
-        scriptProvider = { pluginManager.scriptSource(it) },
-        logger = { level, message -> RunLog.log(level, "plugin", message) },
-    )
-    val quality = when (settings.audioQuality) {
-        AudioQuality.STANDARD, AudioQuality.NAC -> PluginQuality.STANDARD
-        AudioQuality.HIGHER -> PluginQuality.HIGHER
-        AudioQuality.EXHIGH -> PluginQuality.EXHIGH
-        AudioQuality.LOSSLESS -> PluginQuality.LOSSLESS
-        AudioQuality.HIRES, AudioQuality.ZHENPIN, AudioQuality.ATMOS ->
-            PluginQuality.HIRES
-    }
-    message(t("音源匹配中"))
-    engine.replayCurrentWith(option.name) { track ->
-        val resolved = runtime.resolveAudioSource(plugin, track, quality)
-            ?: error("no stream")
-        // http -> https upgrade (cleartext is blocked app-wide);
-        // rejecting http outright discarded playable CDN links.
-        val raw = resolved.url.trim()
-        val url = when {
-            raw.startsWith("https://", ignoreCase = true) -> raw
-            raw.startsWith("http://", ignoreCase = true) ->
-                "https://" + raw.substring("http://".length)
-            else -> error("preview stream")
-        }
-        if (PreviewDetector.isPreviewUrl(url)) {
-            error("preview stream")
-        }
-        url
     }
 }
 
@@ -888,6 +803,58 @@ fun PlayerInteractionBar(
 }
 
 private val InactiveOnPlayer: Color = Color.White.copy(alpha = 0.75f)
+
+/**
+ * 竖屏播放页播放模式钮：single-button cycle with iOS semantics
+ * (顺序 → 列表循环 → 单曲循环 → 随机 → 顺序), persisted by the
+ * engine. There used to be no way to reach loop/shuffle from the
+ * player at all. Portrait only — the landscape player keeps its
+ * three pure-white transport buttons untouched. Active states use
+ * the specified blue (player bottom-interaction exception);
+ * sequential is inactive white.
+ */
+@Composable
+fun PlaybackModeButton(
+    engine: PlayerEngine,
+    modifier: Modifier = Modifier,
+) {
+    val shuffle = engine.shuffle
+    val repeatMode = engine.repeatMode
+    val label = when {
+        shuffle -> t("随机播放")
+        repeatMode == PlaybackRepeatMode.ALL -> t("列表循环")
+        repeatMode == PlaybackRepeatMode.ONE -> t("单曲循环")
+        else -> t("顺序播放")
+    }
+    val active = shuffle || repeatMode != PlaybackRepeatMode.OFF
+    val color = if (active) PinelyColors.SpecifiedBlue else InactiveOnPlayer
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.Black.copy(alpha = 0.28f))
+            .clickable { engine.cyclePlaybackMode() }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PinelyIcon(
+                glyph = if (shuffle) PinelyGlyph.Shuffle else PinelyGlyph.Repeat,
+                color = color,
+                size = 18.dp,
+            )
+            if (repeatMode == PlaybackRepeatMode.ONE && !shuffle) {
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = "1",
+                    color = color,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun InteractionItem(

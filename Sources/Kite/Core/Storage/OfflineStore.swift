@@ -14,6 +14,8 @@ actor OfflineStore {
     private var importing: Set<String> = []
     private var leases: [UUID: String] = [:]
     private var validating: Set<String> = []
+    private var recoveryScheduled = false
+    private var backgroundValidationScheduled = false
     private var downloadReservations: [String: Int64] = [:]
     private let validateAudio: @Sendable (URL, OfflineAudioDescriptor) async throws -> Void
     private let freeSpace: @Sendable (URL) throws -> Int64
@@ -72,8 +74,15 @@ actor OfflineStore {
 
     func availableRecords(accountScope: String) throws -> [OfflineAudioRecord] {
         let db = try preparedDatabase()
-        return try db.allRecords().filter { $0.descriptor.identity.accountScope == accountScope && $0.state == .complete }
-            .compactMap { try availableRecord($0, database: db) }
+        // Whole-library scan: size-check only here. Records whose
+        // file changed since verification are re-validated one by
+        // one in the background instead of MD5+decoding the whole
+        // library synchronously on this actor.
+        let records = try db.allRecords()
+            .filter { $0.descriptor.identity.accountScope == accountScope && $0.state == .complete }
+            .compactMap { try availableRecord($0, database: db, validateSynchronously: false) }
+        scheduleBackgroundValidation()
+        return records
     }
 
     /// Same filtering as the whole-library scan, for one song only.
@@ -209,13 +218,15 @@ actor OfflineStore {
 
     /// Completed assets are checked lazily here, so a file edited or truncated
     /// behind the app's back never plays; a full library rehash is unnecessary.
-    private func availableRecord(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase) throws -> OfflineAudioRecord? {
+    private func availableRecord(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase,
+                                 validateSynchronously: Bool = true) throws -> OfflineAudioRecord? {
         var record = candidate
         let url = audioURL(record)
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         do {
             guard values?.fileSize.map(Int64.init) == record.descriptor.byteCount else { throw OfflineAudioError.incomplete }
-            if record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
+            if validateSynchronously,
+               record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
                 try OfflineAudioValidator.validate(url: url, descriptor: record.descriptor)
                 record.verifiedModificationDate = values?.contentModificationDate
                 // A failed bookkeeping save does not make the
@@ -311,31 +322,42 @@ actor OfflineStore {
     private func preparedDatabase() throws -> OfflineAudioDatabase {
         if let database { return database }
         try makeDirectory(directory)
-        let db = try OfflineAudioDatabase(url: directory.appendingPathComponent("index.sqlite"))
+        let indexURL = directory.appendingPathComponent("index.sqlite")
+        let db: OfflineAudioDatabase
+        var quarantinedCorruptIndex = false
+        do {
+            db = try OfflineAudioDatabase(url: indexURL)
+        } catch {
+            // Unsupported future versions are not corruption: never
+            // quarantine those. Anything else (quick_check failure,
+            // unreadable file) gets copied aside as a backup and a
+            // fresh index is created so downloads work again; the
+            // audio files stay on disk untouched this launch.
+            if String(describing: error).contains("Unsupported") { throw error }
+            guard FileManager.default.fileExists(atPath: indexURL.path),
+                  ResilientJSON.quarantine(indexURL) else { throw error }
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = URL(fileURLWithPath: indexURL.path + suffix)
+                if FileManager.default.fileExists(atPath: sidecar.path) {
+                    _ = ResilientJSON.quarantine(sidecar)
+                }
+            }
+            quarantinedCorruptIndex = true
+            db = try OfflineAudioDatabase(url: indexURL)
+        }
+        database = db
         // Recover interrupted verifications and discard deletion tombstones.
+        // Verification itself (MD5 + full decode) runs in the
+        // background, one record at a time; .verifying records are
+        // simply not playable until it finishes.
+        var interruptedVerifications: [String] = []
         for var record in try db.allRecords() {
             switch record.state {
             case .deleting:
                 try removeFiles(record)
                 try db.remove(id: record.id)
             case .verifying:
-                let final = audioURL(record)
-                let candidate = FileManager.default.fileExists(atPath: final.path) ? final : stagingURL(record)
-                do {
-                    try OfflineAudioValidator.validate(url: candidate, descriptor: record.descriptor)
-                    if candidate != final { try FileManager.default.moveItem(at: candidate, to: final) }
-                    try protect(final)
-                    record.state = .complete
-                    record.verifiedModificationDate = try final.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                    try db.save(record)
-                } catch {
-                    try removeFiles(record)
-                    if record.retainedBy.isEmpty { try db.remove(id: record.id) }
-                    else {
-                        record.state = .missing
-                        try db.save(record)
-                    }
-                }
+                interruptedVerifications.append(record.id)
             case .partial:
                 // Streamed partial files from earlier builds are never resumed.
                 try removeFiles(record)
@@ -348,9 +370,87 @@ actor OfflineStore {
                 break
             }
         }
-        try removeOrphans(database: db)
-        database = db
+        // After quarantining a corrupt index the fresh index knows
+        // no assets; orphan cleanup would delete every downloaded
+        // file. Skip it this launch and keep the files.
+        if !quarantinedCorruptIndex {
+            try removeOrphans(database: db)
+        }
+        if !interruptedVerifications.isEmpty, !recoveryScheduled {
+            recoveryScheduled = true
+            let ids = interruptedVerifications
+            Task { await self.finishInterruptedVerifications(ids) }
+        }
         return db
+    }
+
+    private func finishInterruptedVerifications(_ ids: [String]) async {
+        defer { recoveryScheduled = false }
+        guard let db = database else { return }
+        for id in ids {
+            guard var record = (try? db.record(id: id)) ?? nil, record.state == .verifying else { continue }
+            let final = audioURL(record)
+            let candidate = FileManager.default.fileExists(atPath: final.path) ? final : stagingURL(record)
+            do {
+                try await validateAudio(candidate, record.descriptor)
+                guard var current = try db.record(id: id), current.state == .verifying else { continue }
+                if candidate != final { try FileManager.default.moveItem(at: candidate, to: final) }
+                try protect(final)
+                current.state = .complete
+                current.verifiedModificationDate = try final.resourceValues(
+                    forKeys: [.contentModificationDateKey]).contentModificationDate
+                try db.save(current)
+                record = current
+            } catch {
+                guard var current = (try? db.record(id: id)) ?? nil, current.state == .verifying else { continue }
+                try? removeFiles(current)
+                if current.retainedBy.isEmpty { try? db.remove(id: current.id) }
+                else {
+                    current.state = .missing
+                    try? db.save(current)
+                }
+                record = current
+            }
+            _ = record
+            await Task.yield()
+        }
+    }
+
+    /// Incremental background re-validation for complete records
+    /// whose file changed since they were verified (whole-library
+    /// scans no longer do this synchronously on the actor).
+    private func scheduleBackgroundValidation() {
+        guard !backgroundValidationScheduled else { return }
+        backgroundValidationScheduled = true
+        Task { await self.runBackgroundValidation() }
+    }
+
+    private func runBackgroundValidation() async {
+        defer { backgroundValidationScheduled = false }
+        guard let db = database, let records = try? db.allRecords() else { return }
+        for candidate in records where candidate.state == .complete {
+            let url = audioURL(candidate)
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            guard values?.fileSize.map(Int64.init) == candidate.descriptor.byteCount else { continue }
+            guard candidate.verifiedModificationDate == nil
+                    || values?.contentModificationDate != candidate.verifiedModificationDate
+            else { continue }
+            do {
+                try await validateAudio(url, candidate.descriptor)
+                guard var current = try db.record(id: candidate.id),
+                      current.state == .complete else { continue }
+                current.verifiedModificationDate = values?.contentModificationDate
+                try? db.save(current)
+            } catch {
+                guard var current = (try? db.record(id: candidate.id)) ?? nil,
+                      current.state == .complete else { continue }
+                current.state = .missing
+                if (try? db.save(current)) != nil, !leases.values.contains(current.id) {
+                    try? removeFiles(current)
+                }
+            }
+            await Task.yield()
+        }
     }
 
     private func removeOrphans(database: OfflineAudioDatabase) throws {
@@ -360,7 +460,8 @@ actor OfflineStore {
             guard ["audio", "staging"].contains(url.deletingLastPathComponent().lastPathComponent),
                   (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else { continue }
             let id = url.deletingPathExtension().lastPathComponent
-            guard id.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }), try database.record(id: id) == nil else { continue }
+            guard id.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  try !database.exists(id: id) else { continue }
             try FileManager.default.removeItem(at: url)
         }
     }

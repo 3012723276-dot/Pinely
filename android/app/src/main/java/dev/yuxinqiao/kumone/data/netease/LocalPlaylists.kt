@@ -85,6 +85,7 @@ object LocalPlaylistBackup {
     const val FILE_EXTENSION = "kiteplaylist"
     const val MAX_ENTRIES = 5000
     const val MAX_COVER_BYTES = 8 * 1024 * 1024
+    const val MAX_BACKUP_BYTES = 32 * 1024 * 1024
 
     fun encode(playlist: LocalAggregatePlaylist): ByteArray {
         val envelope = JSONObject()
@@ -101,6 +102,9 @@ object LocalPlaylistBackup {
      * oversized cover dropped, fresh id so import never overwrites.
      */
     fun decode(data: ByteArray): LocalAggregatePlaylist {
+        if (data.size > MAX_BACKUP_BYTES) {
+            throw LocalPlaylistBackupException("备份文件过大，无法导入")
+        }
         val envelope = runCatching {
             JSONObject(String(data, Charsets.UTF_8))
         }.getOrElse {
@@ -110,13 +114,13 @@ object LocalPlaylistBackup {
             throw LocalPlaylistBackupException("这不是 Pinely 本地歌单备份文件")
         }
         val version = envelope.optInt("version", CURRENT_VERSION)
-        if (version > CURRENT_VERSION) {
+        if (version !in 1..CURRENT_VERSION) {
             throw LocalPlaylistBackupException(
                 "备份文件版本 $version 不受支持，请更新 Pinely 后再导入",
             )
         }
         val raw = envelope.optJSONObject("playlist")
-            ?.let { decodePlaylist(it) }
+            ?.let { decodePlaylist(it, MAX_ENTRIES) }
             ?: throw LocalPlaylistBackupException("这不是 Pinely 本地歌单备份文件")
         val name = raw.name.trim()
         if (name.isEmpty()) {
@@ -169,11 +173,15 @@ object LocalPlaylistBackup {
         return obj
     }
 
-    internal fun decodePlaylist(obj: JSONObject): LocalAggregatePlaylist {
+    internal fun decodePlaylist(
+        obj: JSONObject,
+        maxEntries: Int = Int.MAX_VALUE,
+    ): LocalAggregatePlaylist {
         val entriesArray = obj.optJSONArray("entries")
         val entries = buildList {
             if (entriesArray != null) {
                 for (i in 0 until entriesArray.length()) {
+                    if (size >= maxEntries) break
                     val entryObj = entriesArray.optJSONObject(i) ?: continue
                     val track = entryObj.optJSONObject("track")
                         ?.let { decodeIosTrack(it) } ?: continue
@@ -195,10 +203,18 @@ object LocalPlaylistBackup {
         return LocalAggregatePlaylist(
             id = obj.optString("id").takeIf { it.isNotBlank() }
                 ?: UUID.randomUUID().toString(),
-            name = obj.optString("name"),
-            intro = obj.optString("intro"),
-            coverData = obj.optString("coverData").takeIf { it.isNotBlank() }
-                ?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() },
+            name = obj.optString("name").take(200),
+            intro = obj.optString("intro").take(2_000),
+            coverData = obj.optString("coverData")
+                .takeIf {
+                    it.isNotBlank() &&
+                        it.length <= MAX_COVER_BYTES * 4 / 3 + 1024
+                }
+                ?.let {
+                    runCatching { Base64.decode(it, Base64.DEFAULT) }
+                        .getOrNull()
+                        ?.takeIf { bytes -> bytes.size <= MAX_COVER_BYTES }
+                },
             entries = entries,
             createdAtMs = createdAt,
             updatedAtMs = parseIso8601(obj.optString("updatedAt")) ?: createdAt,
@@ -291,21 +307,22 @@ object LocalPlaylistBackup {
             val id = full.optString("id")
             if (platform != null && id.isNotBlank()) {
                 return Track(
-                    id = id,
+                    id = id.take(200),
                     platform = platform,
-                    title = full.optString("title"),
-                    artists = full.optString("artists"),
-                    album = full.optString("album"),
-                    coverUrl = full.optString("coverUrl")
+                    title = full.optString("title").take(500),
+                    artists = full.optString("artists").take(500),
+                    album = full.optString("album").take(500),
+                    coverUrl = full.optString("coverUrl").take(2_048)
                         .takeIf { it.isNotBlank() },
-                    durationMs = full.optLong("durationMs"),
-                    subtitle = full.optString("subtitle")
+                    durationMs = full.optLong("durationMs")
+                        .coerceAtLeast(0L),
+                    subtitle = full.optString("subtitle").take(2_048)
                         .takeIf { it.isNotBlank() },
                     grey = full.optBoolean("grey"),
                     vip = full.optBoolean("vip"),
-                    albumId = full.optString("albumId")
+                    albumId = full.optString("albumId").take(2_048)
                         .takeIf { it.isNotBlank() },
-                    mediaMid = full.optString("mediaMid")
+                    mediaMid = full.optString("mediaMid").take(2_048)
                         .takeIf { it.isNotBlank() },
                 )
             }
@@ -321,13 +338,15 @@ object LocalPlaylistBackup {
             val trackId = ref.optString("trackID").takeIf { it.isNotBlank() }
                 ?: return null
             return Track(
-                id = trackId,
+                id = trackId.take(200),
                 platform = platform,
-                title = ref.optString("title").ifBlank { obj.optString("name") },
-                artists = ref.optString("artist"),
-                album = ref.optString("album"),
-                coverUrl = ref.optString("coverURL").takeIf { it.isNotBlank() },
-                durationMs = ref.optLong("durationMS"),
+                title = ref.optString("title")
+                    .ifBlank { obj.optString("name") }.take(500),
+                artists = ref.optString("artist").take(500),
+                album = ref.optString("album").take(500),
+                coverUrl = ref.optString("coverURL").take(2_048)
+                    .takeIf { it.isNotBlank() },
+                durationMs = ref.optLong("durationMS").coerceAtLeast(0L),
                 // Legacy iOS-shape rows: recover what the envelope
                 // does carry instead of dropping it on import.
                 subtitle = obj.optJSONArray("tns")?.optString(0)
@@ -341,9 +360,9 @@ object LocalPlaylistBackup {
         val artistsArray = obj.optJSONArray("ar") ?: obj.optJSONArray("artists")
         val artists = buildList {
             if (artistsArray != null) {
-                for (i in 0 until artistsArray.length()) {
+                for (i in 0 until minOf(artistsArray.length(), 50)) {
                     val name = artistsArray.optJSONObject(i)
-                        ?.optString("name").orEmpty()
+                        ?.optString("name").orEmpty().take(500)
                     if (name.isNotBlank()) add(name)
                 }
             }
@@ -352,11 +371,13 @@ object LocalPlaylistBackup {
         return Track(
             id = id.toString(),
             platform = MusicPlatform.NETEASE,
-            title = obj.optString("name"),
-            artists = artists.joinToString(" / "),
-            album = albumObj?.optString("name").orEmpty(),
-            coverUrl = albumObj?.optString("picUrl")?.takeIf { it.isNotBlank() },
-            durationMs = obj.optLong("dt", obj.optLong("duration")),
+            title = obj.optString("name").take(500),
+            artists = artists.joinToString(" / ").take(500),
+            album = albumObj?.optString("name").orEmpty().take(500),
+            coverUrl = albumObj?.optString("picUrl")?.take(2_048)
+                ?.takeIf { it.isNotBlank() },
+            durationMs = obj.optLong("dt", obj.optLong("duration"))
+                .coerceAtLeast(0L),
             subtitle = obj.optJSONArray("tns")?.optString(0)
                 ?.takeIf { it.isNotBlank() },
             grey = obj.optInt("fee") == 1,
@@ -402,11 +423,16 @@ object LocalPlaylistBackup {
  * the stored entry order; [moveEntry] is the drag-reorder primitive.
  */
 class LocalAggregatePlaylistStore(context: Context) {
+
+    companion object {
+        /** Shared across instances: per-instance locks raced. */
+        private val SHARED_LOCK = Any()
+    }
     private val directory = File(
         context.applicationContext.filesDir, "local-playlists",
     ).apply { mkdirs() }
     private val indexFile = File(directory, "playlists.json")
-    private val lock = Any()
+    private val lock get() = SHARED_LOCK
 
     private val _playlists = MutableStateFlow(load())
     val playlists: StateFlow<List<LocalAggregatePlaylist>> = _playlists.asStateFlow()
@@ -680,11 +706,15 @@ class LocalAggregatePlaylistStore(context: Context) {
  * 网易云 likes also sync to the platform via [NeteaseExtras.likeTrack].
  */
 class CrossPlatformFavoritesStore(context: Context) {
+
+    companion object {
+        private val SHARED_LOCK = Any()
+    }
     private val directory = File(
         context.applicationContext.filesDir, "platforms",
     ).apply { mkdirs() }
     private val indexFile = File(directory, "favorites.json")
-    private val lock = Any()
+    private val lock get() = SHARED_LOCK
 
     private val _favorites = MutableStateFlow(load())
     val favorites: StateFlow<List<Track>> = _favorites.asStateFlow()

@@ -338,6 +338,11 @@ struct SyncTests {
 
     @Test func loginKeyUnlocksOnlyWithItsPassphrase() throws {
         #expect(throws: SyncError.weakPassphrase) { try LoginKeyFile.make(passphrase: "short", rounds: 1_000) }
+        // 12+ but single-class is still weak; 20+ sentence ok.
+        #expect(!LoginKeyFile.isStrongPassphrase("123456789012"))
+        #expect(!LoginKeyFile.isStrongPassphrase("abcdefghijkl"))
+        #expect(LoginKeyFile.isStrongPassphrase("Abcdefghij12"))
+        #expect(LoginKeyFile.isStrongPassphrase("correct horse battery"))
         let (file, key) = try LoginKeyFile.make(passphrase: "correct horse battery", rounds: 1_000)
         let unlocked = try file.unlock(passphrase: "correct horse battery")
         #expect(unlocked.id == key.id && unlocked.verifier == key.verifier)

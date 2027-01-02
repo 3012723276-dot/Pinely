@@ -56,6 +56,15 @@ data class Playlist(
      * be misapplied to a same-named public playlist.
      */
     val ownPlaylist: Boolean = false,
+    /**
+     * Owning account slot id when this playlist came from a
+     * specific signed-in account （我的歌单/全部账号聚合）.
+     * Two accounts can own same-id playlists: dedupe keys and
+     * detail loading must include the owner and use that
+     * account's cookie, never whichever account is active.
+     * Null for public/search/recommended playlists.
+     */
+    val ownerAccountId: String? = null,
 )
 
 /** One timed word (or short run) inside a lyric line: measured timing from
@@ -91,6 +100,15 @@ data class AccountSlot(
     val customNickname: String? = null,
     val customAvatarUri: String? = null,
     val active: Boolean = false,
+    /**
+     * Handle shown under the nickname （账号行副标题， iOS
+     * accountHandle): "QQ号 xxx" / "抖音号 xxx". Only ever
+     * what the platform actually reported — a non-numeric QQ
+     * slot id (微信扫码 shapes) is NOT a 微信号 and stays null.
+     */
+    val accountHandle: String? = null,
+    /** Membership as the platform reported it; null = unknown/none. */
+    val membership: MembershipBadgeInfo? = null,
 ) {
     val displayName: String get() = customNickname?.takeIf { it.isNotBlank() } ?: nickname
 }

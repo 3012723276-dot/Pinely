@@ -48,6 +48,12 @@ data class ListeningReport(
     val distinctTracks: Int = 0,
     val topTracks: List<RankedTrack> = emptyList(),
     val topArtists: List<RankedArtist> = emptyList(),
+    /**
+     * Counts are platform cumulative totals, not period
+     * increments (QQ listenCnt / Soda recent counts in a period
+     * view). UI must label 累计次数， never 本周增量.
+     */
+    val cumulative: Boolean = false,
 ) {
     companion object {
         val EMPTY = ListeningReport()
@@ -58,6 +64,9 @@ enum class ListeningSource(val label: String) {
     SYNCED("平台同步"),
     LOCAL("本机统计"),
     SYNCED_PLUS_LOCAL("平台同步 + 本机统计"),
+    // 空报告标签与 UI 一致: 同步不到明说暂无同步,
+    // 不拿本机统计冒充 (网易云/QQ 口径)。
+    NONE("暂无同步"),
 }
 
 /** One platform row of the report page. */
@@ -72,6 +81,8 @@ data class PlatformListening(
     val localReport: ListeningReport? = null,
 ) {
     val displayName: String get() = platform.displayName
+    /** Period view over cumulative counts: label 累计， not 增量. */
+    val cumulativeCounts: Boolean get() = report.cumulative
 }
 
 /** One locally recorded play event (this device only). */
@@ -354,7 +365,7 @@ object ListeningReportSync {
             else -> PlatformListening(
                 platform = platform,
                 report = ListeningReport.EMPTY,
-                source = ListeningSource.LOCAL,
+                source = ListeningSource.NONE,
                 isSignedIn = platform in signedIn,
             )
         }
@@ -406,6 +417,7 @@ object ListeningReportSync {
                 compareByDescending<RankedArtist> { it.plays }
                     .thenByDescending { it.seconds },
             ).take(limit),
+            cumulative = synced.cumulative || local.cumulative,
         )
     }
 
@@ -428,6 +440,7 @@ object ListeningReportSync {
     fun syncedReport(
         rows: List<Pair<Track, Int>>,
         limit: Int = LocalListeningStatsStore.REPORT_LIMIT,
+        cumulative: Boolean = false,
     ): ListeningReport {
         val usable = rows.filter { it.second > 0 }
         if (usable.isEmpty()) return ListeningReport.EMPTY
@@ -460,6 +473,7 @@ object ListeningReportSync {
                 compareByDescending<RankedArtist> { it.plays }
                     .thenByDescending { it.seconds },
             ).take(limit),
+            cumulative = cumulative,
         )
     }
 }
@@ -521,7 +535,16 @@ class ListeningReportFetcher(
     ): ListeningReport? {
         val rows = runCatching { provider(platform, period) }.getOrNull()
             ?.takeIf { it.isNotEmpty() } ?: return null
-        return ListeningReportSync.syncedReport(rows)
-            .takeIf { it.playCount > 0 }
+        // QQ counts are cumulative listenCnt in every period;
+        // Soda recent counts are cumulative too (WEEK rows are
+        // playedAt-filtered by the provider, counts stay total).
+        val cumulative = when (platform) {
+            MusicPlatform.QQ -> period != ListeningPeriod.ALL
+            MusicPlatform.SODA -> period == ListeningPeriod.WEEK
+            MusicPlatform.NETEASE -> false
+        }
+        return ListeningReportSync.syncedReport(
+            rows, cumulative = cumulative,
+        ).takeIf { it.playCount > 0 }
     }
 }

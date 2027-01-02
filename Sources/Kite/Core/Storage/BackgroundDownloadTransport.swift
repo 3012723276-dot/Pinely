@@ -157,13 +157,41 @@ final class BackgroundDownloadTransport: DownloadTransport {
 
     func completedDownloads() throws -> [CompletedDownload] {
         guard FileManager.default.fileExists(atPath: inbox.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }
-            .compactMap { url in
-                guard let receipt = try? JSONDecoder().decode(CompletedDownload.self, from: Data(contentsOf: url)),
-                      DownloadSessionDelegate.validToken(receipt.token), receipt.fileName == "\(receipt.token).audio" else { return nil }
-                return receipt
+        let files = try FileManager.default.contentsOfDirectory(
+            at: inbox, includingPropertiesForKeys: [.contentModificationDateKey])
+        var receipts: [CompletedDownload] = []
+        var receiptTokens: Set<String> = []
+        for url in files where url.pathExtension == "json" {
+            guard let receipt = try? JSONDecoder().decode(CompletedDownload.self, from: Data(contentsOf: url)),
+                  DownloadSessionDelegate.validToken(receipt.token),
+                  receipt.fileName == "\(receipt.token).audio" else {
+                // Corrupt receipt: it can never be imported; remove
+                // it and its audio instead of rescanning forever.
+                try? FileManager.default.removeItem(at: url)
+                let stem = url.deletingPathExtension().lastPathComponent
+                if DownloadSessionDelegate.validToken(stem) {
+                    try? FileManager.default.removeItem(
+                        at: inbox.appendingPathComponent("\(stem).audio"))
+                }
+                continue
             }
+            receipts.append(receipt)
+            receiptTokens.insert(receipt.token)
+        }
+        // Orphan audio with no receipt (crash between move and
+        // receipt write). Only reap files older than a day so a
+        // delegate callback in flight is never raced.
+        for url in files where url.pathExtension == "audio" {
+            let stem = url.deletingPathExtension().lastPathComponent
+            guard DownloadSessionDelegate.validToken(stem),
+                  !receiptTokens.contains(stem),
+                  let modified = try? url.resourceValues(
+                      forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  Date().timeIntervalSince(modified) > 86_400
+            else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+        return receipts
     }
 
     func start(resource: OfflineAudioResource, token: String, allowsMetered: Bool, resumeData: Data?) {

@@ -399,12 +399,16 @@ fun ImmersivePlayerScreen(
         onToggleFavorite = onToggleFavorite,
         onMore = onMore,
         onOpenComments = {
-            commentsActive = true
+            // 评论页是推入页, 回来没有关闭信号能复位: 不锁存
+            // 激活态, 免得评论钮长期蓝着像还开着 (漫游同理)。
+            commentsActive = false
             onOpenComments()
         },
         onOpenRoam = onOpenRoam,
         onVolume = {
-            volumeActive = !volumeActive
+            // 音量是瞬时系统 UI, 没有开/关状态: 不锁存激活态,
+            // 点一次蓝到切歌是假状态。
+            volumeActive = false
             onVolume()
         },
         onArtworkClick = artworkClick,
@@ -1147,7 +1151,7 @@ private fun LandscapeLayout(
     // 封面边长按左列高度预算算（照 iOS regularLayout 比例：封面
     // 是左列主角，上限 340 / 宽*0.32）。矮屏时歌名/进度/控制的
     // 预留按实际高度紧算（歌名歌手约 46、进度条约 34、控制行
-    // 58、间隔 10+10），别拿宽松预留把封面挤扁——之前预留
+    // 80、间隔 10+10），别拿宽松预留把封面挤扁——之前预留
     // 230dp，360dp 高的横屏封面只剩约 130dp，左列又宽又扁。
     val tight = maxHeightDp < 420.dp
     val reservedHeight = verticalPadding * 2 + columnSpacing +
@@ -1155,7 +1159,9 @@ private fun LandscapeLayout(
         (if (tight) 10.dp else 14.dp) +
         (if (tight) 34.dp else 48.dp) +
         (if (tight) 10.dp else 14.dp) +
-        (if (tight) 80.dp else 64.dp)
+        // 控制行实际高 80dp (中间播放钮), 非紧凑档旧预留
+        // 64dp 少算 16dp, 封面+控制行溢出左列。
+        80.dp
     val artworkSize = minOf(
         340.dp,
         maxWidthDp * 0.32f,

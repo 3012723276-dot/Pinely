@@ -226,7 +226,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         // A new session supersedes any previous bridge, whichever
         // WebView it was attached to.
         bridge?.cancelled = true
-        val newBridge = Bridge(webView, callback)
+        val nonce = java.util.UUID.randomUUID().toString()
+        val newBridge = Bridge(webView, callback, nonce)
         bridge = newBridge
         with(webView.settings) {
             javaScriptEnabled = true
@@ -330,7 +331,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             if (generation.get() == gen && !newBridge.cancelled) {
                 webView.loadDataWithBaseURL(
                     BASE_URL,
-                    loginPageHtml(device),
+                    loginPageHtml(device, newBridge.nonce),
                     "text/html",
                     "UTF-8",
                     null,
@@ -414,6 +415,10 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
     private inner class Bridge(
         private val webView: WebView,
         private val callback: SodaLoginCallback,
+        /** Per-session bridge nonce, known only to our page script
+         *  closure — component/sdk scripts calling the bridge
+         *  directly cannot forge confirmed/proxy messages. */
+        val nonce: String,
     ) {
         @Volatile var cancelled = false
         @Volatile var reactInjected = false
@@ -430,6 +435,10 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             val message = try {
                 JSONObject(json)
             } catch (_: Exception) {
+                return
+            }
+            if (message.optString("nonce") != nonce) {
+                RunLog.warn("qishui", "汽水登录桥拒绝无nonce消息")
                 return
             }
             when (message.optString("type")) {
@@ -600,8 +609,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     mainHandler.post { if (!cancelled) callback.onChallengeVisible() }
                 }
                 "verifyLog" -> {
-                    // Value-free shape/stage only, never biz_params values.
-                    val text = message.optString("text").take(600)
+                    // Native redaction: JS text may carry URLs with
+                    // tickets; shape them and redact bare tokens.
+                    val raw = message.optString("text").take(600)
+                    val text = RunLog.redact(
+                        Regex("https?://[^\\s\"'<>]+")
+                            .replace(raw) { verifyUrlForLog(it.value) },
+                    )
                     if (text.isNotEmpty()) RunLog.warn("qishui", text)
                 }
                 "error" -> {
@@ -615,7 +629,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
 
         /** X-Ss-Stub value for passport POST bodies (md5 upper hex). */
         @JavascriptInterface
-        fun md5Upper(text: String): String = try {
+        fun md5Upper(text: String, bridgeNonce: String): String = try {
+            if (bridgeNonce != nonce) return ""
             if (text.length > 512 * 1024) return ""
             val digest = java.security.MessageDigest.getInstance("MD5")
                 .digest(text.toByteArray(Charsets.UTF_8))
@@ -640,16 +655,20 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             urlStr: String,
             headersJson: String,
             body: String,
+            bridgeNonce: String,
         ): String {
             fun reply(status: Int, text: String, type: String = ""): String =
                 JSONObject().put("status", status).put("text", text)
                     .put("contentType", type).toString()
-            if (cancelled) return reply(0, "")
+            if (cancelled || bridgeNonce != nonce) return reply(403, "")
             val uri = runCatching { java.net.URI(urlStr) }.getOrNull()
                 ?: return reply(403, "")
             val host = uri.host?.lowercase() ?: return reply(403, "")
+            val path = (uri.path ?: "").lowercase()
             if (uri.scheme?.lowercase() != "https" ||
-                uri.userInfo != null || host !in VERIFY_PROXY_HOSTS
+                uri.userInfo != null || host !in VERIFY_PROXY_HOSTS ||
+                (uri.port != -1 && uri.port != 443) ||
+                VERIFY_PROXY_PATH_PREFIXES.none { path.startsWith(it) }
             ) {
                 RunLog.warn("qishui", "汽水2046代理拒绝 host=" + host)
                 return reply(403, "")
@@ -801,8 +820,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             val header = SodaSessionStore.cookieHeaderFromHarvest(harvested)
             when {
                 SodaSessionStore.hasSession(header) -> {
-                    RunLog.info("qishui", "汽水PC客户端扫码已确认，登录态已保存")
-                    callback.onConfirmed(header)
+                    verifyConfirmedOnServer(header)
                 }
                 attempt < 5 -> mainHandler.postDelayed({ harvestCookies(attempt + 1) }, 500)
                 else -> {
@@ -816,6 +834,45 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     callback.onError("扫码已确认但没拿到登录态，请刷新二维码重试")
                 }
             }
+        }
+
+        /**
+         * A harvested sessionid is not proof: ask the server who
+         * this cookie is (pc/me, then me/profile) before saving.
+         * Only an explicit account answer confirms the login.
+         */
+        private fun verifyConfirmedOnServer(header: String) {
+            Thread {
+                val ok = listOf("pc/me", "me/profile").any { path ->
+                    runCatching {
+                        val data = http.get(
+                            http.apiUrl(path, SodaHttp.baseQuery()),
+                            explicitCookie = header,
+                            quiet = true,
+                        )
+                        SodaParsers.parseUserId(data) != null ||
+                            SodaParsers.statusCode(data) == 0
+                    }.getOrDefault(false)
+                }
+                mainHandler.post {
+                    if (cancelled) return@post
+                    if (ok) {
+                        RunLog.info(
+                            "qishui",
+                            "汽水PC客户端扫码已确认且服务端核验通过",
+                        )
+                        callback.onConfirmed(header)
+                    } else {
+                        RunLog.warn(
+                            "qishui",
+                            "汽水扫码拿到sessionid但服务端核验未通过",
+                        )
+                        callback.onError(
+                            "扫码已确认但登录态核验未通过，请刷新二维码重试",
+                        )
+                    }
+                }
+            }.apply { isDaemon = true }.start()
         }
     }
 
@@ -871,6 +928,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
 
         const val JS_INTERFACE_NAME = "PinelySodaLogin"
         const val BASE_URL = "https://api.qishui.com/passport/"
+        private val VERIFY_PROXY_PATH_PREFIXES = listOf(
+            "/passport/", "/verify/", "/captcha/", "/safe/",
+            "/account/", "/uc/", "/second_verify", "/light/",
+            "/webcast/", "/aweme/",
+        )
         private val VERIFY_PROXY_HOSTS = setOf(
             "auth.zijieapi.com", "verify.zijieapi.com",
             "verify.snssdk.com", "rmc.bytedance.com",
@@ -915,9 +977,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             if (STATIC_ASSET_EXTENSIONS.any { path.endsWith(it) }) {
                 return false
             }
-            return VERIFY_HOST_SUFFIXES.any {
+            val hostOk = VERIFY_HOST_SUFFIXES.any {
                 host == it || host.endsWith(".$it")
             }
+            val pathOk = VERIFY_PATH_MARKERS.any { path.contains(it) }
+            return hostOk && pathOk
         }
 
         /**
@@ -973,7 +1037,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             if (STATIC_ASSET_EXTENSIONS.any { path.endsWith(it) }) {
                 return "static-asset"
             }
-            return "host-not-allowlisted:$host"
+            if (VERIFY_HOST_SUFFIXES.none {
+                    host == it || host.endsWith(".$it")
+                }
+            ) {
+                return "host-not-allowlisted:$host"
+            }
+            return "path-not-verify:$host"
         }
 
         /**
@@ -989,14 +1059,14 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 ?: return false
             if (uri.userInfo != null) return false
             val scheme = uri.scheme?.lowercase() ?: return false
-            return scheme in DEEP_LINK_SCHEMES ||
-                SNS_SDK_SCHEME.matches(scheme)
+            // Only schemes with a known official owner package:
+            // generic snssdk/bytedance and other snssdk<digits>
+            // could hand the verify ticket to any app.
+            return scheme in DEEP_LINK_SCHEMES
         }
 
-        private val SNS_SDK_SCHEME = Regex("snssdk[0-9]+")
-
         private val DEEP_LINK_SCHEMES = setOf(
-            "snssdk", "qishui", "douyin", "bytedance",
+            "qishui", "douyin", "snssdk1128",
             "iesdouyin", "aweme", "luna",
             // Device log 2027-01-02: pack data.schema is an
             // sslocal:// link (ByteDance in-app local routing);
@@ -1044,16 +1114,15 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             val scheme = runCatching { java.net.URI(url).scheme }
                 .getOrNull()?.lowercase() ?: return false
             val packages = deepLinkPackages(scheme)
-            val targets: List<String?> =
-                if (packages.isEmpty()) listOf(null) else packages
-            for (pkg in targets) {
+            if (packages.isEmpty()) return false // never unpinned
+            for (pkg in packages) {
                 val intent = android.content.Intent(
                     android.content.Intent.ACTION_VIEW,
                     android.net.Uri.parse(url),
                 ).addFlags(
                     android.content.Intent.FLAG_ACTIVITY_NEW_TASK,
                 )
-                if (pkg != null) intent.setPackage(pkg)
+                intent.setPackage(pkg)
                 if (runCatching { context.startActivity(intent) }
                         .isSuccess
                 ) {
@@ -1069,16 +1138,16 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             ".woff2", ".ttf",
         )
 
+        // Passport/verify pages only — static CDN suffixes are
+        // component assets, never pages to open with the bridge.
         private val VERIFY_HOST_SUFFIXES = listOf(
             "douyin.com", "qishui.com", "iesdouyin.com",
-            "snssdk.com", "bytedance.com", "byteoversea.com",
-            "zijieapi.com", "bytedance.net", "bytecdn.cn",
-            "pstatp.com", "toutiao.com", "ixigua.com",
-            "amemv.com", "byteimg.com", "ibytedtos.com",
-            "douyinpic.com", "volces.com", "byted.org",
-            "bytedanceapi.com", "douyinstatic.com", "bytegecko.com",
-            "bytedstatic.com", "bytescm.com", "bytegoofy.com",
-            "bytetos.com", "yhgfb-cn-static.com",
+            "snssdk.com", "bytedance.com", "zijieapi.com",
+            "bytedanceapi.com",
+        )
+        private val VERIFY_PATH_MARKERS = listOf(
+            "passport", "verify", "safe", "auth", "second",
+            "captcha", "account", "login",
         )
 
         fun challenge2046Message(stage: String): String =
@@ -1104,10 +1173,14 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
          * qrcode_index_url; polling uses the response token. The two
          * tickets must not be mixed up.
          */
-        fun loginPageHtml(device: SodaSessionStore.PcDevice): String =
+        fun loginPageHtml(
+            device: SodaSessionStore.PcDevice,
+            nonce: String = "",
+        ): String =
             PAGE_TEMPLATE
                 .replace("__DEVICE_ID__", device.id)
                 .replace("__INSTALL_ID__", device.install)
+                .replace("__BRIDGE_NONCE__", nonce)
 
         private val PAGE_TEMPLATE = """
             <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -1161,7 +1234,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               } catch (e) { /* best-effort shim */ }
               var api = 'https://api.qishui.com';
               var device = { id: '__DEVICE_ID__', install: '__INSTALL_ID__' };
+              var bridgeNonce = '__BRIDGE_NONCE__';
               var post = function (msg) {
+                msg.nonce = bridgeNonce;
                 window.PinelySodaLogin.postMessage(JSON.stringify(msg));
               };
               var delay = function (ms) {
@@ -1176,17 +1251,27 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   'verify.zijieapi.com': 1, 'verify.snssdk.com': 1,
                   'rmc.bytedance.com': 1, 'mssdk.bytedance.com': 1,
                   'bff-pc.qishui.com': 1 };
+                var pathPrefixes = ['/passport/', '/verify/',
+                  '/captcha/', '/safe/', '/account/', '/uc/',
+                  '/second_verify', '/light/', '/webcast/',
+                  '/aweme/'];
                 function target(addr) {
                   try {
                     var u = new URL(String(addr), location.href);
+                    var pathOk = pathPrefixes.some(function (p) {
+                      return u.pathname.toLowerCase()
+                        .indexOf(p) === 0;
+                    });
                     return u.protocol === 'https:' &&
+                      !u.username && !u.password &&
+                      (!u.port || u.port === '443') && pathOk &&
                       hosts[u.hostname] ? u.href : null;
                   } catch (e) { return null; }
                 }
                 function proxy(method, url, headers, body) {
                   var raw = window.PinelySodaLogin.httpProxy(
                     method, url, JSON.stringify(headers || {}),
-                    body == null ? '' : String(body));
+                    body == null ? '' : String(body), bridgeNonce);
                   return JSON.parse(raw);
                 }
                 var origOpen = XMLHttpRequest.prototype.open;
@@ -1348,7 +1433,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   if (typeof body === 'string' && body) {
                     try {
                       headers['x-ss-stub'] =
-                        window.PinelySodaLogin.md5Upper(body);
+                        window.PinelySodaLogin.md5Upper(body, bridgeNonce);
                     } catch (e) {}
                   }
                 }
@@ -1390,7 +1475,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // A candidate on any other host is refused natively,
               // so it must never outrank a usable deep link/page.
               var knownVerifyHost =
-                /(^|\.)(douyin\.com|qishui\.com|iesdouyin\.com|snssdk\.com|bytedance\.(com|net)|byteoversea\.com|zijieapi\.com|bytecdn\.cn|pstatp\.com|toutiao\.com|ixigua\.com|amemv\.com|byteimg\.com|ibytedtos\.com|douyinpic\.com|volces\.com|byted\.org|bytedanceapi\.com|douyinstatic\.com|bytegecko\.com|bytedstatic\.com|bytescm\.com|bytegoofy\.com|bytetos\.com|yhgfb-cn-static\.com)$/;
+                /(^|\.)(douyin\.com|qishui\.com|iesdouyin\.com|snssdk\.com|bytedance\.com|zijieapi\.com|bytedanceapi\.com)$/;
+              var verifyPathOk = function (pathname) {
+                var p = String(pathname || '').toLowerCase();
+                return ['passport', 'verify', 'safe', 'auth',
+                  'second', 'captcha', 'account', 'login']
+                  .some(function (k) { return p.indexOf(k) >= 0; });
+              };
               // How specific a field name is as a verify target:
               // dedicated verify fields first, generic url last
               // (data.url is as often a help/protocol/avatar link
@@ -1440,7 +1531,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                           found.push({ url: u.href,
                             rank: verifyFieldRank(k, p),
                             known: knownVerifyHost
-                              .test(u.hostname.toLowerCase()),
+                              .test(u.hostname.toLowerCase()) &&
+                              verifyPathOk(u.pathname),
                             order: found.length });
                         }
                       } catch (e) { /* not a URL, ignore */ }
@@ -1640,15 +1732,13 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // rank, scheme, host, extension, length, verdict.
               function packVerifyUrl(packedData) {
                 var candidates = [], diag = [], seen = {};
-                var deepSchemes = ['snssdk', 'qishui', 'douyin',
-                  'bytedance', 'iesdouyin', 'aweme', 'luna',
-                  'sslocal'];
+                // Only schemes with a known official owner
+                // package (native pins them); generic
+                // snssdk/bytedance/other snssdk<digits> refused.
+                var deepSchemes = ['qishui', 'douyin', 'snssdk1128',
+                  'iesdouyin', 'aweme', 'luna', 'sslocal'];
                 function isDeepScheme(scheme) {
-                  // Exact schemes only (snssdk<digits> is the one
-                  // patterned family); douyinevil/lunaXYZ are
-                  // lookalikes any app can register.
-                  return deepSchemes.indexOf(scheme) >= 0 ||
-                    /^snssdk[0-9]+$/.test(scheme);
+                  return deepSchemes.indexOf(scheme) >= 0;
                 }
                 function describe(field, path, v) {
                   if (typeof v !== 'string') {
@@ -1698,7 +1788,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                       diag.push(tag + ' reject=no-host');
                     } else if (u.port && u.port !== '443') {
                       diag.push(tag + ' reject=port');
-                    } else if (!knownVerifyHost.test(host)) {
+                    } else if (!knownVerifyHost.test(host) ||
+                        !verifyPathOk(u.pathname)) {
                       diag.push(tag + ' reject=unknown-host');
                     } else {
                       accept(u.href, 'page');
@@ -1840,10 +1931,28 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   if (!addr) continue;
                   try {
                     var u = new URL(addr, api);
+                    var host = u.hostname.toLowerCase();
+                    var staticHosts = { 'auth.zijieapi.com': 1,
+                      'verify.zijieapi.com': 1 };
+                    var staticSuffixes = ['.bytecdn.cn',
+                      '.pstatp.com', '.bytegecko.com',
+                      '.bytedstatic.com', '.bytescm.com',
+                      '.douyinstatic.com',
+                      '.yhgfb-cn-static.com'];
+                    var hostOk = !!staticHosts[host] ||
+                      staticSuffixes.some(function (sfx) {
+                        return host.slice(-sfx.length) === sfx;
+                      });
+                    var path = u.pathname.toLowerCase();
+                    var keywordOk = host === 'auth.zijieapi.com' ||
+                      ['verify', 'passport', 'captcha',
+                        'security', 'second'].some(function (k) {
+                          return path.indexOf(k) >= 0;
+                        });
                     if (u.protocol === 'https:' && !u.username &&
                         !u.password &&
-                        knownVerifyHost.test(
-                          u.hostname.toLowerCase())) {
+                        (!u.port || u.port === '443') && hostOk &&
+                        path.slice(-3) === '.js' && keywordOk) {
                       return u.href;
                     }
                   } catch (e) {}

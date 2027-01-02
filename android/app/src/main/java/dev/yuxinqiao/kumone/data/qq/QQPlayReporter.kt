@@ -94,10 +94,12 @@ class QQPlayReporter(
 
     /** Play finished (or skipped after [seconds] listened; <5s ignored). */
     suspend fun reportPlayFinish(track: Track, seconds: Int) {
-        if (seconds < 5) return
+        // <5s 不报, 但开播快照必须删: 留着会串到下一次同曲
+        // 播放 (账号已切也按旧账号报) 并无界堆积。
         val snapshot = synchronized(lock) {
             startSnapshots.remove(track.key)
         }
+        if (seconds < 5) return
         val uin = snapshot?.first ?: store.activeUin() ?: run {
             RunLog.warn("qq", "QQ播放上报跳过：未登录QQ音乐")
             return
@@ -274,10 +276,23 @@ class QQPlayReporter(
         uin: String,
         cookie: String,
     ): Boolean {
+        val requestCount = 2500
         val rows = tryOrNull {
-            api.recentPlays(explicitUin = uin, explicitCookie = cookie)
+            api.recentPlays(
+                requestCount = requestCount,
+                explicitUin = uin, explicitCookie = cookie,
+            )
         } ?: return false
-        val current = rows.firstOrNull { it.track.id == merged.songMid }?.plays ?: 0
+        // Absolute-value write: only a row we can see (or a short,
+        // untruncated list proving absence) gives the current
+        // count. A full page without the song may be truncated —
+        // writing plays+0 would shrink the platform count.
+        val existing = rows.firstOrNull { it.track.id == merged.songMid }
+        val current = when {
+            existing != null -> existing.plays
+            rows.size < requestCount -> 0
+            else -> return false
+        }
         val param = JSONObject().put(
             "data",
             JSONArray().put(
@@ -302,8 +317,8 @@ class QQPlayReporter(
         if (api.musicuCode(data) != 0) return false
         val verify = tryOrNull {
             api.recentPlays(explicitUin = uin, explicitCookie = cookie)
-        }
-            ?.firstOrNull { it.track.id == merged.songMid }?.plays ?: 0
+        }?.firstOrNull { it.track.id == merged.songMid }?.plays
+            ?: return false
         return verify >= current + merged.plays
     }
 

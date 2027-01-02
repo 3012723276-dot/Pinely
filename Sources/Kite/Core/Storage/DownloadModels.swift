@@ -101,6 +101,9 @@ struct DownloadNetworkState: Equatable {
     var connected: Bool
     var expensive: Bool
     var constrained: Bool
+    /// Path actually uses a Wi-Fi interface (not merely
+    /// "not expensive": wired/hotspot paths differ).
+    var isWiFi = false
     var isKnown = true
     func permits(_ job: DownloadJob) -> Bool { connected && (job.allowsMetered || (!expensive && !constrained)) }
     /// Whole albums and queues confirm on any metered path; one song only asks in Low Data Mode.
@@ -118,10 +121,58 @@ actor DownloadCatalogStore {
     func load() throws -> DownloadCatalog {
         let url = directory.appendingPathComponent("downloads.json")
         guard FileManager.default.fileExists(atPath: url.path) else { return DownloadCatalog() }
-        let catalog = try JSONDecoder().decode(DownloadCatalog.self, from: Data(contentsOf: url))
-        guard catalog.version == 1 else { throw OfflineAudioError.database("Unsupported download catalog") }
+        let data = try Data(contentsOf: url)
+        guard data.count <= 64 * 1024 * 1024 else {
+            guard ResilientJSON.quarantine(url, data: data) else {
+                throw OfflineAudioError.database("Download catalog is unreadable")
+            }
+            return DownloadCatalog()
+        }
+        if let catalog = try? JSONDecoder().decode(DownloadCatalog.self, from: data),
+           catalog.version == 1 {
+            lastRevision = catalog.revision
+            return catalog
+        }
+        // Single-point corruption must not make every download
+        // unavailable: recover jobs/collections one by one, keep a
+        // quarantined backup of the bad file, and only then let
+        // later saves write a fresh catalog.
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard ResilientJSON.quarantine(url, data: data) else {
+                throw OfflineAudioError.database("Download catalog is corrupt")
+            }
+            return DownloadCatalog()
+        }
+        func recover<Element: Decodable>(_ type: Element.Type, key: String) -> [Element] {
+            guard let entries = raw[key] as? [Any] else { return [] }
+            return entries.compactMap { entry in
+                guard JSONSerialization.isValidJSONObject(entry),
+                      let entryData = try? JSONSerialization.data(withJSONObject: entry)
+                else { return nil }
+                return try? JSONDecoder().decode(Element.self, from: entryData)
+            }
+        }
+        var catalog = DownloadCatalog()
+        catalog.revision = (raw["revision"] as? NSNumber)?.uint64Value ?? 0
+        catalog.jobs = recover(DownloadJob.self, key: "jobs")
+        catalog.collections = recover(DownloadCollection.self, key: "collections")
+        guard ResilientJSON.quarantine(url, data: data) else {
+            throw OfflineAudioError.database("Download catalog is corrupt")
+        }
         lastRevision = catalog.revision
         return catalog
+    }
+
+    /// Resume files whose job no longer exists are orphans; drop them.
+    func removeOrphanResumeData(keeping jobIDs: Set<UUID>) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.pathExtension == "resume" {
+            let name = file.deletingPathExtension().lastPathComponent
+            if let id = UUID(uuidString: name), !jobIDs.contains(id) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     func save(_ catalog: DownloadCatalog) throws {

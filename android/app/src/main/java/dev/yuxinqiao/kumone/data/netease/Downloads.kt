@@ -73,6 +73,10 @@ data class DownloadRecord(
     val errorMessage: String? = null,
     val createdAtMs: Long = System.currentTimeMillis(),
     val completedAtMs: Long? = null,
+    /** Owning transfer's part-file token: each job writes its own
+     *  `<file>.part.<token>`, so a cancelled old job can never
+     *  write into a re-download's part file. */
+    val partToken: String? = null,
 ) {
     val progress: Float?
         get() = if (expectedBytes > 0L) {
@@ -89,8 +93,9 @@ class DownloadManager(
     /** Resolves a full-track downloadable URL (never a preview). */
     private val urlResolver: suspend (Track) -> String,
 ) {
+    private val appContext = context.applicationContext
     private val directory = File(
-        context.applicationContext.filesDir, "downloads",
+        appContext.filesDir, "downloads",
     ).apply { mkdirs() }
     private val indexFile = File(directory, "index.json")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -103,6 +108,8 @@ class DownloadManager(
     private val jobsLock = Any()
     private val jobs = mutableMapOf<String, Job>()
     private val jobTokens = mutableMapOf<String, Any>()
+    private val activeConnections =
+        mutableMapOf<String, HttpURLConnection>()
     private val persistLock = Any()
     // 下载全部 used to launch every transfer at once (a whole
     // playlist = hundreds of sockets/files). Cap real transfers;
@@ -208,6 +215,10 @@ class DownloadManager(
 
     /** Pause: cancels the transfer, keeps the `.part` file for resume. */
     fun pause(track: Track) {
+        // Disconnect first: cancel alone leaves a blocked read
+        // holding the part file until readTimeout.
+        synchronized(jobsLock) { activeConnections.remove(track.key) }
+            ?.disconnect()
         synchronized(jobsLock) {
             jobTokens.remove(track.key)
             jobs.remove(track.key)
@@ -226,14 +237,20 @@ class DownloadManager(
 
     /** Remove the record and its files (complete + partial). */
     fun delete(track: Track) {
+        synchronized(jobsLock) { activeConnections.remove(track.key) }
+            ?.disconnect()
         synchronized(jobsLock) {
             jobTokens.remove(track.key)
             jobs.remove(track.key)
         }?.cancel()
         recordFor(track)?.let { record ->
             fileFor(record).delete()
+            // Only this record's token part (+ legacy canonical):
+            // a successor job's part must survive the delete.
             partFileFor(record).delete()
             metaFileFor(record).delete()
+            File(directory, record.fileName + ".part").delete()
+            File(directory, record.fileName + ".part.meta").delete()
         }
         _records.update { list -> list.filterNot { it.track.key == track.key } }
         persist()
@@ -246,11 +263,17 @@ class DownloadManager(
                 jobTokens.clear()
             }
         }
+        synchronized(jobsLock) {
+            activeConnections.values.forEach { it.disconnect() }
+            activeConnections.clear()
+        }
         running.forEach { it.cancel() }
         _records.value.forEach { record ->
             fileFor(record).delete()
             partFileFor(record).delete()
             metaFileFor(record).delete()
+            File(directory, record.fileName + ".part").delete()
+            File(directory, record.fileName + ".part.meta").delete()
         }
         _records.value = emptyList()
         persist()
@@ -258,16 +281,26 @@ class DownloadManager(
 
     private fun startJob(record: DownloadRecord) {
         val token = Any()
+        val adoptToken = record.partToken
+        val jobRecord = record.copy(
+            partToken = java.util.UUID.randomUUID().toString(),
+        )
+        upsert(jobRecord)
         val previous = synchronized(jobsLock) {
             jobTokens[record.track.key] = token
             jobs.remove(record.track.key)
         }
+        synchronized(jobsLock) {
+            activeConnections.remove(record.track.key)
+        }?.disconnect()
         previous?.cancel()
         val job = scope.launch {
             try {
                 // Concurrency cap: excess downloads stay QUEUED here
                 // instead of all transferring at once.
-                downloadSemaphore.withPermit { download(record, token) }
+                downloadSemaphore.withPermit {
+                    download(jobRecord, token, adoptToken)
+                }
             } catch (error: CancellationException) {
                 // pause()/delete() already updated the record.
                 throw error
@@ -331,7 +364,32 @@ class DownloadManager(
     )
 
     private fun metaFileFor(record: DownloadRecord): File =
-        File(directory, record.fileName + ".part.meta")
+        File(directory, partFileFor(record).name + ".meta")
+
+    /** Resume adoption: move the previous job's part (or the
+     *  legacy canonical .part) onto this job's token part. */
+    private fun adoptPartFile(record: DownloadRecord, adoptToken: String?) {
+        val own = partFileFor(record)
+        if (own.exists()) return
+        val candidates = listOfNotNull(
+            adoptToken?.let {
+                File(directory, record.fileName + ".part." + it)
+            },
+            File(directory, record.fileName + ".part"),
+        )
+        for (candidate in candidates) {
+            if (candidate.exists() && candidate != own) {
+                if (candidate.renameTo(own)) {
+                    val candidateMeta =
+                        File(directory, candidate.name + ".meta")
+                    if (candidateMeta.exists()) {
+                        candidateMeta.renameTo(metaFileFor(record))
+                    }
+                    return
+                }
+            }
+        }
+    }
 
     private fun readPartMeta(record: DownloadRecord): PartMeta? = runCatching {
         val file = metaFileFor(record)
@@ -364,7 +422,12 @@ class DownloadManager(
         }
     }
 
-    private suspend fun download(initial: DownloadRecord, token: Any) {
+    private suspend fun download(
+        initial: DownloadRecord,
+        token: Any,
+        adoptToken: String? = null,
+    ) {
+        adoptPartFile(initial, adoptToken)
         var record = initial.copy(status = DownloadStatus.RESOLVING)
         upsert(record)
         val resolved = urlResolver(record.track).trim()
@@ -415,8 +478,14 @@ class DownloadManager(
                     }
                 }
             }
+            synchronized(jobsLock) {
+                activeConnections[record.track.key] = connection
+            }
             try {
                 val status = connection.responseCode
+                if (connection.url.protocol != "https") {
+                    error("下载地址不可用（重定向降级）")
+                }
                 if (status == 416 && existingBytes > 0L) {
                     // Range beyond EOF: complete only if the bound
                     // expected size says the part already is whole.
@@ -468,6 +537,9 @@ class DownloadManager(
                     append -> meta?.expectedBytes ?: 0L
                     else -> 0L
                 }
+                if (expected > MAX_DOWNLOAD_BYTES) {
+                    error("下载文件过大，已拒绝")
+                }
                 // Bind the .part before transferring so a pause /
                 // process death resumes against this exact encode.
                 writePartMeta(
@@ -499,6 +571,11 @@ class DownloadManager(
                             if (read < 0) break
                             output.write(buffer, 0, read)
                             received += read
+                            if (received > MAX_DOWNLOAD_BYTES) {
+                                partFile.delete()
+                                metaFileFor(record).delete()
+                                error("下载文件过大，已拒绝")
+                            }
                             if (received - lastPersisted >= 256 * 1024L) {
                                 lastPersisted = received
                                 record = record.copy(receivedBytes = received)
@@ -521,6 +598,13 @@ class DownloadManager(
                 finalizeDownload(record, partFile, received, token)
                 return
             } finally {
+                synchronized(jobsLock) {
+                    if (activeConnections[record.track.key] ===
+                        connection
+                    ) {
+                        activeConnections.remove(record.track.key)
+                    }
+                }
                 connection.disconnect()
             }
         }
@@ -533,8 +617,23 @@ class DownloadManager(
         token: Any,
     ) {
         val source = File(Uri.parse(fileUrl).path.orEmpty())
+        // Only the Soda decrypt cache may be copied: an arbitrary
+        // file:// resolver result must not exfiltrate local files
+        // into the downloads folder.
+        val decryptDir = File(appContext.cacheDir, "PinelySodaDecrypted")
+            .canonicalFile
+        val canonicalSource = runCatching { source.canonicalFile }
+            .getOrNull()
+        if (canonicalSource == null ||
+            canonicalSource.parentFile != decryptDir
+        ) {
+            error("下载源文件不可信")
+        }
         if (!source.isFile || source.length() <= 0L) {
             error("汽水解密文件不存在，无法下载")
+        }
+        if (source.length() > MAX_DOWNLOAD_BYTES) {
+            error("下载文件过大，已拒绝")
         }
         val partFile = partFileFor(initial)
         if (source.canonicalPath == partFile.canonicalPath ||
@@ -622,7 +721,14 @@ class DownloadManager(
     private fun fileFor(record: DownloadRecord): File = File(directory, record.fileName)
 
     private fun partFileFor(record: DownloadRecord): File =
-        File(directory, record.fileName + ".part")
+        if (record.partToken.isNullOrBlank()) {
+            File(directory, record.fileName + ".part")
+        } else {
+            File(
+                directory,
+                record.fileName + ".part." + record.partToken,
+            )
+        }
 
     private fun fileNameFor(track: Track): String {
         val safeId = track.id.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -689,6 +795,10 @@ class DownloadManager(
                         createdAtMs = obj.optLong("createdAtMs"),
                         completedAtMs = obj.optLong("completedAtMs")
                             .takeIf { it > 0L },
+                        partToken = obj.optString("partToken")
+                            .takeIf {
+                                it.matches(Regex("[A-Za-z0-9-]{1,64}"))
+                            },
                     ),
                 )
             }
@@ -719,7 +829,8 @@ class DownloadManager(
                     .put("quality", record.quality)
                     .put("errorMessage", record.errorMessage ?: "")
                     .put("createdAtMs", record.createdAtMs)
-                    .put("completedAtMs", record.completedAtMs ?: 0L),
+                    .put("completedAtMs", record.completedAtMs ?: 0L)
+                    .put("partToken", record.partToken ?: ""),
             )
         }
         if (DurableStore.blocksEmptyFileOverwrite(
@@ -735,6 +846,7 @@ class DownloadManager(
 
     private companion object {
         const val MAX_CONCURRENT_DOWNLOADS = 3
+        const val MAX_DOWNLOAD_BYTES = 512L * 1024 * 1024
     }
 }
 

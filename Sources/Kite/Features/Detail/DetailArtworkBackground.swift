@@ -77,7 +77,7 @@ struct DetailArtworkBackground: View {
 
     private var customCoverData: Data? {
         guard let likedCoverPlatformID else { return nil }
-        return likedCovers.covers[likedCoverPlatformID]
+        return likedCovers.cover(for: likedCoverPlatformID)
     }
 
     private var taskKey: String {

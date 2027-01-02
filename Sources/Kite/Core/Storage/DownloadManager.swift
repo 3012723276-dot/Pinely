@@ -218,6 +218,7 @@ final class DownloadManager: ObservableObject {
             let discarded = catalog.jobs.filter { $0.owners.isEmpty && $0.status == .cancelled }
             catalog.jobs.removeAll { $0.owners.isEmpty && $0.status == .cancelled }
             for job in discarded { try? await persistence.saveResumeData(nil, jobID: job.id) }
+            await persistence.removeOrphanResumeData(keeping: Set(catalog.jobs.map(\.id)))
             let received = await transport.restoreTasks()
             let existing = Set(received.keys)
             let receipts = try transport.completedDownloads()
@@ -817,7 +818,9 @@ final class DownloadManager: ObservableObject {
             let job = catalog.jobs[i]
             transport.cancel(token: token)
             await store.releaseDownloadReservation(token: token)
-            guard current(job) else { return }
+            // Persist resume data even when the account switched
+            // mid-transfer; gating this on current(job) threw away
+            // another account's resumable progress.
             if let resumeData { try? await persistence.saveResumeData(resumeData, jobID: job.id) }
             guard current(job) else { return }
             if ConnectivityFailure.matches(NSError(domain: domain, code: code)) {
@@ -835,10 +838,11 @@ final class DownloadManager: ObservableObject {
                 } else { await fail(job: job, error: NSError(domain: domain, code: code)) }
             }
         case .backgroundEventsFinished:
-            // Register the next small batch with the system before handing
-            // execution back to iOS; metadata work does not delay this handoff.
-            let preparing = Array(workers.values)
-            for worker in preparing { await worker.task.value }
+            // Hand execution back promptly: waiting for every
+            // prepare worker (network resolves included) can blow
+            // the background-events budget. Workers keep running;
+            // any transfer they start is a background-session task
+            // the system owns, and state is persisted below.
             try? await persist()
             backgroundEventsDelivered = true
             finishBackgroundEventsIfPossible()
@@ -1108,7 +1112,7 @@ final class DownloadManager: ObservableObject {
     private func monitorNetwork() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let value = DownloadNetworkState(connected: path.status == .satisfied, expensive: path.isExpensive, constrained: path.isConstrained)
+            let value = DownloadNetworkState(connected: path.status == .satisfied, expensive: path.isExpensive, constrained: path.isConstrained, isWiFi: path.usesInterfaceType(.wifi))
             Task { @MainActor in self?.setNetwork(value) }
         }
         monitor.start(queue: DispatchQueue(label: "im.missuo.Kite.download-network"))

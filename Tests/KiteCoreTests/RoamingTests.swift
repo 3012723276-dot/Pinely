@@ -110,6 +110,18 @@ struct RoamingTests {
         #expect(played.first?["media_id"] as? String == "111")
         #expect(played.first?["played_mills"] as? Int == -1)
 
+        // Played batch tracks carry real ms, not queued -1.
+        let playedBody = SodaMusicClient.roamingFeedBody(
+            mode: .dj, totalCount: 4, modeCount: 3,
+            currentModeCount: 3, isFirstRequest: false,
+            queuedTrackIDs: ["111", "222"],
+            playedTrackMS: ["111": 61_000],
+            now: 1_700_000_000)
+        let playedRows = try #require(
+            playedBody["played_media"] as? [[String: Any]])
+        #expect(playedRows[0]["played_mills"] as? Int == 61_000)
+        #expect(playedRows[1]["played_mills"] as? Int == -1)
+
         let familiar = SodaMusicClient.roamingFeedBody(
             mode: .familiar, totalCount: 1, modeCount: 1,
             currentModeCount: 1, isFirstRequest: true,

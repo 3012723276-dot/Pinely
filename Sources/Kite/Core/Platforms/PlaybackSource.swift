@@ -113,6 +113,51 @@ enum PlaybackSourceID: String, CaseIterable, Identifiable, Codable {
         return [manual] + order.filter { $0 != manual }
     }
 
+    /// Cross-platform fallback chain modelled on the actual
+    /// 查看音源 rows and their switches, not just token
+    /// positions: a source the user switched off does not
+    /// appear at all (turning pyncmd off removes the 网易云
+    /// fallback leg, it does not merely demote it), and the
+    /// 插件 leg's position comes from the first enabled
+    /// user-imported plugin — the bundled Dialen/星海 audio
+    /// sources are not search platforms and must not claim
+    /// (or hold) the plugin slot. `enabledPluginIDs` is the
+    /// set of enabled, search-capable, non-bundled plugins;
+    /// the plugin leg also requires the global plugin switch.
+    static func fallbackChain(
+        manual: PlaybackSourceID?,
+        tokens: [String],
+        enabledBuiltins: Set<AudioSourceID>,
+        pluginSourcesEnabled: Bool,
+        enabledPluginIDs: Set<String>
+    ) -> [PlaybackSourceID] {
+        var seen = Set<PlaybackSourceID>()
+        var chain: [PlaybackSourceID] = []
+        func append(_ source: PlaybackSourceID) {
+            if seen.insert(source).inserted { chain.append(source) }
+        }
+        for token in tokens {
+            switch token {
+            case "builtin:qqmusic":
+                if enabledBuiltins.contains(.qqmusic) { append(.qqmusic) }
+            case "builtin:qishui":
+                if enabledBuiltins.contains(.qishui) { append(.qishui) }
+            case "builtin:pyncmd":
+                if enabledBuiltins.contains(.pyncmd) { append(.netease) }
+            default:
+                if token.hasPrefix("plugin:"), pluginSourcesEnabled,
+                   enabledPluginIDs.contains(
+                       String(token.dropFirst("plugin:".count))) {
+                    append(.plugin)
+                }
+            }
+        }
+        // A manual pin only reorders legs that are enabled;
+        // it never resurrects a switched-off source.
+        guard let manual, chain.contains(manual) else { return chain }
+        return [manual] + chain.filter { $0 != manual }
+    }
+
     /// Player-menu order: the source in use first (checked), then the
     /// remaining sources in the user's order.
     static func menuOrder(current: PlaybackSourceID?,
@@ -199,70 +244,134 @@ enum PlaybackSourceMatcher {
     }
 
     static func normalized(_ text: String) -> String {
-        var result = ""
-        var depth = 0
-        for character in text.lowercased() {
-            if "（(".contains(character) { depth += 1; continue }
-            if "）)".contains(character) { depth = max(0, depth - 1); continue }
-            guard depth == 0 else { continue }
-            if character.isLetter || character.isNumber {
-                result.append(character)
-            }
-        }
-        return result
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive,
+                                .widthInsensitive], locale: .current)
+            .filter { $0.isLetter || $0.isNumber }
+            .lowercased()
     }
 
-    /// Score for a candidate against the wanted song, nil = no match.
-    static func score(wanted: Candidate, candidate: Candidate) -> Int? {
+    /// Title with bracketed suffixes removed ("Song (Live)"
+    /// -> "song"). Only used together with the version-marker
+    /// check below: stripping brackets alone let a Live /
+    /// 伴奏 / 翻唱 / Remix version match the studio track.
+    private static func baseTitle(_ text: String) -> String {
+        var result = ""
+        var depth = 0
+        for character in text {
+            if "（(【[".contains(character) { depth += 1; continue }
+            if "）)】]".contains(character) {
+                depth = max(0, depth - 1); continue
+            }
+            if depth == 0 { result.append(character) }
+        }
+        return normalized(result)
+    }
+
+    /// Latin version markers match on token boundaries only
+    /// ("live" in "Alive" / "olive" is not a marker); CJK
+    /// markers have no word boundaries to respect.
+    private static let latinVersionMarkers: Set<String> = [
+        "live", "remix", "cover", "instrumental", "karaoke",
+        "acoustic", "unplugged", "demo", "dj", "inst",
+        "offvocal", "remaster", "remastered",
+    ]
+    private static let cjkVersionMarkers = [
+        "伴奏", "翻唱", "现场", "纯音乐", "演奏版", "钢琴版",
+    ]
+
+    static func versionMarkers(in title: String) -> Set<String> {
+        let folded = title.folding(
+            options: [.caseInsensitive, .diacriticInsensitive,
+                      .widthInsensitive], locale: .current)
+            .lowercased()
+        let tokens = folded.split {
+            !$0.isLetter && !$0.isNumber
+        }.map(String.init)
+        var markers = Set(tokens.filter(latinVersionMarkers.contains))
+        // "off vocal" as two tokens.
+        if zip(tokens, tokens.dropFirst()).contains(
+            where: { $0 == "off" && $1 == "vocal" }) {
+            markers.insert("offvocal")
+        }
+        for marker in cjkVersionMarkers where folded.contains(marker) {
+            markers.insert(marker)
+        }
+        return markers
+    }
+
+    private static func artistParts(_ artist: String) -> [String] {
+        artist
+            .replacingOccurrences(
+                of: #"(?i)\b(feat\.?|ft\.?|featuring|with)\b"#,
+                with: "/", options: .regularExpression)
+            .split(whereSeparator: { "/、,&;；".contains($0) })
+            .map { normalized(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Score for a candidate against the wanted song, nil = no
+    /// match. Strict by design (user rule): the full title
+    /// must be equal, or the bracket-stripped title equal with
+    /// identical version markers (Live/伴奏/翻唱/Remix…);
+    /// partial-title containment never matches; an empty
+    /// artist or an unknown duration on either side never
+    /// matches. Exact-title candidates outrank bracket
+    /// variants.
+    static func score(wanted: Candidate, candidate: Candidate,
+                      durationToleranceMS: Int = 15_000) -> Int? {
+        guard versionMarkers(in: wanted.title)
+                == versionMarkers(in: candidate.title)
+        else { return nil }
         let wantedTitle = normalized(wanted.title)
         let title = normalized(candidate.title)
         guard !wantedTitle.isEmpty, !title.isEmpty else { return nil }
         var score: Int
         if title == wantedTitle {
             score = 100
-        } else if title.contains(wantedTitle) || wantedTitle.contains(title) {
-            score = 70
+        } else if baseTitle(candidate.title) == baseTitle(wanted.title),
+                  !baseTitle(wanted.title).isEmpty {
+            score = 90
         } else {
             return nil
         }
-        let wantedArtist = normalized(wanted.artist)
-        let artist = normalized(candidate.artist)
-        if !wantedArtist.isEmpty, !artist.isEmpty {
-            if artist == wantedArtist {
-                score += 40
-            } else if artist.contains(wantedArtist)
-                        || wantedArtist.contains(artist) {
-                score += 25
-            } else {
-                // Split multi-artist strings and accept any overlap.
-                let wantedParts = wanted.artist
-                    .split(whereSeparator: { "/、,&".contains($0) })
-                    .map { normalized(String($0)) }
-                    .filter { !$0.isEmpty }
-                guard wantedParts.contains(where: { artist.contains($0) })
-                else { return nil }
-                score += 15
-            }
+        let wantedParts = artistParts(wanted.artist)
+        let parts = artistParts(candidate.artist)
+        guard !wantedParts.isEmpty, !parts.isEmpty else { return nil }
+        if normalized(candidate.artist) == normalized(wanted.artist) {
+            score += 40
+        } else if !Set(wantedParts).isDisjoint(with: parts) {
+            // Exact part equality, not substring containment
+            // ("A" must not match "ABC").
+            score += 25
+        } else {
+            return nil
         }
-        if wanted.durationMS > 0, candidate.durationMS > 0 {
-            let diff = abs(wanted.durationMS - candidate.durationMS)
-            if diff > 15_000 { return nil }
-            score += diff <= 3_000 ? 20 : 5
-        }
+        guard wanted.durationMS > 0, candidate.durationMS > 0
+        else { return nil }
+        let diff = abs(wanted.durationMS - candidate.durationMS)
+        if diff > durationToleranceMS { return nil }
+        score += diff <= 3_000 ? 20 : 5
         return score
+    }
+
+    /// All matching candidate indices, best first (exact
+    /// title before bracket variants), so callers can walk
+    /// past a candidate whose stream fails instead of only
+    /// ever trying the single best.
+    static func rankedIndices(wanted: Candidate,
+                              candidates: [Candidate]) -> [Int] {
+        candidates.enumerated()
+            .compactMap { index, candidate in
+                score(wanted: wanted, candidate: candidate)
+                    .map { (index: index, score: $0) }
+            }
+            .sorted { $0.score > $1.score }
+            .map(\.index)
     }
 
     static func bestIndex(wanted: Candidate,
                           candidates: [Candidate]) -> Int? {
-        var best: (index: Int, score: Int)?
-        for (index, candidate) in candidates.enumerated() {
-            guard let score = score(wanted: wanted, candidate: candidate)
-            else { continue }
-            if best == nil || score > best!.score {
-                best = (index, score)
-            }
-        }
-        return best?.index
+        rankedIndices(wanted: wanted, candidates: candidates).first
     }
 
     // MARK: - Live matching
@@ -281,12 +390,57 @@ enum PlaybackSourceMatcher {
     /// misses for 5 (a platform may add the song, or the search may
     /// have failed transiently).
     @MainActor
-    private static var matchCache: [String: (track: Track?, at: Date)] = [:]
+    private static var matchCache: [String: (tracks: [Track], at: Date)] = [:]
 
+    /// Cache identity includes who is logged in and which
+    /// sources/plugins are switched on: a match (especially a
+    /// miss) found under one account or switch state must not
+    /// be served under another.
+    @MainActor
     private static func cacheKey(_ track: Track,
                                  _ source: PlaybackSourceID) -> String {
-        "\(source.rawValue)|\(normalized(track.name))|"
+        let settings = SettingsManager.shared
+        let pluginIDs = AggregatePlatformService
+            .enabledPlugins(capability: .search).map(\.id).sorted()
+        let scope = [
+            NeteaseClient.shared.authenticationFingerprint ?? "anon",
+            PlatformAccountStore.activeQQAccountID ?? "anon",
+            PlatformAccountStore.activeQishuiAccountID ?? "anon",
+            settings.enabledAudioSourceIDs.map(\.rawValue)
+                .sorted().joined(separator: ","),
+            settings.enablePluginAudioSources ? "plugin-on" : "plugin-off",
+            pluginIDs.joined(separator: ","),
+        ].joined(separator: "|")
+        return "\(source.rawValue)|\(scope)|\(normalized(track.name))|"
             + "\(normalized(track.artistNames))|\(track.durationMS / 1000)"
+            + "|\(versionMarkers(in: track.name).sorted().joined(separator: ","))"
+    }
+
+    /// All strict matches on `source`, best first, so a
+    /// caller whose first candidate will not stream can try
+    /// the next instead of giving up on the platform.
+    @MainActor
+    static func matches(_ track: Track,
+                        on source: PlaybackSourceID) async -> [Track] {
+        if PlaybackSourceID.of(track) == source { return [track] }
+        let key = cacheKey(track, source)
+        if let cached = matchCache[key] {
+            let ttl: TimeInterval = cached.tracks.isEmpty ? 60 : 1800
+            if Date().timeIntervalSince(cached.at) < ttl {
+                return cached.tracks
+            }
+            matchCache[key] = nil
+        }
+        // A failed search is not a miss: it is not cached at
+        // all, so the next attempt retries instead of serving
+        // a poisoned negative for minutes.
+        guard let result = await matchesUncached(track, on: source)
+        else { return [] }
+        if !Task.isCancelled {
+            if matchCache.count > 300 { matchCache.removeAll() }
+            matchCache[key] = (result, Date())
+        }
+        return result
     }
 
     /// The same song on `source`, or nil when that platform has no
@@ -295,23 +449,7 @@ enum PlaybackSourceMatcher {
     @MainActor
     static func match(_ track: Track,
                       on source: PlaybackSourceID) async -> Track? {
-        if PlaybackSourceID.of(track) == source { return track }
-        let key = cacheKey(track, source)
-        if let cached = matchCache[key] {
-            let ttl: TimeInterval = cached.track == nil ? 300 : 1800
-            if Date().timeIntervalSince(cached.at) < ttl {
-                return cached.track
-            }
-            matchCache[key] = nil
-        }
-        let result = await matchUncached(track, on: source)
-        // A cancelled lookup says nothing about the platform; do not
-        // poison the cache with its nil.
-        if !Task.isCancelled {
-            if matchCache.count > 300 { matchCache.removeAll() }
-            matchCache[key] = (result, Date())
-        }
-        return result
+        await matches(track, on: source).first
     }
 
     /// First match walking `sources` in priority order, with all
@@ -377,10 +515,12 @@ enum PlaybackSourceMatcher {
         }
     }
 
+    /// Nil means the search itself failed (not cacheable);
+    /// an empty array is a genuine no-match.
     @MainActor
-    private static func matchUncached(_ track: Track,
-                                      on source: PlaybackSourceID)
-        async -> Track? {
+    private static func matchesUncached(_ track: Track,
+                                        on source: PlaybackSourceID)
+        async -> [Track]? {
         let wanted = Candidate(title: track.name,
                                artist: track.artistNames,
                                durationMS: track.durationMS)
@@ -389,42 +529,40 @@ enum PlaybackSourceMatcher {
         switch source {
         case .netease:
             guard let result = try? await NeteaseAPI.search(
-                keyword, type: .songs, limit: 10),
+                keyword, type: .songs, limit: 30),
                 let songs = result.songs else { return nil }
             let candidates = songs.map {
                 Candidate(title: $0.name, artist: $0.artistNames,
                           durationMS: $0.durationMS)
             }
-            guard let index = bestIndex(wanted: wanted,
-                                        candidates: candidates)
-            else { return nil }
-            return songs[index]
+            return rankedIndices(wanted: wanted,
+                                 candidates: candidates)
+                .map { songs[$0] }
         case .qqmusic:
             guard let result = try? await QQMusicClient.searchSongs(
-                keyword: keyword, pageSize: 10)
+                keyword: keyword, pageSize: 30)
             else { return nil }
-            return bestRef(wanted: wanted, refs: result.tracks)
+            return rankedRefs(wanted: wanted, refs: result.tracks)
         case .qishui:
             guard let result = try? await SodaMusicClient.searchSongs(
                 keyword: keyword)
             else { return nil }
-            return bestRef(wanted: wanted, refs: result.tracks)
+            return rankedRefs(wanted: wanted, refs: result.tracks)
         case .plugin:
             let groups = await AggregatePlatformService.search(
                 keyword: keyword, includeQQ: false, includePlugins: true)
             let refs = groups.flatMap(\.tracks)
-            return bestRef(wanted: wanted, refs: refs)
+            return rankedRefs(wanted: wanted, refs: refs)
         }
     }
 
-    private static func bestRef(wanted: Candidate,
-                                refs: [PlatformTrackRef]) -> Track? {
+    private static func rankedRefs(wanted: Candidate,
+                                   refs: [PlatformTrackRef]) -> [Track] {
         let candidates = refs.map {
             Candidate(title: $0.title, artist: $0.artist,
                       durationMS: $0.durationMS ?? 0)
         }
-        guard let index = bestIndex(wanted: wanted, candidates: candidates)
-        else { return nil }
-        return Track(platformRef: refs[index])
+        return rankedIndices(wanted: wanted, candidates: candidates)
+            .map { Track(platformRef: refs[$0]) }
     }
 }

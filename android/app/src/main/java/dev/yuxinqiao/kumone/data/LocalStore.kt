@@ -12,7 +12,8 @@ import org.json.JSONObject
  * platform client's own session store, never here.
  */
 class LocalStore(context: Context) {
-    private val prefs = context.applicationContext
+    private val appContext = context.applicationContext
+    private val prefs = appContext
         .getSharedPreferences("pinely-local", Context.MODE_PRIVATE)
 
     // ---- favorites ----
@@ -21,7 +22,7 @@ class LocalStore(context: Context) {
     fun isFavorite(track: Track): Boolean = favorites().any { it.key == track.key }
 
     /** Returns true if the track is now a favorite. */
-    fun toggleFavorite(track: Track): Boolean {
+    fun toggleFavorite(track: Track): Boolean = synchronized(LOCK) {
         val current = favorites().toMutableList()
         val existing = current.indexOfFirst { it.key == track.key }
         return if (existing >= 0) {
@@ -39,16 +40,21 @@ class LocalStore(context: Context) {
     fun recentPlays(): List<Track> = readTracks(KEY_RECENT)
 
     fun recordRecent(track: Track) {
-        val current = recentPlays().filterNot { it.key == track.key }.toMutableList()
-        current.add(0, track)
-        writeTracks(KEY_RECENT, current.take(200))
+        synchronized(LOCK) {
+            val current = recentPlays()
+                .filterNot { it.key == track.key }.toMutableList()
+            current.add(0, track)
+            writeTracks(KEY_RECENT, current.take(200))
+        }
     }
 
     // ---- queue snapshot ----
     fun saveQueue(tracks: List<Track>, index: Int) {
-        writeTracks(KEY_QUEUE, tracks)
-        if (!prefs.edit().putInt(KEY_QUEUE_INDEX, index).commit()) {
-            RunLog.warn("store", "播放队列位置保存失败（commit 未成功）")
+        synchronized(LOCK) {
+            writeTracks(KEY_QUEUE, tracks)
+            if (!prefs.edit().putInt(KEY_QUEUE_INDEX, index).commit()) {
+                RunLog.warn("store", "播放队列位置保存失败（commit 未成功）")
+            }
         }
     }
 
@@ -56,7 +62,7 @@ class LocalStore(context: Context) {
         val tracks = readTracks(KEY_QUEUE)
         // A crash between the two writes can leave a stale index;
         // clamp instead of trusting it past the queue end.
-        val index = prefs.getInt(KEY_QUEUE_INDEX, 0)
+        val index = DurableStore.safeInt(prefs, KEY_QUEUE_INDEX, 0)
             .coerceIn(0, maxOf(0, tracks.size - 1))
         return tracks to index
     }
@@ -66,7 +72,9 @@ class LocalStore(context: Context) {
      *  It must never influence playback-source order (iOS rule). */
     var commonPlatform: MusicPlatform
         get() = runCatching {
-            MusicPlatform.valueOf(prefs.getString(KEY_COMMON_PLATFORM, null) ?: "")
+            MusicPlatform.valueOf(
+                DurableStore.safeString(prefs, KEY_COMMON_PLATFORM) ?: "",
+            )
         }.getOrDefault(MusicPlatform.NETEASE)
         set(value) {
             prefs.edit().putString(KEY_COMMON_PLATFORM, value.name).apply()
@@ -79,7 +87,9 @@ class LocalStore(context: Context) {
     var selectedAccountPlatform: MusicPlatform?
         get() = runCatching {
             MusicPlatform.valueOf(
-                prefs.getString(KEY_SELECTED_ACCOUNT_PLATFORM, null) ?: "",
+                DurableStore.safeString(
+                    prefs, KEY_SELECTED_ACCOUNT_PLATFORM,
+                ) ?: "",
             )
         }.getOrNull()
         set(value) {
@@ -90,13 +100,15 @@ class LocalStore(context: Context) {
         }
 
     fun audioSources(): List<AudioSourceItem> {
-        val raw = prefs.getString(KEY_AUDIO_SOURCES, null)
+        val raw = DurableStore.safeString(prefs, KEY_AUDIO_SOURCES)
         if (raw == null) {
             // Fresh install: rows are seeded in the new default order
             // (QQ / 汽水 / 星海 / Dialen / pyncmd / 酷狗·酷我), so the
             // one-time old-default migration below must never fire on
             // an order this user later sorts by hand.
-            if (!prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) {
+            if (!DurableStore.safeBoolean(
+                    prefs, KEY_AUDIO_ORDER_MIGRATED, false,
+                )) {
                 prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
             }
             return AudioSources.defaults
@@ -153,13 +165,17 @@ class LocalStore(context: Context) {
             // unmigrated old default and got reordered under them.
             // The corrupt raw value is left in place until the user
             // actually changes something (saveAudioSources overwrites).
-            if (!prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) {
+            if (!DurableStore.safeBoolean(
+                    prefs, KEY_AUDIO_ORDER_MIGRATED, false,
+                )) {
                 prefs.edit().putBoolean(KEY_AUDIO_ORDER_MIGRATED, true).apply()
             }
             return AudioSources.defaults
         }
         if (droppedRows > 0 &&
-            !prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)
+            !DurableStore.safeBoolean(
+                    prefs, KEY_AUDIO_ORDER_MIGRATED, false,
+                )
         ) {
             // Partially corrupt archive: the salvaged order is the
             // user's, never migration material — a dropped row could
@@ -213,7 +229,9 @@ class LocalStore(context: Context) {
     private fun migrateBundledDefaultOrderOnce(
         saved: List<AudioSourceItem>,
     ): List<AudioSourceItem> {
-        if (prefs.getBoolean(KEY_AUDIO_ORDER_MIGRATED, false)) return saved
+        if (DurableStore.safeBoolean(
+                    prefs, KEY_AUDIO_ORDER_MIGRATED, false,
+                )) return saved
         val bundledIds = saved.map { it.id }
             .filter { it in OLD_DEFAULT_AUDIO_SOURCE_ID_SET }
         if (bundledIds != OLD_DEFAULT_AUDIO_SOURCE_IDS) {
@@ -241,6 +259,10 @@ class LocalStore(context: Context) {
     }
 
     fun saveAudioSources(items: List<AudioSourceItem>) {
+        synchronized(LOCK) { saveAudioSourcesLocked(items) }
+    }
+
+    private fun saveAudioSourcesLocked(items: List<AudioSourceItem>) {
         val array = JSONArray()
         items.forEach { item ->
             array.put(
@@ -268,7 +290,8 @@ class LocalStore(context: Context) {
 
     // ---- account slots ----
     fun accountSlots(platform: MusicPlatform? = null): List<AccountSlot> {
-        val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
+        val raw = DurableStore.safeString(prefs, KEY_ACCOUNTS)
+            ?: return emptyList()
         // Row-by-row salvage: one corrupt slot must not empty the
         // whole UI list — an empty list used to make
         // NeteaseRepository.syncAccountSlot delete every saved
@@ -287,6 +310,20 @@ class LocalStore(context: Context) {
                     customNickname = obj.optString("customNickname").takeIf { it.isNotBlank() },
                     customAvatarUri = obj.optString("customAvatarUri").takeIf { it.isNotBlank() },
                     active = obj.optBoolean("active"),
+                    accountHandle = obj.optString("accountHandle")
+                        .takeIf { it.isNotBlank() },
+                    membership = obj.optJSONObject("membership")
+                        ?.let { m ->
+                            MembershipKind.entries.firstOrNull {
+                                it.name == m.optString("kind")
+                            }?.let { kind ->
+                                MembershipBadgeInfo(
+                                    kind,
+                                    m.optInt("level", 0)
+                                        .takeIf { level -> level > 0 },
+                                )
+                            }
+                        },
                 )
             }.getOrNull().also { if (it == null) dropped++ }
         }.distinctBy { it.platform to it.id }
@@ -298,26 +335,55 @@ class LocalStore(context: Context) {
 
     /** Insert or update a slot without evicting other accounts. */
     fun upsertAccountSlot(slot: AccountSlot) {
-        val all = accountSlots().toMutableList()
-        val index = all.indexOfFirst { it.id == slot.id && it.platform == slot.platform }
-        if (index >= 0) all[index] = slot else all.add(slot)
-        writeAccountSlots(all)
+        synchronized(LOCK) {
+            val all = accountSlots().toMutableList()
+            val index = all.indexOfFirst {
+                it.id == slot.id && it.platform == slot.platform
+            }
+            if (index >= 0) all[index] = slot else all.add(slot)
+            writeAccountSlots(all)
+        }
     }
 
     fun removeAccountSlot(id: String, platform: MusicPlatform) {
-        writeAccountSlots(accountSlots().filterNot { it.id == id && it.platform == platform })
+        synchronized(LOCK) {
+            val removed = accountSlots().firstOrNull {
+                it.id == id && it.platform == platform
+            }
+            CredentialCipher.deleteLocalAvatarFile(
+                removed?.customAvatarUri,
+                appContext.filesDir, appContext.cacheDir,
+            )
+            // Corrupt backup may hold the deleted slot's avatar URI.
+            prefs.edit().remove("$KEY_ACCOUNTS.corrupt-backup").apply()
+            writeAccountSlots(
+                accountSlots().filterNot {
+                    it.id == id && it.platform == platform
+                },
+            )
+        }
     }
 
     fun setActiveAccount(id: String, platform: MusicPlatform) {
-        writeAccountSlots(
-            accountSlots().map {
-                if (it.platform == platform) it.copy(active = it.id == id) else it
-            },
-        )
+        synchronized(LOCK) {
+            writeAccountSlots(
+                accountSlots().map {
+                    if (it.platform == platform) {
+                        it.copy(active = it.id == id)
+                    } else {
+                        it
+                    }
+                },
+            )
+        }
     }
 
     /** Long-press edit: local-only custom nickname/avatar, never uploaded. */
     fun editAccountProfile(id: String, platform: MusicPlatform, nickname: String?, avatarUri: String?) {
+        synchronized(LOCK) { editAccountProfileLocked(id, platform, nickname, avatarUri) }
+    }
+
+    private fun editAccountProfileLocked(id: String, platform: MusicPlatform, nickname: String?, avatarUri: String?) {
         writeAccountSlots(
             accountSlots().map {
                 if (it.id == id && it.platform == platform) {
@@ -343,18 +409,29 @@ class LocalStore(context: Context) {
                     .put("avatarUrl", slot.avatarUrl ?: "")
                     .put("customNickname", slot.customNickname ?: "")
                     .put("customAvatarUri", slot.customAvatarUri ?: "")
-                    .put("active", slot.active),
+                    .put("active", slot.active)
+                    .put("accountHandle", slot.accountHandle ?: "")
+                    .apply {
+                        slot.membership?.let { info ->
+                            put(
+                                "membership",
+                                JSONObject()
+                                    .put("kind", info.kind.name)
+                                    .put("level", info.level ?: 0),
+                            )
+                        }
+                    },
             )
         }
         if (slots.isEmpty() &&
             DurableStore.blocksEmptyOverwrite(
-                prefs.getString(KEY_ACCOUNTS, null),
+                DurableStore.safeString(prefs, KEY_ACCOUNTS),
             )
         ) {
             // Load failed, not "all accounts deleted": never let an
             // incidental empty write wipe the (backed-up) archive.
             DurableStore.backupCorruptPreference(
-                prefs, KEY_ACCOUNTS, prefs.getString(KEY_ACCOUNTS, null),
+                prefs, KEY_ACCOUNTS, DurableStore.safeString(prefs, KEY_ACCOUNTS),
             )
             RunLog.warn("store", "账号列表数据损坏，已保留原数据，未用空列表覆写")
             return
@@ -366,7 +443,7 @@ class LocalStore(context: Context) {
 
     // ---- track JSON ----
     private fun readTracks(key: String): List<Track> {
-        val raw = prefs.getString(key, null) ?: return emptyList()
+        val raw = DurableStore.safeString(prefs, key) ?: return emptyList()
         // Row-by-row salvage (favorites / recent / queue): one bad
         // row drops only itself, a broken envelope still yields its
         // complete objects, and the raw archive is backed up before
@@ -418,10 +495,12 @@ class LocalStore(context: Context) {
             )
         }
         if (tracks.isEmpty() &&
-            DurableStore.blocksEmptyOverwrite(prefs.getString(key, null))
+            DurableStore.blocksEmptyOverwrite(
+                DurableStore.safeString(prefs, key),
+            )
         ) {
             DurableStore.backupCorruptPreference(
-                prefs, key, prefs.getString(key, null),
+                prefs, key, DurableStore.safeString(prefs, key),
             )
             RunLog.warn("store", "本地列表数据损坏，已保留原数据，未用空列表覆写（$key）")
             return
@@ -431,7 +510,12 @@ class LocalStore(context: Context) {
         }
     }
 
-    private companion object {
+    companion object {
+        // One lock for every LocalStore instance: favorites/recent/
+        // queue/account slots are read-modify-write, and several
+        // instances (UI + repository) used to race each other.
+        private val LOCK = Any()
+
         const val KEY_FAVORITES = "favorites"
         const val KEY_RECENT = "recent"
         const val KEY_QUEUE = "queue"

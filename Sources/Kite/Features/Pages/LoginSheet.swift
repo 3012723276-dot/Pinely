@@ -23,6 +23,7 @@ struct LoginSheet: View {
     @State private var qrImage: PlatformImage?
     @State private var unikey: String?
     @State private var pollTask: Task<Void, Never>?
+    @State private var loginGeneration = 0
 
     // SMS login
     @State private var phone = ""
@@ -194,6 +195,8 @@ struct LoginSheet: View {
     /// errors (the app being backgrounded while the user scans) instead of
     /// giving up on the first failure.
     private func startLogin(reusingKey: Bool = false) {
+        loginGeneration += 1
+        let generation = loginGeneration
         pollTask?.cancel()
         let existingKey = reusingKey ? unikey : nil
         if existingKey == nil {
@@ -209,6 +212,8 @@ struct LoginSheet: View {
                     key = existingKey
                 } else {
                     key = try await NeteaseAPI.qrKey()
+                    guard generation == loginGeneration,
+                          !Task.isCancelled else { return }
                     unikey = key
                     qrImage = Self.generateQR(from: NeteaseAPI.qrLoginURL(unikey: key))
                     phase = .waiting
@@ -225,6 +230,9 @@ struct LoginSheet: View {
                         consecutiveErrors += 1
                         if consecutiveErrors >= 15 { throw error }
                         continue
+                    }
+                    guard generation == loginGeneration else {
+                        return
                     }
                     switch check.code {
                     case 800:
@@ -368,13 +376,20 @@ struct LoginSheet: View {
     }
 
     private func loginWithCode() {
+        // SMS and QR race: whichever starts last owns
+        // the login; the QR poll is cancelled up front.
+        loginGeneration += 1
+        let generation = loginGeneration
+        pollTask?.cancel()
         smsLoggingIn = true
         smsMessage = nil
         Task {
             defer { smsLoggingIn = false }
             do {
                 try await NeteaseAPI.loginCellphone(phone: phone, captcha: code)
-                pollTask?.cancel()
+                guard generation == loginGeneration else {
+                    return
+                }
                 await account.bootstrap()
                 ToastCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"))
                 dismiss()

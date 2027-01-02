@@ -98,6 +98,15 @@ enum ListeningReportSync {
                     isSignedIn: signedIn.contains(platform),
                     syncedReport: syncedReport)
             }
+            // 网易/QQ: platform sync ONLY. No synced data
+            // means 无同步 (empty, source .synced) — local
+            // stats must never masquerade as theirs.
+            if platform == "netease" || platform == "qqmusic" {
+                return PlatformListening(
+                    platform: platform, report: .empty,
+                    source: .synced,
+                    isSignedIn: signedIn.contains(platform))
+            }
             if let localReport {
                 return PlatformListening(
                     platform: platform, report: localReport,
@@ -246,7 +255,9 @@ enum ListeningReportSync {
     /// a platform cannot answer stays on local statistics.
     static func fetchSynced(
         period: ListeningStatsStore.Period, neteaseUID: Int?,
-        qqSignedIn: Bool, qishuiSignedIn: Bool
+        qqSignedIn: Bool, qishuiSignedIn: Bool,
+        qqAccountID: String? = nil,
+        qishuiAccountID: String? = nil
     ) async -> [String: ListeningStatsStore.Report] {
         return await withTaskGroup(
             of: (String, ListeningStatsStore.Report)?.self
@@ -268,7 +279,9 @@ enum ListeningReportSync {
                     // already include them.
                     await QQMusicClient.flushPlayReportOutbox()
                     guard let rows = try? await QQMusicClient
-                        .recentPlayCounts(period: period),
+                        .recentPlayCounts(
+                            period: period,
+                            expectedAccountID: qqAccountID),
                           !rows.isEmpty else {
                         return nil
                     }
@@ -281,7 +294,10 @@ enum ListeningReportSync {
             if qishuiSignedIn, period == .week || period == .all {
                 group.addTask {
                     guard let rows = try? await SodaMusicClient
-                        .recentPlayCounts(), !rows.isEmpty else {
+                        .recentPlayCounts(
+                            period: period,
+                            expectedAccountID: qishuiAccountID),
+                          !rows.isEmpty else {
                         return nil
                     }
                     return ("qishui", syncedReport(

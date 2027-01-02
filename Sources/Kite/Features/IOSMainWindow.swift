@@ -83,6 +83,12 @@ public struct IOSMainWindow: View {
         /// nil = iPad 的 iPadPath。
         let tab: IOSTab?
         let depth: Int
+        /// The exact destination pushed, the track playing when
+        /// the jump happened, and a session id: a stale record
+        /// must never fire for a different page/track later.
+        let destination: Destination
+        let trackID: Int?
+        let session: UUID
     }
 
     public init() {}
@@ -94,8 +100,10 @@ public struct IOSMainWindow: View {
     /// rotate (Cover Flow / landscape player); iPad never locks.
     private var locksPortraitForCurrentPage: Bool {
         guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
-        if showSettings { return true }
+        // Player wins over the settings lock: opening the player
+        // from settings must not stay portrait-locked.
         guard !player.showNowPlaying else { return false }
+        if showSettings { return true }
         switch binding(for: selectedTab).wrappedValue.last {
         case .recents, .listeningReport, .downloadTasks, .search(_):
             return true
@@ -210,6 +218,19 @@ public struct IOSMainWindow: View {
             .onChange(of: player.showNowPlaying) { covered in
                 SnowLandingRegistry.shared
                     .setMainLayerCovered("nowPlaying", covered)
+                // Manually reopening the player ends any pending
+                // album-return session (handlePathChange clears
+                // the record before reopening, so it is unaffected).
+                if covered { playerAlbumReturn = nil }
+            }
+            .onChange(of: selectedTab) { _ in
+                playerAlbumReturn = nil
+            }
+            .onChange(of: player.currentTrack?.id) { trackID in
+                if let pending = playerAlbumReturn,
+                   pending.trackID != trackID {
+                    playerAlbumReturn = nil
+                }
             }
             .onChange(of: showLogin) { covered in
                 SnowLandingRegistry.shared
@@ -226,10 +247,25 @@ public struct IOSMainWindow: View {
             .task(id: settings.showMainWindowAmbientBackground) {
                 artworkStore.setArtworkNeeded(settings.showMainWindowAmbientBackground)
             }
-            .sheet(item: $announcement) { notice in
+            .sheet(item: Binding(
+                // Announcement yields to update/login/onboarding/
+                // player presentation instead of racing them; it
+                // reappears afterwards and is not marked seen.
+                get: {
+                    (updater.showSheet || showLogin || showOnboarding
+                        || player.showNowPlaying) ? nil : announcement
+                },
+                set: { announcement = $0 }
+            )) { notice in
                 AnnouncementSheet(notice: notice) {
-                    RemoteAnnouncementFetcher.markSeen(notice.id)
                     announcement = nil
+                }
+                .onDisappear {
+                    // 被更新弹窗顶掉时 announcement 还在，不标记已看；
+                    // 用户主动关掉（announcement 已 nil）才算看过。
+                    if announcement == nil {
+                        RemoteAnnouncementFetcher.markSeen(notice.id)
+                    }
                 }
                 .sheetSnowfall()
             }
@@ -389,22 +425,10 @@ public struct IOSMainWindow: View {
     /// 横屏封面流下雪的判定：只看是不是横屏封面流页面，
     /// 不带登录/内容门槛；是否真下雪还要过冬季总开关。
     private var isLandscapeCoverFlowSnowContext: Bool {
-        guard settings.coverFlowEnabled, verticalSizeClass == .compact else {
-            return false
-        }
-        if selectedTab == .library, libraryPath.isEmpty {
-            return true
-        }
-        switch binding(for: selectedTab).wrappedValue.last {
-        case .playlist(_), .radarPlaylist(_), .platformPlaylist(_),
-             .localPlaylist(_), .album(_), .artist(_),
-             .platformArtist(_), .downloaded, .localMusic,
-             .crossPlatformFavorites, .likedSongs, .library,
-             .cloud, .collections, .daily, .localPlaylists:
-            return true
-        default:
-            return false
-        }
+        // Single source of truth with the tab-bar hiding rule:
+        // when signed out (no Cover Flow wall), landscape is not
+        // a Cover Flow snow context either.
+        hidesTabBarForLandscapeCoverFlow
     }
 
     private var hidesTabBarForLandscapeCoverFlow: Bool {
@@ -573,6 +597,10 @@ public struct IOSMainWindow: View {
     }
 
     private func openDestination(_ destination: Destination) {
+        // Any ordinary navigation invalidates a pending
+        // album-return record; openDestinationFromPlayer
+        // re-creates it after calling this.
+        playerAlbumReturn = nil
         player.showNowPlaying = false
         if UIDevice.current.userInterfaceIdiom == .pad {
             iPadPath.appendIfNotCurrent(destination)
@@ -603,13 +631,18 @@ public struct IOSMainWindow: View {
             return
         }
         openDestination(destination)
+        let session = UUID()
         if UIDevice.current.userInterfaceIdiom == .pad {
             playerAlbumReturn = PlayerAlbumReturn(
-                tab: nil, depth: iPadPath.count)
+                tab: nil, depth: iPadPath.count,
+                destination: destination,
+                trackID: player.currentTrack?.id, session: session)
         } else {
             playerAlbumReturn = PlayerAlbumReturn(
                 tab: selectedTab,
-                depth: binding(for: selectedTab).wrappedValue.count)
+                depth: binding(for: selectedTab).wrappedValue.count,
+                destination: destination,
+                trackID: player.currentTrack?.id, session: session)
         }
     }
 
@@ -617,10 +650,23 @@ public struct IOSMainWindow: View {
     /// 正好少一层才算点返回（一次清栈回根不算），
     /// 是就清记录并重新打开播放页。
     private func handlePathChange(tab: IOSTab?, depth: Int) {
-        guard let pending = playerAlbumReturn,
-              pending.tab == tab,
-              depth == pending.depth - 1
-        else { return }
+        guard let pending = playerAlbumReturn, pending.tab == tab else { return }
+        let path = tab.map { binding(for: $0).wrappedValue } ?? iPadPath
+        if depth == pending.depth {
+            // Same depth but a different page on top: the album
+            // was replaced, the record is stale.
+            if path.last != pending.destination {
+                playerAlbumReturn = nil
+            }
+            return
+        }
+        guard depth == pending.depth - 1,
+              tab == nil || tab == selectedTab,
+              pending.trackID == player.currentTrack?.id
+        else {
+            if depth < pending.depth - 1 { playerAlbumReturn = nil }
+            return
+        }
         playerAlbumReturn = nil
         player.showNowPlaying = true
     }
@@ -636,6 +682,7 @@ public struct IOSMainWindow: View {
                          ? .hidden : .visible, for: .tabBar)
         }
         .tint(Theme.accent)
+        .environment(\.snowSurfaceActive, selectedTab == tab)
     }
 
     @ViewBuilder
@@ -647,6 +694,8 @@ public struct IOSMainWindow: View {
             .opacity(selectedTab == tab ? 1 : 0)
             .allowsHitTesting(selectedTab == tab)
             .zIndex(selectedTab == tab ? 1 : 0)
+            // Hidden tabs neither receive nor accumulate snow.
+            .environment(\.snowSurfaceActive, selectedTab == tab)
     }
 
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {

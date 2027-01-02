@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 /// 汽水音乐 (Soda Music / Luna) built-in platform, reimplemented
 /// against the public Luna PC web endpoints the qishui web player
@@ -114,19 +117,79 @@ enum SodaMusicClient {
     static func searchCategory(keyword: String,
                                category: PlatformSearchCategory)
         async throws -> PlatformSearchResult {
+        func paged(_ path: String,
+                   groupIDs: [String]) async throws
+            -> PlatformSearchResult {
+            var merged = PlatformSearchResult()
+            var cursor = ""
+            for _ in 0..<5 {
+                let data = try await searchData(
+                    path, keyword, cursor: cursor)
+                let page = try parseSearch(data)
+                func append<T: Identifiable>(
+                    _ items: [T], into: inout [T]
+                ) where T.ID == String {
+                    let seen = Set(into.map(\.id))
+                    into += items.filter { !seen.contains($0.id) }
+                }
+                append(page.tracks, into: &merged.tracks)
+                append(page.playlists, into: &merged.playlists)
+                append(page.artists, into: &merged.artists)
+                append(page.albums, into: &merged.albums)
+                var next: String?
+                for groupID in groupIDs {
+                    if let found = searchNextCursor(
+                        data, groupID: groupID) {
+                        next = found
+                        break
+                    }
+                }
+                guard let next, next != cursor else { break }
+                cursor = next
+            }
+            return merged
+        }
         switch category {
-        case .all, .songs:
-            return try parseSearch(
-                try await searchData("all", keyword))
+        case .all:
+            // search/all head + each category's own list,
+            // server order preserved, deduped.
+            var result = try await paged(
+                "all", groupIDs: ["tracks", "artists",
+                                  "albums", "playlists"])
+            if let artists = try? await paged(
+                    "artist", groupIDs: ["artists", "artist"]),
+               result.artists.isEmpty {
+                result.artists = artists.artists
+            }
+            if let albums = try? await paged(
+                    "album", groupIDs: ["albums", "album"]),
+               result.albums.isEmpty {
+                result.albums = albums.albums
+            }
+            if let playlists = try? await paged(
+                    "playlist",
+                    groupIDs: ["playlists", "playlist"]),
+               result.playlists.isEmpty {
+                result.playlists = playlists.playlists
+            }
+            return result
+        case .songs:
+            if let tracks = try? await paged(
+                    "track", groupIDs: ["tracks", "track"]),
+               !tracks.tracks.isEmpty {
+                return tracks
+            }
+            return try await paged(
+                "all", groupIDs: ["tracks"])
         case .artists:
-            return try parseSearch(
-                try await searchData("artist", keyword))
+            return try await paged(
+                "artist", groupIDs: ["artists", "artist"])
         case .albums:
-            return try parseSearch(
-                try await searchData("album", keyword))
+            return try await paged(
+                "album", groupIDs: ["albums", "album"])
         case .playlists:
-            return try parseSearch(
-                try await searchData("playlist", keyword))
+            return try await paged(
+                "playlist", groupIDs: ["playlists", "playlist"])
         }
     }
 
@@ -167,9 +230,12 @@ enum SodaMusicClient {
         func isMine(_ ref: PlatformTrackRef) -> Bool {
             let ids = (ref.extra?["artistIDs"] ?? "")
                 .split(separator: ",").map(String.init)
-            if ids.contains(artistID) { return true }
-            return ids.isEmpty
-                && ref.artist.localizedCaseInsensitiveContains(name)
+            if !artistID.isEmpty, ids.contains(artistID) { return true }
+            if !ids.isEmpty { return false }
+            return ref.artist.split(separator: "/").contains {
+                $0.trimmingCharacters(in: .whitespaces)
+                    .caseInsensitiveCompare(name) == .orderedSame
+            }
         }
         var tracks: [PlatformTrackRef] = []
         var seen = Set<String>()
@@ -197,9 +263,10 @@ enum SodaMusicClient {
             for album in result.albums
             where seenAlbums.insert(album.playlistID).inserted {
                 let owner = album.artistName ?? ""
-                if owner.localizedCaseInsensitiveContains(name)
-                    || name.localizedCaseInsensitiveContains(owner)
-                        && !owner.isEmpty {
+                if owner.split(separator: "/").contains(where: {
+                    $0.trimmingCharacters(in: .whitespaces)
+                        .caseInsensitiveCompare(name) == .orderedSame
+                }) {
                     albums.append(album)
                 }
             }
@@ -609,12 +676,22 @@ enum SodaMusicClient {
     /// 确实没有对应版本才抛 `noCorrespondingVersion`，由播放器
     /// 决定要不要兜底其他平台音源；绝不直接跳 QQ音乐等其他源。
     static func playbackURL(ref: PlatformTrackRef) async throws -> URL {
+        try await playbackURLWithRef(ref: ref).url
+    }
+
+    /// Same resolution, also returning the ref that actually
+    /// served (same-name fallback candidate), so dual-leg
+    /// reporting credits the real 汽水 track, not the queue one.
+    static func playbackURLWithRef(
+        ref: PlatformTrackRef
+    ) async throws -> (url: URL, ref: PlatformTrackRef) {
         do {
-            return try await playbackURLOnce(ref: ref)
+            return (try await playbackURLOnce(ref: ref), ref)
         } catch {
-            if case ClientError.previewOnly = error {
-                throw error
-            }
+            // previewOnly also walks the same-name fallback:
+            // another catalog version may be full-length.
+            // Only when every candidate is preview/fails do
+            // we rethrow the original previewOnly below.
             let fallback = await sameNameFallbackRefs(for: ref)
             switch fallback {
             case .candidates(let candidates):
@@ -626,7 +703,7 @@ enum SodaMusicClient {
                         + candidate.trackID)
                     if let url = try? await playbackURLOnce(
                         ref: candidate) {
-                        return url
+                        return (url, candidate)
                     }
                 }
                 // A same-name version exists in the catalog but
@@ -697,32 +774,28 @@ enum SodaMusicClient {
             let titleKey =
                 PlaybackSourceMatcher.normalized(candidate.title)
             guard !titleKey.isEmpty else { continue }
-            var score: Int
-            if titleKey == wantedTitleKey {
-                score = 100
-            } else if titleKey.contains(wantedTitleKey)
-                        || wantedTitleKey.contains(titleKey) {
-                score = 70
-            } else {
-                continue
-            }
+            // Strict corresponding-version match: exact
+            // normalized title only, never substring.
+            guard titleKey == wantedTitleKey else { continue }
+            var score = 100
             let artistKey =
                 PlaybackSourceMatcher.normalized(candidate.artist)
             if !wantedArtistKey.isEmpty, !artistKey.isEmpty {
                 if artistKey == wantedArtistKey {
                     score += 40
-                } else if artistKey.contains(wantedArtistKey)
-                            || wantedArtistKey.contains(artistKey) {
-                    score += 25
                 } else {
-                    let wantedParts = wantedArtist
+                    // Exact per-artist part equality only.
+                    let wantedParts = Set(wantedArtist
                         .split(whereSeparator: { "/、,&".contains($0) })
                         .map { PlaybackSourceMatcher.normalized(String($0)) }
-                        .filter { !$0.isEmpty }
-                    guard wantedParts.contains(
-                        where: { artistKey.contains($0) })
+                        .filter { !$0.isEmpty })
+                    let candidateParts = Set(candidate.artist
+                        .split(whereSeparator: { "/、,&".contains($0) })
+                        .map { PlaybackSourceMatcher.normalized(String($0)) }
+                        .filter { !$0.isEmpty })
+                    guard !wantedParts.isDisjoint(with: candidateParts)
                     else { continue }
-                    score += 15
+                    score += 25
                 }
             }
             if wantedDurationMS > 0,
@@ -984,9 +1057,9 @@ enum SodaMusicClient {
     /// Registered PC device identity, persisted across
     /// logins (the official client reuses one install).
     static var storedPCDevice: PCDevice? {
-        let defaults = UserDefaults.standard
-        guard let id = defaults.string(forKey: "qishuiPCDeviceID"),
-              let install = defaults.string(
+        guard let id = SecureSecondaryStore.string(
+                forKey: "qishuiPCDeviceID"),
+              let install = SecureSecondaryStore.string(
                   forKey: "qishuiPCInstallID"),
               !id.isEmpty, !install.isEmpty,
               id.allSatisfy(\.isNumber),
@@ -1067,9 +1140,9 @@ enum SodaMusicClient {
               (200..<300).contains(http.statusCode),
               let device = parsePCDevice(data)
         else { throw ClientError.badResponse }
-        UserDefaults.standard.set(
+        SecureSecondaryStore.setString(
             device.id, forKey: "qishuiPCDeviceID")
-        UserDefaults.standard.set(
+        SecureSecondaryStore.setString(
             device.install, forKey: "qishuiPCInstallID")
         await logInfo("汽水PC客户端已注册（device_id长度"
             + "\(device.id.count)）")
@@ -1484,7 +1557,7 @@ enum SodaMusicClient {
 
     static var carDeviceID: String {
         let key = "qishuiCarDeviceID"
-        if let saved = UserDefaults.standard.string(forKey: key),
+        if let saved = SecureSecondaryStore.string(forKey: key),
            isValidCarDeviceID(saved) {
             return saved
         }
@@ -1498,7 +1571,7 @@ enum SodaMusicClient {
         let digits = String(Int.random(in: 1...9))
             + (0..<18).map { _ in String(Int.random(in: 0...9)) }
                 .joined()
-        UserDefaults.standard.set(digits, forKey: key)
+        SecureSecondaryStore.setString(digits, forKey: key)
         return digits
     }
 
@@ -2104,13 +2177,8 @@ enum SodaMusicClient {
         return Data(pem.utf8).base64EncodedString()
     }
 
-    private static let carSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        return URLSession(configuration: config)
-    }()
+    private static let carSession: URLSession =
+        PlatformAccountStore.cookieFreeSession()
 
     /// Car-channel transport: no cookie, no Referer, car UA.
     /// The web session cookie must never ride along here —
@@ -3124,12 +3192,25 @@ enum SodaMusicClient {
     /// (`open.douyin.com/api/luna/v1/platform/feed/song-tab/`,
     /// client-token auth, also verified live) is the fallback.
     static func roamingTracks(mode: SodaRoamingMode) async throws -> [Track] {
-        let counts = nextRoamingCounts(for: mode)
+        // Peek, don't increment: a failed/superseded fetch
+        // must not burn a request count — the retry reuses
+        // the same counts, committed only on a real batch.
+        let snapshot = peekRoamingCounts(for: mode)
+        let counts = snapshot.counts
         let body = roamingFeedBody(
             mode: mode, totalCount: counts.total,
             modeCount: counts.mode, currentModeCount: counts.current,
             isFirstRequest: counts.total == 1,
-            queuedTrackIDs: lastRoamingBatchIDs)
+            queuedTrackIDs: snapshot.queuedIDs,
+            playedTrackMS: snapshot.playedMS)
+        func commit(_ tracks: [Track]) throws -> [Track] {
+            guard !Task.isCancelled else {
+                throw CancellationError()
+            }
+            commitRoamingCounts(mode: mode, counts: counts)
+            rememberRoamingBatch(tracks)
+            return tracks
+        }
         var reasons: [String] = []
         // Beta21 漫游真机一首播不了：PC feed 请求回异常，
         // 且 PC id 进车机 mget 常无 player_info。有车机票据
@@ -3142,8 +3223,7 @@ enum SodaMusicClient {
         if hasCarTicket,
            let tracks = await carRoamingTracks(body: body),
            !tracks.isEmpty {
-            rememberRoamingBatch(tracks)
-            return tracks
+            return try commit(tracks)
         }
         if hasCarTicket {
             reasons.append("车机 feed/song-tab 无歌曲")
@@ -3161,12 +3241,13 @@ enum SodaMusicClient {
             do {
                 let data = try await fetchWithWebFallback(request)
                 if let tracks = parseRoaming(data), !tracks.isEmpty {
-                    rememberRoamingBatch(tracks)
-                    return tracks
+                    return try commit(tracks)
                 }
                 reasons.append(
                     "pc/feed/song-tab 无歌曲（status_code "
                     + "\(statusCode(data).map(String.init) ?? "无")）")
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 reasons.append(
                     "pc/feed/song-tab: \(error.localizedDescription)")
@@ -3176,8 +3257,7 @@ enum SodaMusicClient {
         if !hasCarTicket,
            let tracks = await carRoamingTracks(body: body),
            !tracks.isEmpty {
-            rememberRoamingBatch(tracks)
-            return tracks
+            return try commit(tracks)
         }
         if !hasCarTicket {
             reasons.append("车机 feed/song-tab 无歌曲")
@@ -3192,11 +3272,14 @@ enum SodaMusicClient {
     /// send `preference_mode`; scene modes send `scene_mode_id`
     /// plus the select time. `played_media` carries the previous
     /// batch as queued-but-unplayed (`played_mills: -1`) so the
-    /// next batch does not repeat songs still in the queue.
+    /// next batch does not repeat songs still in the queue;
+    /// tracks from that batch that actually played carry their
+    /// real played ms instead of the queued marker.
     static func roamingFeedBody(
         mode: SodaRoamingMode, totalCount: Int, modeCount: Int,
         currentModeCount: Int, isFirstRequest: Bool,
         queuedTrackIDs: [String], count: Int = 10,
+        playedTrackMS: [String: Int] = [:],
         now: Int = Int(Date().timeIntervalSince1970)
     ) -> [String: Any] {
         var preference: [String: Any] = [
@@ -3215,7 +3298,8 @@ enum SodaMusicClient {
             "is_first_request": isFirstRequest,
             "played_media": queuedTrackIDs.map {
                 ["media_id": $0, "media_type": "track",
-                 "played_mills": -1] as [String: Any]
+                 "played_mills": playedTrackMS[$0] ?? -1]
+                    as [String: Any]
             },
             "count": count,
             "feed_preference": preference,
@@ -3232,16 +3316,39 @@ enum SodaMusicClient {
     private nonisolated(unsafe) static var roamingTotalCount = 0
     private nonisolated(unsafe) static var roamingModeCounts: [String: Int] = [:]
     private nonisolated(unsafe) static var lastRoamingBatchIDs: [String] = []
+    /// Played ms for tracks of the last batch that actually
+    /// played (start notes 0, finish notes real ms).
+    private nonisolated(unsafe) static var roamingPlayedMS:
+        [String: Int] = [:]
 
-    private static func nextRoamingCounts(
+    private static func peekRoamingCounts(
         for mode: SodaRoamingMode
-    ) -> (total: Int, mode: Int, current: Int) {
+    ) -> (counts: (total: Int, mode: Int, current: Int),
+          queuedIDs: [String], playedMS: [String: Int]) {
         roamingCounterLock.lock()
         defer { roamingCounterLock.unlock() }
-        roamingTotalCount += 1
         let modeCount = (roamingModeCounts[mode.rawValue] ?? 0) + 1
-        roamingModeCounts[mode.rawValue] = modeCount
-        return (roamingTotalCount, modeCount, modeCount)
+        return ((roamingTotalCount + 1, modeCount, modeCount),
+                lastRoamingBatchIDs, roamingPlayedMS)
+    }
+
+    private static func commitRoamingCounts(
+        mode: SodaRoamingMode,
+        counts: (total: Int, mode: Int, current: Int)
+    ) {
+        roamingCounterLock.lock()
+        defer { roamingCounterLock.unlock() }
+        roamingTotalCount = max(roamingTotalCount, counts.total)
+        roamingModeCounts[mode.rawValue] = max(
+            roamingModeCounts[mode.rawValue] ?? 0, counts.mode)
+    }
+
+    static func noteRoamingPlayed(trackID: String, playedMS: Int) {
+        roamingCounterLock.lock()
+        defer { roamingCounterLock.unlock() }
+        guard lastRoamingBatchIDs.contains(trackID) else { return }
+        roamingPlayedMS[trackID] = max(
+            roamingPlayedMS[trackID] ?? 0, playedMS)
     }
 
     private static func rememberRoamingBatch(_ tracks: [Track]) {
@@ -3250,6 +3357,9 @@ enum SodaMusicClient {
         lastRoamingBatchIDs = tracks.compactMap {
             $0.platformRef?.trackID
         }
+        // A fresh batch is queued-unplayed again, even if a
+        // track played in an earlier round.
+        roamingPlayedMS = [:]
     }
 
     /// Car open-platform FeedSongTab (same body as the PC feed,
@@ -3391,10 +3501,13 @@ enum SodaMusicClient {
     /// request signing (a_bogus); when every candidate answers with
     /// nothing usable this throws `playlistSyncUnavailable` so the UI
     /// can say so plainly instead of showing fake playlists.
-    static func userPlaylists() async throws -> [PlatformPlaylistRef] {
-        guard let cookie = PlatformAccountStore.storedQishuiCookie,
-              let accountID = PlatformAccountStore
-                  .activeQishuiAccountID
+    static func userPlaylists(
+        expectedAccountID: String? = nil
+    ) async throws -> [PlatformPlaylistRef] {
+        guard let accountID = expectedAccountID
+                ?? PlatformAccountStore.activeQishuiAccountID,
+              let cookie = PlatformAccountStore.qishuiCookie(
+                  accountID: accountID)
         else { throw ClientError.playlistSyncUnavailable }
         // Beta14, from public signed-in measurements (Yinxe/
         // qishui-api APP_ENDPOINTS, probed 2026-10-17..19; Luna PC
@@ -3437,24 +3550,46 @@ enum SodaMusicClient {
         let candidates = ["me/playlist", "me/collection/mixed",
                           "pc/me/collection/mixed"]
         for path in candidates {
-            var components = URLComponents(
-                string: "https://api.qishui.com/luna/\(path)")!
-            components.queryItems = baseQueryItems() + [
-                .init(name: "cursor", value: "0"),
-                .init(name: "count", value: "100"),
-            ]
-            guard let url = components.url,
-                  let data = try? await fetchPreferringWeb(url)
-            else { continue }
-            if let playlists = try? parseUserPlaylists(data),
-               !playlists.isEmpty {
-                guard PlatformAccountStore
-                        .activeQishuiAccountID == accountID
-                else { throw ClientError.playlistSyncUnavailable }
-                return playlists
+            var cursor = "0"
+            var collected: [PlatformPlaylistRef] = []
+            var seenIDs = Set<String>()
+            var lastData: Data?
+            for _ in 0..<20 {
+                var components = URLComponents(
+                    string: "https://api.qishui.com/luna/\(path)")!
+                components.queryItems = baseQueryItems() + [
+                    .init(name: "cursor", value: cursor),
+                    .init(name: "count", value: "100"),
+                ]
+                guard let url = components.url,
+                      let data = try? await fetchPreferringWeb(
+                          url, expectedAccountID: accountID)
+                else { break }
+                lastData = data
+                guard let page = try? parseUserPlaylists(data),
+                      !page.isEmpty else { break }
+                let fresh = page.filter {
+                    seenIDs.insert($0.playlistID).inserted
+                }
+                collected += fresh
+                guard let next = nextCursor(data),
+                      next != cursor, !fresh.isEmpty
+                else { break }
+                cursor = next
             }
-            await logFailure(
-                "汽水歌单候选 \(path) 未返回歌单（status_code \(statusCode(data).map(String.init) ?? "无"))")
+            if !collected.isEmpty {
+                return collected.map {
+                    var ref = $0
+                    var extra = ref.extra ?? [:]
+                    extra["accountID"] = accountID
+                    ref.extra = extra
+                    return ref
+                }
+            }
+            if let data = lastData {
+                await logFailure(
+                    "汽水歌单候选 \(path) 未返回歌单（status_code \(statusCode(data).map(String.init) ?? "无"))")
+            }
         }
         // Previous path: pc/me -> pc/user/playlist (both real
         // endpoints, probed 2026-12-24; pc/user/playlist requires
@@ -3462,31 +3597,51 @@ enum SodaMusicClient {
         var meComponents = URLComponents(
             string: "https://api.qishui.com/luna/pc/me")!
         meComponents.queryItems = baseQueryItems()
-        var meData = try? await fetchPreferringWeb(meComponents.url!)
+        var meData = try? await fetchPreferringWeb(meComponents.url!, expectedAccountID: accountID)
         if meData.flatMap(parseUserID) == nil {
             await refreshSession()
-            meData = try? await fetchPreferringWeb(meComponents.url!)
+            meData = try? await fetchPreferringWeb(meComponents.url!, expectedAccountID: accountID)
         }
         guard let meData, let userID = parseUserID(meData) else {
             await logFailure("汽水歌单同步不可用：pc/me 未返回账号（status_code \(meData.flatMap(statusCode).map(String.init) ?? "无")，登录态可能已失效或非 Luna 会话，请重新扫码登录）")
             throw ClientError.playlistSyncUnavailable
         }
-        var components = URLComponents(
-            string: "https://api.qishui.com/luna/pc/user/playlist")!
-        components.queryItems = baseQueryItems() + [
-            .init(name: "user_id", value: userID),
-            .init(name: "cursor", value: ""),
-            .init(name: "count", value: "100"),
-        ]
-        guard let data = try? await fetchPreferringWeb(components.url!),
-              let playlists = try? parseUserPlaylists(data),
-              !playlists.isEmpty,
-              PlatformAccountStore.activeQishuiAccountID == accountID
-        else {
+        var cursor = ""
+        var collected: [PlatformPlaylistRef] = []
+        var seenIDs = Set<String>()
+        for _ in 0..<20 {
+            var components = URLComponents(
+                string: "https://api.qishui.com/luna/pc/user/playlist")!
+            components.queryItems = baseQueryItems() + [
+                .init(name: "user_id", value: userID),
+                .init(name: "cursor", value: cursor),
+                .init(name: "count", value: "100"),
+            ]
+            guard let url = components.url,
+                  let data = try? await fetchPreferringWeb(
+                      url, expectedAccountID: accountID),
+                  let page = try? parseUserPlaylists(data),
+                  !page.isEmpty else { break }
+            let fresh = page.filter {
+                seenIDs.insert($0.playlistID).inserted
+            }
+            collected += fresh
+            guard let next = nextCursor(data),
+                  next != cursor, !fresh.isEmpty else { break }
+            cursor = next
+        }
+        guard !collected.isEmpty else {
             await logFailure("汽水歌单同步不可用：pc/user/playlist 未返回可用歌单")
             throw ClientError.playlistSyncUnavailable
         }
-        return playlists
+        return collected.map {
+            var ref = $0
+            var extra = ref.extra ?? [:]
+            extra["accountID"] = accountID
+            if extra["ownerID"] == nil { extra["ownerID"] = userID }
+            ref.extra = extra
+            return ref
+        }
     }
 
     /// Luna envelope status_code, for failure diagnosis only.
@@ -3526,10 +3681,25 @@ enum SodaMusicClient {
     /// title. Nil when Soda returns no such playlist — the UI then
     /// says so instead of showing some other playlist as liked.
     static func likedPlaylist(
-        in playlists: [PlatformPlaylistRef]
+        in playlists: [PlatformPlaylistRef],
+        ownerID: String? = nil
     ) -> PlatformPlaylistRef? {
-        playlists.first {
-            $0.title.contains("我喜欢") || $0.title.contains("喜欢的音乐")
+        // System type / explicit liked flag, owned by
+        // this account — never title alone (a user
+        // playlist named 我喜欢 is not the system list).
+        playlists.first { ref in
+            let extra = ref.extra ?? [:]
+            if let ownerID, let owner = extra["ownerID"],
+               owner != ownerID { return false }
+            if extra["isLiked"] == "1" || extra["isSystem"] == "1" {
+                return true
+            }
+            let type = (extra["playlistType"] ?? extra["type"] ?? "")
+                .lowercased()
+            return ["liked", "like", "favorite", "favourite",
+                    "collection", "my_favorite", "system_liked"]
+                .contains(type)
+                || type == "1" && extra["isSystem"] != nil
         }
     }
 
@@ -3541,9 +3711,10 @@ enum SodaMusicClient {
     /// caller still reads the liked list back — HTTP 200 alone
     /// proves nothing.
     static func setLiked(ref: PlatformTrackRef,
-                         favorite: Bool) async throws {
-        guard let accountID = PlatformAccountStore
-                .activeQishuiAccountID,
+                         favorite: Bool,
+                         expectedAccountID: String? = nil) async throws {
+        guard let accountID = expectedAccountID
+                ?? PlatformAccountStore.activeQishuiAccountID,
               PlatformAccountStore.qishuiCookie(
                   accountID: accountID) != nil,
               !ref.trackID.isEmpty
@@ -3576,12 +3747,20 @@ enum SodaMusicClient {
     /// account's「我喜欢」right now? Throws when the liked
     /// playlist cannot be loaded, so "could not check" is
     /// never mistaken for "not there".
-    static func likedContains(ref: PlatformTrackRef) async throws -> Bool {
-        let playlists = try await userPlaylists()
-        guard let liked = likedPlaylist(in: playlists) else {
+    static func likedContains(
+        ref: PlatformTrackRef,
+        expectedAccountID: String? = nil
+    ) async throws -> Bool {
+        let playlists = try await userPlaylists(
+            expectedAccountID: expectedAccountID)
+        guard let liked = likedPlaylist(
+                in: playlists, ownerID: expectedAccountID)
+        else {
             throw ClientError.playlistSyncUnavailable
         }
-        let detail = try await playlistDetail(id: liked.playlistID)
+        let detail = try await playlistDetail(
+            id: liked.playlistID,
+            expectedAccountID: expectedAccountID)
         let type = ref.extra?["mediaType"] ?? "track"
         return detail.tracks.contains {
             $0.trackID == ref.trackID
@@ -3594,10 +3773,13 @@ enum SodaMusicClient {
     /// endpoint and may demand request signing; when every
     /// candidate answers with nothing usable this returns a
     /// placeholder account (no badge) instead of fake data.
-    static func accountProfile() async throws -> PlatformAccountInfo {
-        guard PlatformAccountStore.storedQishuiCookie != nil,
-              let accountID = PlatformAccountStore
-                  .activeQishuiAccountID else {
+    static func accountProfile(
+        expectedAccountID: String? = nil
+    ) async throws -> PlatformAccountInfo {
+        guard let accountID = expectedAccountID
+                ?? PlatformAccountStore.activeQishuiAccountID,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: accountID) != nil else {
             throw ClientError.playlistSyncUnavailable
         }
         for path in ["pc/me", "me/profile", "pc/user/profile",
@@ -3610,9 +3792,6 @@ enum SodaMusicClient {
                       url, expectedAccountID: accountID),
                   var info = parseAccountProfile(data)
             else { continue }
-            guard PlatformAccountStore.activeQishuiAccountID
-                    == accountID
-            else { throw ClientError.playlistSyncUnavailable }
             info.accountID = accountID
             return info
         }
@@ -3631,16 +3810,47 @@ enum SodaMusicClient {
         guard let root = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else { return nil }
 
-        func collectDicts(_ value: Any, into: inout [[String: Any]]) {
+        // Only profile-shaped nodes: under a user/profile
+        // key, or carrying nickname + avatar/id together.
+        // Whole-payload first-match grabbed song/artist
+        // names from nested lists.
+        func collectDicts(_ value: Any, key: String?,
+                          into: inout [[String: Any]]) {
             if let dict = value as? [String: Any] {
-                into.append(dict)
-                for child in dict.values { collectDicts(child, into: &into) }
+                let profileKeys: Set<String> = [
+                    "user", "profile", "me", "userinfo",
+                    "user_info", "account", "creator",
+                    "data", "result",
+                ]
+                let hasNick = ["nickname", "nick_name", "nick",
+                               "user_name"]
+                    .contains { dict[$0] != nil }
+                let hasIdentity = [
+                    "avatar_url", "avatar", "headpic", "headurl",
+                    "uid", "uin", "user_id", "id", "unique_id",
+                    "is_vip", "vip_level",
+                ].contains { dict[$0] != nil }
+                if (key.map { profileKeys.contains($0) } ?? true)
+                    && (hasNick || hasIdentity)
+                    || (hasNick && hasIdentity) {
+                    into.append(dict)
+                }
+                for (childKey, child) in dict {
+                    collectDicts(child, key: childKey, into: &into)
+                }
             } else if let list = value as? [Any] {
-                for child in list { collectDicts(child, into: &into) }
+                // Lists are songs/artists, not the account.
+                for child in list {
+                    if let dict = child as? [String: Any],
+                       dict["track"] == nil, dict["song"] == nil {
+                        continue
+                    }
+                    collectDicts(child, key: key, into: &into)
+                }
             }
         }
         var dicts: [[String: Any]] = []
-        collectDicts(root, into: &dicts)
+        collectDicts(root, key: nil, into: &dicts)
 
         var nickname: String?
         var avatar: String?
@@ -3708,8 +3918,9 @@ enum SodaMusicClient {
 
     /// Playlist detail for a synced 汽水 playlist, same best-effort
     /// contract as `userPlaylists`.
-    static func playlistDetail(id: String) async throws
-        -> PlatformPlaylistResult {
+    static func playlistDetail(
+        id: String, expectedAccountID: String? = nil
+    ) async throws -> PlatformPlaylistResult {
         // Detail answers unsigned (probed live 2026-12-24) but
         // pages via has_more/next_cursor: count=500 still came
         // back capped with next_cursor set, so a single fetch
@@ -3726,7 +3937,9 @@ enum SodaMusicClient {
                 .init(name: "cursor", value: cursor),
                 .init(name: "count", value: "100"),
             ]
-            let data = try await fetch(components.url!)
+            let data = try await fetch(
+                components.url!,
+                expectedAccountID: expectedAccountID)
             let page = try parsePlaylistDetail(data, playlistID: id)
             // Dedupe on id + media_type: a Luna track and a
             // Douyin original can share an id (see collectTracks).
@@ -3756,22 +3969,58 @@ enum SodaMusicClient {
     /// when has_more is false/absent or next_cursor is empty.
     static func nextCursor(_ data: Data) -> String? {
         guard let root = try? JSONSerialization.jsonObject(with: data)
-                as? [String: Any],
-              (root["has_more"] as? NSNumber)?.boolValue == true,
-              let next = root["next_cursor"] as? String,
-              !next.isEmpty else { return nil }
-        return next
+        else { return nil }
+        // Cursor may sit at root or nested under
+        // data/pagination/result_groups wrappers; a node
+        // only counts when it carries BOTH has_more=true
+        // and a non-empty next_cursor (string or number).
+        func search(_ node: Any, depth: Int) -> String? {
+            guard depth <= 6 else { return nil }
+            if let dict = node as? [String: Any] {
+                let hasMore = (dict["has_more"] as? NSNumber)?
+                    .boolValue
+                    ?? (dict["hasMore"] as? NSNumber)?.boolValue
+                if hasMore == true {
+                    if let next = dict["next_cursor"] as? String,
+                       !next.isEmpty { return next }
+                    if let next = dict["nextCursor"] as? String,
+                       !next.isEmpty { return next }
+                    if let num = (dict["next_cursor"] as? NSNumber)
+                        ?? (dict["nextCursor"] as? NSNumber) {
+                        return num.stringValue
+                    }
+                }
+                for key in ["data", "pagination", "page",
+                            "result", "playlist", "playlists"] {
+                    if let child = dict[key],
+                       let found = search(child, depth: depth + 1) {
+                        return found
+                    }
+                }
+            } else if let array = node as? [Any] {
+                for child in array {
+                    if let found = search(child, depth: depth + 1) {
+                        return found
+                    }
+                }
+            }
+            return nil
+        }
+        return search(root, depth: 0)
     }
 
     // MARK: - Listening report sync
 
     /// Best-effort pull of recent plays with play counts for the
     /// aggregated listening report.
-    static func recentPlayCounts() async throws
-        -> [(ref: PlatformTrackRef, plays: Int)] {
-        guard PlatformAccountStore.storedQishuiCookie != nil,
-              let accountID = PlatformAccountStore
-                  .activeQishuiAccountID else {
+    static func recentPlayCounts(
+        period: ListeningStatsStore.Period = .all,
+        expectedAccountID: String? = nil
+    ) async throws -> [(ref: PlatformTrackRef, plays: Int)] {
+        guard let accountID = expectedAccountID
+                ?? PlatformAccountStore.activeQishuiAccountID,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: accountID) != nil else {
             throw ClientError.playlistSyncUnavailable
         }
         // Real table is the non-pc /luna/me/recently-played
@@ -3789,14 +4038,28 @@ enum SodaMusicClient {
             .init(name: "count", value: "100"),
         ]
         guard let url = components.url,
-              let data = try? await fetchPreferringWeb(url) else {
+              let data = try? await fetchPreferringWeb(
+                  url, expectedAccountID: accountID) else {
             await logFailure("汽水听歌同步不可用：最近播放请求失败")
             throw ClientError.playlistSyncUnavailable
         }
-        let rows = parseRecentPlayCounts(data)
-        guard !rows.isEmpty,
-              PlatformAccountStore.activeQishuiAccountID == accountID
-        else {
+        var rows = parseRecentPlayCounts(data)
+        if period == .week {
+            // Real week window: only rows timestamped
+            // inside this calendar week count; untimestamped
+            // recent rows must not inflate the week report.
+            let start = Calendar.current.dateInterval(
+                of: .weekOfYear, for: Date())?.start
+                ?? Date().addingTimeInterval(-7 * 24 * 3600)
+            let stamped = parseRecentPlays(data)
+            let weekIDs = Set(stamped.compactMap { row -> String? in
+                guard let at = row.playedAt, at >= start,
+                      row.plays != nil else { return nil }
+                return row.ref.trackID
+            })
+            rows = rows.filter { weekIDs.contains($0.ref.trackID) }
+        }
+        guard !rows.isEmpty else {
             await logFailure(
                 "汽水听歌同步不可用：最近播放未返回带次数的行（status_code \(statusCode(data).map(String.init) ?? "无")），报告显示本机统计")
             throw ClientError.playlistSyncUnavailable
@@ -3979,6 +4242,7 @@ enum SodaMusicClient {
     ) async {
         let accountID = expectedAccountID
             ?? PlatformAccountStore.activeQishuiAccountID
+        noteRoamingPlayed(trackID: ref.trackID, playedMS: 0)
         // Three channels in parallel: the recently-played flush
         // does a write plus a readback (and may chew through a
         // backed-up outbox), and running it first delayed the
@@ -3990,6 +4254,8 @@ enum SodaMusicClient {
         async let applog: Void = sendSodaApplog(
             events: [applogEvent("audio_play",
                                  trackID: ref.trackID,
+                                 mediaType: ref.extra?["mediaType"]
+                                    ?? "track",
                                  params: [:])],
             isPlaying: true,
             label: "开播", trackID: ref.trackID, seconds: 0,
@@ -4043,9 +4309,16 @@ enum SodaMusicClient {
     static func reportPlayFinish(
         ref: PlatformTrackRef, seconds: Int,
         completed: Bool = false,
-        expectedAccountID: String? = nil
+        expectedAccountID: String? = nil,
+        foregroundSeconds: Int = 0,
+        backgroundSeconds: Int = 0,
+        seeked: Bool = false
     ) async {
-        guard seconds >= 5, !ref.trackID.isEmpty else { return }
+        // Short listens settle duration too (2-4s used to
+        // keep only the start count and drop the seconds).
+        guard seconds > 0, !ref.trackID.isEmpty else { return }
+        noteRoamingPlayed(trackID: ref.trackID,
+                          playedMS: seconds * 1000)
         let accountID = expectedAccountID
             ?? PlatformAccountStore.activeQishuiAccountID
         // Duration applog fires on every finish, start
@@ -4055,28 +4328,42 @@ enum SodaMusicClient {
         // audio_finish / player_metrics(finish) pair that
         // claims the track played through.
         let playedMS = seconds * 1000
+        let split = Self.foregroundBackgroundMS(
+            seconds: seconds,
+            foregroundSeconds: foregroundSeconds,
+            backgroundSeconds: backgroundSeconds,
+            currentlyForeground: Self.isAppForeground)
+        let mediaType = ref.extra?["mediaType"] ?? "track"
         let totalSeconds = Double(ref.durationMS ?? 0) / 1000
         let pct = totalSeconds > 0
             ? min(1, Double(playedMS) / (totalSeconds * 1000)) : 0
         var events = [
             applogEvent("audio_over", trackID: ref.trackID,
+                        mediaType: mediaType,
                         params: ["duration": playedMS,
                                  "duration_pct": pct,
+                                 "foreground_dur": split.foreground,
+                                 "background_dur": split.background,
+                                 "is_progress_bar_move":
+                                    seeked ? 1 : 0,
                                  "audio_over_status":
                                     completed ? "finished" : "next"]),
         ]
         if completed {
             events.append(
                 applogEvent("audio_finish", trackID: ref.trackID,
+                            mediaType: mediaType,
                             params: ["duration": playedMS,
                                      "duration_pct": pct,
                                      "audio_finish_status": "finished",
-                                     "foreground_dur": playedMS,
-                                     "background_dur": 0,
+                                     "foreground_dur": split.foreground,
+                                     "background_dur": split.background,
                                      "is_lyrics_move": 0,
-                                     "is_progress_bar_move": 0]))
+                                     "is_progress_bar_move":
+                                        seeked ? 1 : 0]))
             events.append(
                 applogEvent("player_metrics", trackID: ref.trackID,
+                            mediaType: mediaType,
                             params: ["type": "finish",
                                      "engine_version": "v4",
                                      "cost": playedMS,
@@ -4109,12 +4396,17 @@ enum SodaMusicClient {
 
     /// One applog event; params travel as a JSON string.
     static func applogEvent(
-        _ name: String, trackID: String, params: [String: Any],
+        _ name: String, trackID: String,
+        mediaType: String = "track",
+        params: [String: Any],
         at date: Date = Date()
     ) -> [String: Any] {
+        // Real entity media_type (抖音原声/剪辑 are not Luna
+        // tracks); hardcoding "track" mislabels those plays.
+        let mediaType = mediaType.isEmpty ? "track" : mediaType
         var merged: [String: Any] = [
-            "group_type": "track", "group_id": trackID,
-            "media_type": "track",
+            "group_type": mediaType, "group_id": trackID,
+            "media_type": mediaType,
         ]
         for (key, value) in params { merged[key] = value }
         let paramsJSON = (try? JSONSerialization.data(
@@ -4124,17 +4416,76 @@ enum SodaMusicClient {
                 "time": Int(date.timeIntervalSince1970)]
     }
 
+    /// App foreground flag tracked via notifications
+    /// (UIApplication is main-actor isolated; applog sends
+    /// run detached). Defaults foreground until a background
+    /// notification says otherwise.
+    private nonisolated(unsafe) static var appForeground = true
+    private nonisolated(unsafe) static var foregroundObserver:
+        NSObjectProtocol?
+    private static let foregroundLock = NSLock()
+
+    static var isAppForeground: Bool {
+        #if os(iOS)
+        foregroundLock.lock()
+        defer { foregroundLock.unlock() }
+        if foregroundObserver == nil {
+            foregroundObserver = NotificationCenter.default
+                .addObserver(
+                    forName: UIApplication
+                        .didEnterBackgroundNotification,
+                    object: nil, queue: nil) { _ in
+                    foregroundLock.lock()
+                    appForeground = false
+                    foregroundLock.unlock()
+                }
+            NotificationCenter.default.addObserver(
+                forName: UIApplication
+                    .didBecomeActiveNotification,
+                object: nil, queue: nil) { _ in
+                foregroundLock.lock()
+                appForeground = true
+                foregroundLock.unlock()
+            }
+        }
+        return appForeground
+        #else
+        return true
+        #endif
+    }
+
+    /// Foreground/background split in ms, scaled so the two
+    /// sum to the reported seconds. No recorded split (legacy
+    /// checkpoint) attributes by current app state instead of
+    /// the old all-foreground claim.
+    static func foregroundBackgroundMS(
+        seconds: Int, foregroundSeconds: Int,
+        backgroundSeconds: Int, currentlyForeground: Bool
+    ) -> (foreground: Int, background: Int) {
+        let total = max(seconds, 0) * 1000
+        let fg = max(foregroundSeconds, 0)
+        let bg = max(backgroundSeconds, 0)
+        guard fg + bg > 0 else {
+            return currentlyForeground
+                ? (total, 0) : (0, total)
+        }
+        let foreground = total * fg / (fg + bg)
+        return (foreground, total - foreground)
+    }
+
     /// Applog envelope carrying account + device identity;
     /// without user_id the events cannot be credited to
     /// the account's listening duration.
     static func applogBody(
         deviceID: String, userID: String, isPlaying: Bool,
-        events: [[String: Any]]
+        events: [[String: Any]],
+        isForeground: Bool = true
     ) -> [String: Any] {
         let custom: [String: Any] = [
             "pc_channel": "official",
             "is_playing": isPlaying ? 1 : 0,
-            "background_type": "foreground",
+            "background_type":
+                isForeground ? "foreground" : "background",
         ]
         let customJSON = (try? JSONSerialization.data(
             withJSONObject: custom))
@@ -4228,12 +4579,12 @@ enum SodaMusicClient {
     private static func applogDeviceID() -> String {
         if let device = storedPCDevice { return device.id }
         let key = "qishuiApplogFallbackDID"
-        if let saved = UserDefaults.standard.string(forKey: key),
+        if let saved = SecureSecondaryStore.string(forKey: key),
            !saved.isEmpty { return saved }
         let seed = Int64(Date().timeIntervalSince1970 * 1000)
             % 10_000_000_000_000
         let did = "100000" + String(format: "%013lld", seed)
-        UserDefaults.standard.set(did, forKey: key)
+        SecureSecondaryStore.setString(did, forKey: key)
         return did
     }
 
@@ -4261,7 +4612,8 @@ enum SodaMusicClient {
         }
         let body = applogBody(deviceID: applogDeviceID(),
                               userID: userID,
-                              isPlaying: isPlaying, events: events)
+                              isPlaying: isPlaying, events: events,
+                              isForeground: isAppForeground)
         guard let data = try? JSONSerialization.data(
             withJSONObject: body) else { return }
         var request = URLRequest(url: URL(
@@ -4378,15 +4730,41 @@ enum SodaMusicClient {
 
     static func loadSodaOutbox(
         defaults: UserDefaults = .standard) -> [SodaReportEntry] {
-        guard let data = defaults.data(forKey: sodaOutboxKey),
-              let e = try? JSONDecoder().decode(
-                [SodaReportEntry].self, from: data) else { return [] }
-        return e
+        let data = defaults === UserDefaults.standard
+            ? SecureSecondaryStore.data(forKey: sodaOutboxKey)
+            : defaults.data(forKey: sodaOutboxKey)
+        guard let data else { return [] }
+        if let e = try? JSONDecoder().decode(
+            [SodaReportEntry].self, from: data) { return e }
+        SecureSecondaryStore.setData(
+            data, forKey: sodaOutboxKey + ".corrupt")
+        var recovered: [SodaReportEntry] = []
+        if let raw = try? JSONSerialization.jsonObject(with: data)
+            as? [Any] {
+            for item in raw {
+                if let d = try? JSONSerialization.data(
+                        withJSONObject: item),
+                   let e = try? JSONDecoder().decode(
+                       SodaReportEntry.self, from: d) {
+                    recovered.append(e)
+                }
+            }
+        }
+        return recovered
     }
     static func saveSodaOutbox(
         _ entries: [SodaReportEntry],
         defaults: UserDefaults = .standard) {
-        if entries.isEmpty {
+        if defaults === UserDefaults.standard {
+            if entries.isEmpty {
+                SecureSecondaryStore.setData(
+                    nil, forKey: sodaOutboxKey)
+            } else if let d = try? JSONEncoder().encode(entries) {
+                SecureSecondaryStore.setData(
+                    d, forKey: sodaOutboxKey)
+            }
+            defaults.removeObject(forKey: sodaOutboxKey)
+        } else if entries.isEmpty {
             defaults.removeObject(forKey: sodaOutboxKey)
         } else if let d = try? JSONEncoder().encode(entries) {
             defaults.set(d, forKey: sodaOutboxKey)
@@ -4496,10 +4874,9 @@ enum SodaMusicClient {
             sodaOutboxLock.lock()
             var remaining = loadSodaOutbox()
                 .filter { !done.contains($0.id) }
-            for index in remaining.indices {
-                if let attempts = bumped[remaining[index].id] {
-                    remaining[index].attempts = attempts
-                }
+            for index in remaining.indices
+            where bumped[remaining[index].id] != nil {
+                remaining[index].attempts += 1
             }
             remaining.removeAll {
                 $0.attempts >= sodaReportMaxAttempts }
@@ -4665,11 +5042,21 @@ enum SodaMusicClient {
 
     /// Web channel first (playlist sync verification path),
     /// native request as degradation.
-    private static func fetchPreferringWeb(_ url: URL) async throws -> Data {
+    private static func fetchPreferringWeb(
+        _ url: URL, expectedAccountID: String? = nil
+    ) async throws -> Data {
         #if os(iOS)
-        if let data = try? await SodaWebBridge.fetch(url) { return data }
+        // Web bridge carries the ACTIVE session only; a
+        // pinned non-active account must go native.
+        if expectedAccountID == nil
+            || expectedAccountID
+                == PlatformAccountStore.activeQishuiAccountID,
+           let data = try? await SodaWebBridge.fetch(url) {
+            return data
+        }
         #endif
-        return try await fetch(url)
+        return try await fetch(url,
+                               expectedAccountID: expectedAccountID)
     }
 
     /// Rotates the stored session against the Luna web client
@@ -4889,6 +5276,28 @@ enum SodaMusicClient {
         return playlists
     }
 
+    /// Dictionary traversal in a deterministic,
+    /// server-order-respecting key sequence (arrays
+    /// already preserve order; dict.values does not).
+    private static func orderedValues(
+        _ dict: [String: Any]
+    ) -> [Any] {
+        let priority = ["result_groups", "groups", "items",
+                        "list", "tracks", "playlists",
+                        "artists", "albums", "data",
+                        "entity", "result", "media",
+                        "collection", "mixed"]
+        var values: [Any] = []
+        for key in priority {
+            if let value = dict[key] { values.append(value) }
+        }
+        for key in dict.keys.sorted()
+        where !priority.contains(key) {
+            if let value = dict[key] { values.append(value) }
+        }
+        return values
+    }
+
     private static func collectPlaylists(
         from node: Any, into playlists: inout [PlatformPlaylistRef],
         seen: inout Set<String>
@@ -4900,7 +5309,7 @@ enum SodaMusicClient {
                 }
                 return
             }
-            for value in dict.values {
+            for value in orderedValues(dict) {
                 collectPlaylists(from: value, into: &playlists, seen: &seen)
             }
         } else if let array = node as? [Any] {
@@ -4930,7 +5339,7 @@ enum SodaMusicClient {
                 }
                 return
             }
-            for value in dict.values {
+            for value in orderedValues(dict) {
                 collectArtists(from: value, into: &artists, seen: &seen)
             }
         } else if let array = node as? [Any] {
@@ -4964,7 +5373,7 @@ enum SodaMusicClient {
                 }
                 return
             }
-            for value in dict.values {
+            for value in orderedValues(dict) {
                 collectAlbums(from: value, into: &albums, seen: &seen)
             }
         } else if let array = node as? [Any] {
@@ -4996,9 +5405,43 @@ enum SodaMusicClient {
         // require a count or a cover, and no artist list (a track).
         guard count != nil || cover != nil,
               artistNames(from: dict).isEmpty else { return nil }
+        var extra: [String: String] = [:]
+        for (out, keys) in [
+            ("playlistType", ["playlist_type", "playlistType"]),
+            ("type", ["type"]),
+            ("ownerID", ["owner_id", "ownerId", "user_id",
+                         "creator_id", "author_id"]),
+        ] {
+            if let value = string(dict, keys)
+                ?? intValue(dict, keys).map(String.init) {
+                extra[out] = value
+            }
+        }
+        for (out, keys) in [
+            ("isLiked", ["is_liked", "isLiked", "liked"]),
+            ("isSystem", ["is_system", "isSystem", "system"]),
+        ] {
+            if let flag = intValue(dict, keys) {
+                extra[out] = flag != 0 ? "1" : "0"
+            } else if let flag = dict[keys[0]] as? Bool {
+                extra[out] = flag ? "1" : "0"
+            }
+        }
+        // Nested owner/creator dict id.
+        if extra["ownerID"] == nil {
+            for key in ["owner", "creator", "author", "user"] {
+                if let owner = dict[key] as? [String: Any],
+                   let oid = idString(owner, ["id", "user_id",
+                                              "uid"]) {
+                    extra["ownerID"] = oid
+                    break
+                }
+            }
+        }
         return PlatformPlaylistRef(
             platformID: platformID, playlistID: id, title: title,
-            coverURL: cover?.absoluteString, trackCount: count)
+            coverURL: cover?.absoluteString, trackCount: count,
+            extra: extra.isEmpty ? nil : extra)
     }
 
     static func parsePlaylistDetail(_ data: Data, playlistID: String) throws
@@ -5033,7 +5476,7 @@ enum SodaMusicClient {
                 if seen.insert(key).inserted { tracks.append(ref) }
                 return
             }
-            for value in dict.values {
+            for value in orderedValues(dict) {
                 collectTracks(from: value, into: &tracks, seen: &seen)
             }
         } else if let array = node as? [Any] {

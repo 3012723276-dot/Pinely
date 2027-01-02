@@ -114,7 +114,12 @@ fun RunLogPage(onBack: () -> Unit, message: (String) -> Unit) {
         scope.launch {
             val uri = withContext(Dispatchers.IO) {
                 runCatching {
-                    val file = File(context.cacheDir, logFileName())
+                    // FileProvider 只开放 cache/shared-logs/
+                    // (file_paths 已收窄), 写根目录会抛
+                    // IllegalArgumentException 分享不了。
+                    val dir = File(context.cacheDir, "shared-logs")
+                        .apply { mkdirs() }
+                    val file = File(dir, logFileName())
                     file.writeText(RunLog.exportText(), Charsets.UTF_8)
                     FileProvider.getUriForFile(
                         context,

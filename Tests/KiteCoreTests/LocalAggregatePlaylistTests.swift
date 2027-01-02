@@ -137,6 +137,7 @@ struct LocalAggregatePlaylistTests {
                 == ["platform:qqmusic:abc", "netease:1"])
 
         // A fresh store over the same directory sees the same order.
+        store.flushPendingPersistence()
         let reloaded = LocalAggregatePlaylistStore(directory: directory)
         #expect(reloaded.playlist(id: playlist.id)?.entries.map(\.identityKey)
                 == ["platform:qqmusic:abc", "netease:1"])

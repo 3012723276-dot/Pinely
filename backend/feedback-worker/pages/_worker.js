@@ -24,8 +24,11 @@ var ALLOWED_ATTACHMENT_MIME = /* @__PURE__ */ new Set([
   "application/octet-stream"
 ]);
 function corsHeaders(env) {
+  const origin = env.ALLOWED_ORIGIN?.trim();
   return {
-    "Access-Control-Allow-Origin": env.ALLOWED_ORIGIN?.trim() || "*",
+    // 未配 ALLOWED_ORIGIN 时不发 Allow-Origin：浏览器跨源读不到响应，
+    // 管理员改口令等接口不被任意网页借用；原生 App 不受 CORS 影响。
+    ...origin ? { "Access-Control-Allow-Origin": origin } : {},
     "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "86400"
@@ -98,6 +101,56 @@ function sanitizeFilename(name) {
   const cleaned = base.replace(/[\u0000-\u001f\u007f"]/g, "").trim();
   return (cleaned || "attachment").slice(0, 120);
 }
+function decodeBase64Head(compact) {
+  const head = compact.slice(0, 1024);
+  const aligned = head.slice(0, head.length - head.length % 4);
+  try {
+    const binary = atob(aligned);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return new Uint8Array();
+  }
+}
+function startsWithBytes(bytes, magic, offset = 0) {
+  return magic.every((b, i) => bytes[offset + i] === b);
+}
+function attachmentMagicOk(contentType, compact) {
+  if (contentType === "text/html" || contentType === "image/svg+xml" || contentType === "application/xhtml+xml") {
+    return false;
+  }
+  const bytes = decodeBase64Head(compact);
+  if (bytes.length === 0) return false;
+  let start = 0;
+  if (startsWithBytes(bytes, [239, 187, 191])) start = 3;
+  while (start < bytes.length && bytes[start] <= 32) start++;
+  const headText = new TextDecoder().decode(bytes.slice(start, start + 512)).toLowerCase();
+  if (headText.startsWith("<!doctype html") || headText.startsWith("<html") || headText.startsWith("<svg") || headText.startsWith("<script") || headText.startsWith("<?xml") && headText.includes("<svg")) {
+    return false;
+  }
+  switch (contentType) {
+    case "image/png":
+      return startsWithBytes(bytes, [137, 80, 78, 71, 13, 10, 26, 10]);
+    case "image/jpeg":
+      return startsWithBytes(bytes, [255, 216, 255]);
+    case "image/gif":
+      return headText.startsWith("gif87a") || headText.startsWith("gif89a");
+    case "image/webp":
+      return headText.startsWith("riff") && headText.slice(8, 12) === "webp";
+    case "image/bmp":
+      return headText.startsWith("bm");
+    case "application/pdf":
+      return headText.startsWith("%pdf-");
+    case "application/zip":
+      return startsWithBytes(bytes, [80, 75, 3, 4]) || startsWithBytes(bytes, [80, 75, 5, 6]) || startsWithBytes(bytes, [80, 75, 7, 8]);
+    case "video/mp4":
+    case "video/quicktime":
+      return headText.slice(4, 8) === "ftyp";
+    default:
+      return true;
+  }
+}
 function parseAttachments(value) {
   if (value === void 0 || value === null) return { attachments: [] };
   if (!Array.isArray(value)) {
@@ -141,6 +194,12 @@ function parseAttachments(value) {
         message: `\u5355\u4E2A\u9644\u4EF6\u4E0D\u80FD\u8D85\u8FC7 ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB`
       };
     }
+    if (!attachmentMagicOk(contentType, compact)) {
+      return {
+        error: "attachment_type_not_allowed",
+        message: "\u9644\u4EF6\u5185\u5BB9\u4E0E\u58F0\u660E\u7C7B\u578B\u4E0D\u7B26\uFF08HTML/SVG \u4E0D\u63A5\u53D7\uFF09"
+      };
+    }
     total += decodedBytes;
     if (total > MAX_ATTACHMENTS_TOTAL_BYTES) {
       return {
@@ -164,11 +223,37 @@ async function readJsonBody(request, env) {
       response: errorResponse(env, 413, "payload_too_large", "\u63D0\u4EA4\u5185\u5BB9\u592A\u5927\u4E86")
     };
   }
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-    return {
-      response: errorResponse(env, 413, "payload_too_large", "\u63D0\u4EA4\u5185\u5BB9\u592A\u5927\u4E86")
-    };
+  let text;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => void 0);
+        return {
+          response: errorResponse(env, 413, "payload_too_large", "\u63D0\u4EA4\u5185\u5BB9\u592A\u5927\u4E86")
+        };
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    text = await request.text();
+    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+      return {
+        response: errorResponse(env, 413, "payload_too_large", "\u63D0\u4EA4\u5185\u5BB9\u592A\u5927\u4E86")
+      };
+    }
   }
   let parsed;
   try {
@@ -190,34 +275,60 @@ function isHoneypotTripped(body) {
   return typeof trap === "string" && trap.trim().length > 0;
 }
 var memoryRateLimit = /* @__PURE__ */ new Map();
-async function checkRateLimit(env, bucket, ip, limit) {
+var MEMORY_RATE_LIMIT_MAX_KEYS = 1e4;
+async function rateLimitKeyPrefix(bucket, subject) {
   const windowId = Math.floor(Date.now() / 1e3 / RATE_LIMIT_WINDOW_SECONDS);
-  const key = `rl:${bucket}:${ip}:${windowId}`;
+  const subjectHash = (await sha256Hex(subject)).slice(0, 32);
+  return `rl2:${bucket}:${subjectHash}:${windowId}:`;
+}
+async function peekRateLimit(env, bucket, subject, limit) {
   if (env.FEEDBACK_KV) {
-    const current = Number(await env.FEEDBACK_KV.get(key) ?? "0");
-    if (current >= limit) return false;
-    await env.FEEDBACK_KV.put(key, String(current + 1), {
+    const prefix = await rateLimitKeyPrefix(bucket, subject);
+    const listed = await env.FEEDBACK_KV.list({ prefix, limit });
+    return listed.keys.length;
+  }
+  const entry = memoryRateLimit.get(`${bucket}:${subject}`);
+  if (!entry || Date.now() - entry.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1e3) {
+    return 0;
+  }
+  return entry.count;
+}
+async function recordRateLimitEvent(env, bucket, subject) {
+  if (env.FEEDBACK_KV) {
+    const prefix = await rateLimitKeyPrefix(bucket, subject);
+    await env.FEEDBACK_KV.put(`${prefix}${crypto.randomUUID()}`, "1", {
       expirationTtl: RATE_LIMIT_WINDOW_SECONDS * 2
     });
-    return true;
+    return;
   }
   const now = Date.now();
+  const key = `${bucket}:${subject}`;
   const entry = memoryRateLimit.get(key);
   if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1e3) {
-    for (const [k, v] of memoryRateLimit) {
-      if (now - v.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1e3) {
-        memoryRateLimit.delete(k);
+    if (memoryRateLimit.size >= MEMORY_RATE_LIMIT_MAX_KEYS) {
+      for (const [k, v] of memoryRateLimit) {
+        if (now - v.windowStart >= RATE_LIMIT_WINDOW_SECONDS * 1e3) {
+          memoryRateLimit.delete(k);
+        }
+      }
+      while (memoryRateLimit.size >= MEMORY_RATE_LIMIT_MAX_KEYS) {
+        const oldest = memoryRateLimit.keys().next().value;
+        if (oldest === void 0) break;
+        memoryRateLimit.delete(oldest);
       }
     }
     memoryRateLimit.set(key, { count: 1, windowStart: now });
-    return true;
+    return;
   }
-  if (entry.count >= limit) return false;
   entry.count += 1;
+}
+async function checkRateLimit(env, bucket, subject, limit) {
+  if (await peekRateLimit(env, bucket, subject, limit) >= limit) return false;
+  await recordRateLimitEvent(env, bucket, subject);
   return true;
 }
 function clientIp(request) {
-  return request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
+  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
 }
 async function sendMail(env, subject, text, attachments = []) {
   const apiKey = env.RESEND_API_KEY?.trim();
@@ -330,7 +441,7 @@ async function handleFeedback(request, env) {
   const ts = Date.now();
   let stored = false;
   if (env.FEEDBACK_KV) {
-    await env.FEEDBACK_KV.put(`feedback:${ts}`, JSON.stringify({ title, content, version, device, contact, log, deviceInfo, attachments: parsedAttachments.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, decodedBytes: a.decodedBytes })), receivedAt: new Date(ts).toISOString() }));
+    await env.FEEDBACK_KV.put(`feedback:${ts}:${crypto.randomUUID()}`, JSON.stringify({ title, content, version, device, contact, log, deviceInfo, attachments: parsedAttachments.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, decodedBytes: a.decodedBytes })), receivedAt: new Date(ts).toISOString() }), { expirationTtl: 90 * 24 * 3600 });
     stored = true;
   }
   let mailed = false;
@@ -416,7 +527,7 @@ async function handleReportAlipayCode(request, env) {
   const ts = Date.now();
   let stored = false;
   if (env.FEEDBACK_KV) {
-    await env.FEEDBACK_KV.put(`alipay-report:${ts}`, JSON.stringify({ code, note, version, device, deviceInfo, receivedAt: new Date(ts).toISOString() }));
+    await env.FEEDBACK_KV.put(`alipay-report:${ts}:${crypto.randomUUID()}`, JSON.stringify({ code, note, version, device, deviceInfo, receivedAt: new Date(ts).toISOString() }), { expirationTtl: 90 * 24 * 3600 });
     stored = true;
   }
   let mailed = false;
@@ -450,9 +561,13 @@ async function handlePutAlipayCode(request, env) {
       "\u7BA1\u7406\u5458\u4EE4\u724C\u8FD8\u6CA1\u914D\u7F6E\uFF0C\u4E0D\u80FD\u6539\u53E3\u4EE4"
     );
   }
+  if (await peekRateLimit(env, "admin-auth", clientIp(request), 10) >= 10) {
+    return errorResponse(env, 429, "rate_limited", "\u5C1D\u8BD5\u592A\u9891\u7E41\u4E86\uFF0C\u8FC7\u4E00\u4F1A\u513F\u518D\u8BD5");
+  }
   const auth = request.headers.get("authorization") ?? "";
   const presented = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : "";
   if (!presented || !await tokensEqual(presented, adminToken)) {
+    await recordRateLimitEvent(env, "admin-auth", clientIp(request));
     return errorResponse(env, 401, "unauthorized", "\u7BA1\u7406\u5458\u4EE4\u724C\u4E0D\u5BF9");
   }
   if (!env.FEEDBACK_KV) {
@@ -485,52 +600,342 @@ async function sha256Hex(text) {
   );
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-async function readVoteCounts(env, id) {
-  if (!env.FEEDBACK_KV) return [];
-  const raw = await env.FEEDBACK_KV.get(`vote:${id}:counts`);
-  if (!raw) return [];
+async function tallyVoteCounts(env, id, optionCount) {
+  const counts = [];
+  const ballotKeys = /* @__PURE__ */ new Set();
+  if (!env.FEEDBACK_KV) return { counts, ballotKeys };
+  const prefix = `vote:${id}:voter:`;
+  let cursor;
+  let legacyReads = 0;
+  let legacyBackfills = 0;
+  for (let page = 0; page < 50; page++) {
+    const listed = await env.FEEDBACK_KV.list({ prefix, cursor, limit: 1e3 });
+    for (const key of listed.keys) {
+      ballotKeys.add(key.name);
+      const meta = key.metadata;
+      let option = typeof meta?.o === "number" ? meta.o : null;
+      if (option === null && legacyReads < 200) {
+        legacyReads++;
+        const raw = await env.FEEDBACK_KV.get(key.name);
+        const parsed = raw === null ? NaN : Number(raw);
+        option = Number.isInteger(parsed) ? parsed : null;
+        if (option !== null && legacyBackfills < 20) {
+          legacyBackfills++;
+          await env.FEEDBACK_KV.put(key.name, String(option), {
+            metadata: { o: option }
+          }).catch(() => void 0);
+        }
+      }
+      if (option !== null && option >= 0 && option <= 19 && (optionCount === void 0 || option < optionCount)) {
+        while (counts.length <= option) counts.push(0);
+        counts[option] += 1;
+      }
+    }
+    if (listed.list_complete) break;
+    cursor = listed.cursor;
+  }
+  if (optionCount !== void 0) {
+    while (counts.length < optionCount) counts.push(0);
+    counts.length = Math.min(counts.length, optionCount);
+  }
+  return { counts, ballotKeys };
+}
+var VOTE_SUMMARY_FRESH_MS = 3e4;
+async function readVoteSummary(env, id) {
+  if (!env.FEEDBACK_KV) return null;
   try {
+    const raw = await env.FEEDBACK_KV.get(`vote:${id}:counts`);
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map((n) => typeof n === "number" && n >= 0 ? Math.floor(n) : 0) : [];
+    if (!Array.isArray(parsed.counts) || typeof parsed.updatedAt !== "number") {
+      return null;
+    }
+    const counts = parsed.counts.slice(0, 20).map((n) => typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0);
+    return { counts, updatedAt: parsed.updatedAt };
   } catch {
-    return [];
+    return null;
   }
 }
-async function handleGetVote(url, env) {
+async function writeVoteSummary(env, id, counts) {
+  if (!env.FEEDBACK_KV) return;
+  await env.FEEDBACK_KV.put(
+    `vote:${id}:counts`,
+    JSON.stringify({ counts, updatedAt: Date.now() })
+  ).catch(() => void 0);
+}
+var voteCountsMemoryCache = /* @__PURE__ */ new Map();
+var VOTE_COUNTS_CACHE_MAX = 100;
+function setVoteCountsCache(id, counts) {
+  voteCountsMemoryCache.delete(id);
+  voteCountsMemoryCache.set(id, { at: Date.now(), counts });
+  while (voteCountsMemoryCache.size > VOTE_COUNTS_CACHE_MAX) {
+    const oldest = voteCountsMemoryCache.keys().next().value;
+    if (oldest === void 0) break;
+    voteCountsMemoryCache.delete(oldest);
+  }
+}
+function padCounts(counts, optionCount) {
+  const out = counts.slice(0, optionCount ?? 20);
+  if (optionCount !== void 0) {
+    while (out.length < optionCount) out.push(0);
+  }
+  return out;
+}
+async function getVoteCounts(env, id, optionCount) {
+  const cached = voteCountsMemoryCache.get(id);
+  if (cached && Date.now() - cached.at < 1e4) {
+    return padCounts(cached.counts, optionCount);
+  }
+  const summary = await readVoteSummary(env, id);
+  if (summary && Date.now() - summary.updatedAt < VOTE_SUMMARY_FRESH_MS) {
+    const counts2 = padCounts(summary.counts, optionCount);
+    setVoteCountsCache(id, counts2);
+    return counts2;
+  }
+  const { counts } = await tallyVoteCounts(env, id, optionCount);
+  await writeVoteSummary(env, id, counts);
+  setVoteCountsCache(id, counts);
+  return counts;
+}
+async function handleGetVote(request, url, env) {
   const id = (url.searchParams.get("id") ?? "").trim();
   if (!id || id.length > 100) {
     return errorResponse(env, 400, "invalid_id", "\u516C\u544A id \u65E0\u6548");
   }
-  return jsonResponse(env, 200, { ok: true, counts: await readVoteCounts(env, id) });
+  const allowed = await checkRateLimit(env, "vote-get", clientIp(request), 300);
+  if (!allowed) {
+    return errorResponse(env, 429, "rate_limited", "\u67E5\u8BE2\u592A\u9891\u7E41\u4E86\uFF0C\u8FC7\u4E00\u4F1A\u513F\u518D\u8BD5");
+  }
+  const ann = await loadAnnouncementForVote(env).catch(() => null);
+  const optionCount = ann && ann.id === id ? ann.optionCount : void 0;
+  const counts = await getVoteCounts(env, id, optionCount);
+  return jsonResponse(env, 200, { ok: true, counts });
 }
-async function handlePostVote(request, env) {
+var ANNOUNCEMENT_URL = "https://raw.githubusercontent.com/3012723276-dot/Pinely/refs/heads/main/announcement.json";
+var ANNOUNCEMENT_CACHE_KV_KEY = "announcement:cache";
+var ANNOUNCEMENT_CACHE_MAX_AGE_MS = 24 * 3600 * 1e3;
+var announcementMemoryCache = null;
+function parseAnnouncementSnapshot(raw) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const ann = raw;
+  if (typeof ann.id !== "string" || !ann.id.trim() || ann.id.trim().length > 100) {
+    return null;
+  }
+  if (typeof ann.title !== "string" || !ann.title.trim() || ann.title.trim().length > 200) {
+    return null;
+  }
+  if (typeof ann.body !== "string" || !ann.body.trim() || ann.body.trim().length > 1e4) {
+    return null;
+  }
+  if (typeof ann.enabled !== "boolean") return null;
+  let platforms = null;
+  if (ann.platforms !== void 0) {
+    if (!Array.isArray(ann.platforms) || ann.platforms.length > 10 || ann.platforms.some((p) => typeof p !== "string" || !p.trim() || p.trim().length > 20)) {
+      return null;
+    }
+    const list = ann.platforms.map((p) => p.trim().toLowerCase());
+    platforms = list.length > 0 ? list : null;
+  }
+  for (const key of ["minVersion", "maxVersion"]) {
+    const value = ann[key];
+    if (value !== void 0 && (typeof value !== "string" || value.trim().length > 64)) {
+      return null;
+    }
+  }
+  let optionCount = 0;
+  if (ann.poll !== void 0 && ann.poll !== null) {
+    if (typeof ann.poll !== "object" || Array.isArray(ann.poll)) return null;
+    const options = ann.poll.options;
+    if (!Array.isArray(options) || options.length > 20 || options.some((o) => typeof o !== "string" || !o.trim() || o.trim().length > 200)) {
+      return null;
+    }
+    optionCount = options.length;
+  }
+  return {
+    id: ann.id.trim(),
+    enabled: ann.enabled,
+    optionCount,
+    platforms,
+    minVersion: typeof ann.minVersion === "string" ? ann.minVersion.trim() : "",
+    maxVersion: typeof ann.maxVersion === "string" ? ann.maxVersion.trim() : ""
+  };
+}
+function coerceAnnouncementSnapshot(value) {
+  const snap = value;
+  if (!snap || typeof snap.id !== "string" || !snap.id.trim() || snap.id.trim().length > 100 || typeof snap.enabled !== "boolean" || typeof snap.optionCount !== "number" || !Number.isInteger(snap.optionCount) || snap.optionCount < 0 || snap.optionCount > 20) {
+    return null;
+  }
+  const platforms = snap.platforms === null || snap.platforms === void 0 ? null : Array.isArray(snap.platforms) && snap.platforms.every((p) => typeof p === "string") ? snap.platforms : void 0;
+  if (platforms === void 0) return null;
+  return {
+    id: snap.id.trim(),
+    enabled: snap.enabled,
+    optionCount: snap.optionCount,
+    platforms,
+    minVersion: typeof snap.minVersion === "string" ? snap.minVersion : "",
+    maxVersion: typeof snap.maxVersion === "string" ? snap.maxVersion : ""
+  };
+}
+async function loadAnnouncementForVote(env, ctx) {
+  if (announcementMemoryCache && Date.now() - announcementMemoryCache.at < 6e4) {
+    return announcementMemoryCache.ann;
+  }
+  try {
+    const res = await fetch(ANNOUNCEMENT_URL, {
+      // 边缘缓存 60 秒，别每次投票都打 GitHub。
+      cf: { cacheTtl: 60, cacheEverything: true }
+    });
+    if (res.ok) {
+      const ann = parseAnnouncementSnapshot(await res.json());
+      if (ann) {
+        announcementMemoryCache = { at: Date.now(), ann };
+        if (env.FEEDBACK_KV) {
+          const put = env.FEEDBACK_KV.put(
+            ANNOUNCEMENT_CACHE_KV_KEY,
+            JSON.stringify({ fetchedAt: Date.now(), ann })
+          ).catch(() => void 0);
+          if (ctx) ctx.waitUntil(put);
+        }
+        return ann;
+      }
+    }
+  } catch {
+  }
+  if (env.FEEDBACK_KV) {
+    try {
+      const raw = await env.FEEDBACK_KV.get(ANNOUNCEMENT_CACHE_KV_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const ann = coerceAnnouncementSnapshot(parsed.ann);
+        if (ann && typeof parsed.fetchedAt === "number" && Date.now() - parsed.fetchedAt <= ANNOUNCEMENT_CACHE_MAX_AGE_MS) {
+          announcementMemoryCache = { at: Date.now(), ann };
+          return ann;
+        }
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function compareVersions(a, b) {
+  const pa = a.trim().replace(/^[vV]/, "").split(".");
+  const pb = b.trim().replace(/^[vV]/, "").split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const na = Number.parseInt(pa[i] ?? "0", 10) || 0;
+    const nb = Number.parseInt(pb[i] ?? "0", 10) || 0;
+    if (na !== nb) return na < nb ? -1 : 1;
+  }
+  return 0;
+}
+async function handlePostVote(request, env, ctx) {
   if (!env.FEEDBACK_KV) {
     return errorResponse(env, 503, "kv_not_configured", "\u6295\u7968\u540E\u7AEF\u8FD8\u6CA1\u914D\u7F6E\u597D");
   }
   const parsed = await readJsonBody(request, env);
-  if (parsed.response) return parsed.response;
-  const body = parsed.body ?? {};
+  if ("response" in parsed) return parsed.response;
+  const body = parsed.body;
   const id = typeof body.announcementId === "string" ? body.announcementId.trim() : "";
   const token = typeof body.voterToken === "string" ? body.voterToken.trim() : "";
   const option = body.optionIndex;
   if (!id || id.length > 100 || token.length < 16 || token.length > 200 || typeof option !== "number" || !Number.isInteger(option) || option < 0 || option > 19) {
     return errorResponse(env, 400, "invalid_vote", "\u6295\u7968\u53C2\u6570\u65E0\u6548");
   }
-  const voterKey = `vote:${id}:voter:${await sha256Hex(`${id}:${token}`)}`;
-  const counts = await readVoteCounts(env, id);
-  while (counts.length <= option) counts.push(0);
-  const previous = await env.FEEDBACK_KV.get(voterKey);
-  if (previous !== null) {
+  const platform = body.platform;
+  const version = body.version;
+  if (platform !== void 0 && (typeof platform !== "string" || !["ios", "android"].includes(platform.trim().toLowerCase()))) {
+    return errorResponse(env, 400, "invalid_vote", "\u6295\u7968\u53C2\u6570\u65E0\u6548");
+  }
+  if (version !== void 0 && (typeof version !== "string" || !version.trim() || version.trim().length > 64)) {
+    return errorResponse(env, 400, "invalid_vote", "\u6295\u7968\u53C2\u6570\u65E0\u6548");
+  }
+  const ann = await loadAnnouncementForVote(env, ctx);
+  if (!ann) {
+    return errorResponse(
+      env,
+      503,
+      "announcement_unavailable",
+      "\u516C\u544A\u6821\u9A8C\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5"
+    );
+  }
+  if (ann.id !== id || option >= ann.optionCount) {
+    return errorResponse(env, 400, "invalid_vote", "\u6295\u7968\u53C2\u6570\u65E0\u6548");
+  }
+  if (!ann.enabled) {
+    return errorResponse(env, 403, "announcement_disabled", "\u8FD9\u6761\u516C\u544A\u5DF2\u7ECF\u5173\u95ED\u6295\u7968");
+  }
+  if (typeof platform === "string" && ann.platforms && !ann.platforms.includes(platform.trim().toLowerCase())) {
+    return errorResponse(env, 403, "announcement_not_targeted", "\u8FD9\u6761\u516C\u544A\u4E0D\u9762\u5411\u5F53\u524D\u5E73\u53F0");
+  }
+  if (typeof version === "string") {
+    if (ann.minVersion && compareVersions(version, ann.minVersion) < 0) {
+      return errorResponse(env, 403, "announcement_not_targeted", "\u5F53\u524D\u7248\u672C\u4E0D\u5728\u516C\u544A\u8303\u56F4\u5185");
+    }
+    if (ann.maxVersion && compareVersions(version, ann.maxVersion) > 0) {
+      return errorResponse(env, 403, "announcement_not_targeted", "\u5F53\u524D\u7248\u672C\u4E0D\u5728\u516C\u544A\u8303\u56F4\u5185");
+    }
+  }
+  const tokenHash = await sha256Hex(`${id}:${token}`);
+  const tokenAllowed = await checkRateLimit(
+    env,
+    "vote-token",
+    tokenHash,
+    10
+  );
+  if (!tokenAllowed) {
+    return errorResponse(env, 429, "rate_limited", "\u6295\u7968\u592A\u9891\u7E41\u4E86\uFF0C\u8FC7\u4E00\u4F1A\u513F\u518D\u8BD5");
+  }
+  const ipAllowed = await checkRateLimit(env, "vote-ip", clientIp(request), 200);
+  if (!ipAllowed) {
+    return errorResponse(env, 429, "rate_limited", "\u6295\u7968\u592A\u9891\u7E41\u4E86\uFF0C\u8FC7\u4E00\u4F1A\u513F\u518D\u8BD5");
+  }
+  const voterKey = `vote:${id}:voter:${tokenHash}`;
+  const previous = await env.FEEDBACK_KV.getWithMetadata(
+    voterKey
+  );
+  if (previous.value !== null) {
+    const previousOption = Number(previous.value);
+    const ballotAt = typeof previous.metadata?.t === "number" ? previous.metadata.t : null;
+    const summary2 = await readVoteSummary(env, id);
+    let counts2;
+    if (summary2 && Date.now() - summary2.updatedAt < VOTE_SUMMARY_FRESH_MS) {
+      counts2 = padCounts(summary2.counts, ann.optionCount);
+      if (Number.isInteger(previousOption) && previousOption >= 0 && previousOption < ann.optionCount && ballotAt !== null && summary2.updatedAt < ballotAt) {
+        counts2[previousOption] += 1;
+      }
+    } else {
+      const tallied = await tallyVoteCounts(env, id, ann.optionCount);
+      counts2 = tallied.counts;
+      if (!tallied.ballotKeys.has(voterKey) && Number.isInteger(previousOption) && previousOption >= 0 && previousOption < ann.optionCount) {
+        counts2[previousOption] += 1;
+      }
+      await writeVoteSummary(env, id, counts2);
+    }
+    setVoteCountsCache(id, counts2);
     return jsonResponse(env, 200, {
       ok: true,
       alreadyVoted: true,
-      optionIndex: Number(previous),
-      counts
+      optionIndex: previousOption,
+      counts: counts2
     });
   }
-  counts[option] += 1;
-  await env.FEEDBACK_KV.put(voterKey, String(option));
-  await env.FEEDBACK_KV.put(`vote:${id}:counts`, JSON.stringify(counts));
+  await env.FEEDBACK_KV.put(voterKey, String(option), {
+    metadata: { o: option, t: Date.now() }
+  });
+  let counts;
+  const summary = await readVoteSummary(env, id);
+  if (summary) {
+    counts = padCounts(summary.counts, ann.optionCount);
+    counts[option] += 1;
+    await writeVoteSummary(env, id, counts);
+  } else {
+    const tallied = await tallyVoteCounts(env, id, ann.optionCount);
+    counts = tallied.counts;
+    if (!tallied.ballotKeys.has(voterKey)) counts[option] += 1;
+    await writeVoteSummary(env, id, counts);
+  }
+  setVoteCountsCache(id, counts);
   return jsonResponse(env, 200, {
     ok: true,
     alreadyVoted: false,
@@ -539,7 +944,7 @@ async function handlePostVote(request, env) {
   });
 }
 var index_default = {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (request.method === "OPTIONS") {
@@ -554,8 +959,7 @@ var index_default = {
           ok: true,
           service: "pinely-feedback",
           version: 1,
-          mailConfigured: Boolean(env.RESEND_API_KEY?.trim() && env.MAIL_FROM?.trim()),
-          kvConfigured: Boolean(env.FEEDBACK_KV),
+          // 不再泄露 mail/KV 是否配置（配置布尔已去掉，只报 ok 与端点）。
           endpoints: [
             "POST /feedback",
             "GET /alipay-code",
@@ -584,8 +988,8 @@ var index_default = {
         return await handleReportAlipayCode(request, env);
       }
       if (path === "/vote") {
-        if (request.method === "GET") return await handleGetVote(url, env);
-        if (request.method === "POST") return await handlePostVote(request, env);
+        if (request.method === "GET") return await handleGetVote(request, url, env);
+        if (request.method === "POST") return await handlePostVote(request, env, ctx);
         return errorResponse(env, 405, "method_not_allowed", "\u8FD9\u4E2A\u63A5\u53E3\u53EA\u652F\u6301 GET / POST");
       }
       return errorResponse(env, 404, "not_found", "\u6CA1\u6709\u8FD9\u4E2A\u63A5\u53E3");

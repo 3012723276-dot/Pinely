@@ -156,6 +156,12 @@ final class PluginRuntime: @unchecked Sendable {
         var lxRequestHandler: JSValue?
         var lxSources: [String: LXSourceDeclaration] = [:]
         var loadError: String?
+        /// Last synchronous script exception, queue-confined.
+        /// A handler that throws used to leave its gate
+        /// unresolved until the 30 s watchdog; callers check
+        /// this right after invoking the handler and fail
+        /// immediately instead.
+        var lastScriptException: String?
         var loaded = false
         var isLoading = false
 
@@ -439,22 +445,26 @@ final class PluginRuntime: @unchecked Sendable {
     /// the plugin cannot serve it. Never throws: failures are logged and
     /// the caller falls through to the next source.
     func resolveAudioSource(plugin: InstalledPlugin, track: Track,
-                            quality: AudioQuality) async -> PluginResolvedSource? {
-        await resolveAudioSource(plugin: plugin, track: track, quality: quality, script: nil)
+                            quality: AudioQuality,
+                            timeout: TimeInterval = 30) async -> PluginResolvedSource? {
+        await resolveAudioSource(plugin: plugin, track: track, quality: quality,
+                                 script: nil, timeout: timeout)
     }
 
     /// Script-injecting variant used by tests; production passes nil and
     /// the script is read from `PluginManager`.
     func resolveAudioSource(plugin: InstalledPlugin, track: Track,
                             quality: AudioQuality,
-                            script scriptOverride: String?) async -> PluginResolvedSource? {
+                            script scriptOverride: String?,
+                            timeout: TimeInterval = 30) async -> PluginResolvedSource? {
         do {
             let session = try await loadedSession(for: plugin, scriptOverride: scriptOverride)
             try Task.checkCancellation()
             let urlString: String
             var resultMeta: [String: Any]?
             if session.plugin.origin == .lxCustomSource {
-                let resolved = try await lxMusicURL(session: session, track: track, quality: quality)
+                let resolved = try await lxMusicURL(session: session, track: track,
+                                                    quality: quality, timeout: timeout)
                 urlString = resolved.url
                 resultMeta = resolved.meta
             } else {
@@ -463,7 +473,8 @@ final class PluginRuntime: @unchecked Sendable {
                     "quality": quality.rawValue,
                 ]
                 let data = try await callNativeHandler(
-                    session: session, name: "resolveAudioSource", payload: payload)
+                    session: session, name: "resolveAudioSource", payload: payload,
+                    timeout: timeout)
                 guard let result = try? JSONDecoder().decode(
                     PlatformPlaybackURLResult.self, from: data) else {
                     throw RuntimeError.invalidResult
@@ -706,6 +717,7 @@ final class PluginRuntime: @unchecked Sendable {
             if session?.isLoading == true {
                 session?.loadError = session?.loadError ?? message
             }
+            session?.lastScriptException = message
             if session?.admitLog() == true {
                 Task { await self?.log("插件脚本异常（\(pluginName)）：\(message)", level: .error) }
             }
@@ -923,6 +935,7 @@ final class PluginRuntime: @unchecked Sendable {
       }
       function makeBuffer(bytes) {
         return {
+          __kiteBytes: bytes,
           toString(encoding) {
             if (encoding === 'base64') return bytesToBase64(bytes);
             if (encoding === 'hex') return bytes.map(b => b.toString(16).padStart(2, '0')).join('');
@@ -984,6 +997,13 @@ final class PluginRuntime: @unchecked Sendable {
     /// (A public name that *resolves* to a private address is
     /// not detectable here without pinning resolution; that
     /// residual is documented for the audit report.)
+    /// Shared with the caching resource loader's redirect
+    /// delegate: same public-https validation for stream
+    /// redirect hops as for plugin fetch.
+    static func validatedPublicHTTPSURL(from raw: String) -> URL? {
+        upgradedHTTPSURL(from: raw)
+    }
+
     private static func upgradedHTTPSURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 16_384 else { return nil }
@@ -1159,13 +1179,9 @@ final class PluginRuntime: @unchecked Sendable {
                               partialLimit: partialLimit,
                               completion: completion)
             state.task = task
-            lock.lock()
-            states[task.taskIdentifier] = state
-            lock.unlock()
-            // Total deadline, not just URLRequest's idle timeout:
-            // a trickling whole-song download used to hold a
-            // fetch (and the plugin chain behind it) far past
-            // the timeout the script asked for.
+            // Deadline is armed before the state is visible,
+            // so finish() can never observe a half-built
+            // state (deadline nil) from another thread.
             let deadline = DispatchWorkItem { [weak self, weak task] in
                 task?.cancel()
                 self?.finish(taskID: task?.taskIdentifier ?? -1,
@@ -1176,6 +1192,13 @@ final class PluginRuntime: @unchecked Sendable {
                                 userInfo: [NSLocalizedDescriptionKey: "请求超时"]))
             }
             state.deadline = deadline
+            lock.lock()
+            states[task.taskIdentifier] = state
+            lock.unlock()
+            // Total deadline, not just URLRequest's idle timeout:
+            // a trickling whole-song download used to hold a
+            // fetch (and the plugin chain behind it) far past
+            // the timeout the script asked for.
             DispatchQueue.global(qos: .utility)
                 .asyncAfter(deadline: .now() + timeout, execute: deadline)
             task.resume()
@@ -1199,6 +1222,9 @@ final class PluginRuntime: @unchecked Sendable {
         }
 
         private func finish(taskID: Int, data: Data?, error: Error?) {
+            // Claim + snapshot under the lock: cancel and the
+            // deadline fire from arbitrary threads while the
+            // delegate queue mutates response/data.
             lock.lock()
             guard let state = states[taskID], !state.finished else {
                 lock.unlock()
@@ -1206,15 +1232,11 @@ final class PluginRuntime: @unchecked Sendable {
             }
             state.finished = true
             states[taskID] = nil
+            let response = state.response
+            let deadline = state.deadline
             lock.unlock()
-            state.deadline?.cancel()
-            state.completion(data, state.response, error)
-        }
-
-        private func state(for task: URLSessionTask) -> State? {
-            lock.lock()
-            defer { lock.unlock() }
-            return states[task.taskIdentifier]
+            deadline?.cancel()
+            state.completion(data, response, error)
         }
 
         // Upgrades http redirect hops to https so a fetch that
@@ -1250,21 +1272,36 @@ final class PluginRuntime: @unchecked Sendable {
                         userInfo: [NSLocalizedDescriptionKey: "Blocked response URL"]))
                 return
             }
-            state(for: dataTask)?.response = response as? HTTPURLResponse
+            lock.lock()
+            states[dataTask.taskIdentifier]?.response =
+                response as? HTTPURLResponse
+            lock.unlock()
             completionHandler(.allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive data: Data) {
-            guard let state = state(for: dataTask), !state.finished else { return }
+            lock.lock()
+            guard let state = states[dataTask.taskIdentifier],
+                  !state.finished else {
+                lock.unlock()
+                return
+            }
             state.data.append(data)
+            var partial: Data?
+            var tooLarge = false
             if let partialLimit = state.partialLimit,
                state.data.count >= partialLimit {
-                let partial = state.data.prefix(partialLimit)
-                finish(taskID: dataTask.taskIdentifier,
-                       data: Data(partial), error: nil)
-                dataTask.cancel()
+                partial = Data(state.data.prefix(partialLimit))
             } else if state.data.count > state.maximumBytes {
+                tooLarge = true
+            }
+            lock.unlock()
+            if let partial {
+                finish(taskID: dataTask.taskIdentifier,
+                       data: partial, error: nil)
+                dataTask.cancel()
+            } else if tooLarge {
                 finish(taskID: dataTask.taskIdentifier, data: nil,
                        error: NSError(
                         domain: "PluginRuntime", code: 1,
@@ -1275,12 +1312,15 @@ final class PluginRuntime: @unchecked Sendable {
 
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         didCompleteWithError error: Error?) {
-            guard let state = state(for: task) else { return }
+            lock.lock()
+            let data = states[task.taskIdentifier]?.data
+            lock.unlock()
+            guard data != nil else { return }
             if let error {
                 finish(taskID: task.taskIdentifier, data: nil, error: error)
             } else {
                 finish(taskID: task.taskIdentifier,
-                       data: state.data, error: nil)
+                       data: data, error: nil)
             }
         }
     }
@@ -1346,12 +1386,46 @@ final class PluginRuntime: @unchecked Sendable {
                 request.setValue(text, forHTTPHeaderField: key)
             }
         }
-        if let body = optionsObject?["body"] as? String {
-            guard body.utf8.count <= 1_048_576 else {
+        if let rawBody = optionsObject?["body"], !(rawBody is NSNull) {
+            // String, Buffer-shaped ({__kiteBytes:[…]} from the
+            // prelude, or Node-style {type:"Buffer",data:[…]}),
+            // byte array, and plain objects (JSON) are all
+            // real bodies scripts send. Anything else fails
+            // loudly instead of being silently dropped, which
+            // used to turn signed POSTs into empty ones.
+            let bodyData: Data?
+            var jsonBody = false
+            if let body = rawBody as? String {
+                bodyData = Data(body.utf8)
+            } else if let object = rawBody as? [String: Any],
+                      let bytes = (object["__kiteBytes"] as? [Any])
+                        ?? (object["data"] as? [Any]) {
+                bodyData = Self.byteData(from: bytes)
+            } else if let bytes = rawBody as? [Any] {
+                bodyData = Self.byteData(from: bytes)
+            } else if let object = rawBody as? [String: Any],
+                      JSONSerialization.isValidJSONObject(object) {
+                bodyData = try? JSONSerialization.data(withJSONObject: object)
+                jsonBody = bodyData != nil
+            } else if let number = rawBody as? NSNumber {
+                bodyData = Data(number.stringValue.utf8)
+            } else {
+                bodyData = nil
+            }
+            guard let bodyData else {
+                fail("Unsupported request body type")
+                return
+            }
+            guard bodyData.count <= 1_048_576 else {
                 fail("Request body too large")
                 return
             }
-            request.httpBody = Data(body.utf8)
+            request.httpBody = bodyData
+            if jsonBody,
+               request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/json",
+                                 forHTTPHeaderField: "Content-Type")
+            }
         } else if let body = optionsObject?["form"] as? [String: Any] {
             guard body.count <= 64 else {
                 fail("Request body too large")
@@ -1494,25 +1568,47 @@ final class PluginRuntime: @unchecked Sendable {
         }
     }
 
+    private static func byteData(from values: [Any]) -> Data? {
+        guard values.count <= 1_048_576 else { return nil }
+        var data = Data(capacity: values.count)
+        for value in values {
+            guard let number = value as? NSNumber,
+                  (0...255).contains(number.intValue),
+                  Double(number.intValue) == number.doubleValue
+            else { return nil }
+            data.append(UInt8(number.intValue))
+        }
+        return data
+    }
+
     private static func formEncoded(_ fields: [String: Any]) -> String {
-        fields.keys.sorted().prefix(64).map { key in
+        var pairs: [String] = []
+        for key in fields.keys.sorted().prefix(64) {
             let encodedKey = key.addingPercentEncoding(
                 withAllowedCharacters: .alphanumerics) ?? key
-            let encodedValue = String(describing: fields[key] ?? "")
-                .addingPercentEncoding(
+            let values: [Any] = (fields[key] as? [Any])
+                ?? [fields[key] ?? ""]
+            for value in values.prefix(64) {
+                let text = (value as? NSNumber)?.stringValue
+                    ?? String(describing: value)
+                let encodedValue = text.addingPercentEncoding(
                     withAllowedCharacters: .alphanumerics) ?? ""
-            return "\(encodedKey)=\(encodedValue)"
-        }.joined(separator: "&")
+                pairs.append("\(encodedKey)=\(encodedValue)")
+            }
+        }
+        return pairs.joined(separator: "&")
     }
 
     // MARK: - Handler invocation
 
     private func callNativeHandler(session: Session, name: String,
-                                   payload: [String: Any]) async throws -> Data {
+                                   payload: [String: Any],
+                                   timeout: TimeInterval? = nil) async throws -> Data {
         session.beginCall()
         let gate = PluginContinuationGate<Data>()
         defer { session.endCall(dead: gate.didFinishEarly) }
-        scheduleTimeout(session: session, gate: gate)
+        scheduleTimeout(session: session, gate: gate,
+                        timeout: timeout ?? callTimeout)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 gate.install(continuation)
@@ -1543,7 +1639,13 @@ final class PluginRuntime: @unchecked Sendable {
                         request = track
                         request["quality"] = payload["quality"]
                     }
+                    session.lastScriptException = nil
                     let returned = handler.call(withArguments: [request, callback])
+                    if let message = session.lastScriptException {
+                        session.lastScriptException = nil
+                        gate.resume(throwing: RuntimeError.scriptError(message))
+                        return
+                    }
                     self.settle(returned: returned, gate: gate)
                 }
             }
@@ -1583,12 +1685,72 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     private func lxMusicURL(session: Session, track: Track,
-                            quality: AudioQuality) async throws
+                            quality: AudioQuality,
+                            timeout: TimeInterval = 30) async throws
+        -> (url: String, meta: [String: Any]?) {
+        // Ask the script for the track's own platform first
+        // (wy 网易云 / tx QQ / qs 汽水 / kw 酷我 / kg 酷狗 /
+        // mg 咪咕), then walk the other declared sources
+        // offering musicUrl when one fails: asking a single
+        // source meant one dead line failed the whole plugin
+        // even though the script declared five more. All
+        // attempts share the caller's deadline.
+        let deadline = Date().addingTimeInterval(
+            min(max(timeout, 0.1), callTimeout))
+        let declared = await withCheckedContinuation { continuation in
+            session.queue.async {
+                continuation.resume(returning: session.lxSources)
+            }
+        }
+        let preferred = Self.lxSourceKey(for: track)
+        var order: [String] = []
+        for key in [preferred, "wy", "tx", "qs", "kw", "kg", "mg"]
+        where declared[key]?.actions.contains("musicUrl") == true
+            && !order.contains(key) {
+            order.append(key)
+        }
+        for key in declared.keys.sorted()
+        where declared[key]?.actions.contains("musicUrl") == true
+            && !order.contains(key) {
+            order.append(key)
+        }
+        if order.isEmpty {
+            // No declared musicUrl source: one attempt on the
+            // preferred key, as before, so scripts that never
+            // sent `inited` still get asked.
+            order = [preferred]
+        }
+        var lastError: Error = RuntimeError.invalidResult
+        for sourceKey in order {
+            try Task.checkCancellation()
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.1 else { throw RuntimeError.timedOut }
+            do {
+                return try await lxMusicURLAttempt(
+                    session: session, track: track, quality: quality,
+                    sourceKey: sourceKey,
+                    declaredQualitys: declared[sourceKey]?.qualitys ?? [],
+                    timeout: remaining)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        throw lastError
+    }
+
+    private func lxMusicURLAttempt(session: Session, track: Track,
+                                   quality: AudioQuality,
+                                   sourceKey: String,
+                                   declaredQualitys: [String],
+                                   timeout: TimeInterval) async throws
         -> (url: String, meta: [String: Any]?) {
         session.beginCall()
         let gate = PluginContinuationGate<(url: String, meta: [String: Any]?)>()
         defer { session.endCall(dead: gate.didFinishEarly) }
-        scheduleTimeout(session: session, gate: gate)
+        scheduleTimeout(session: session, gate: gate, timeout: timeout)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 gate.install(continuation)
@@ -1601,41 +1763,30 @@ final class PluginRuntime: @unchecked Sendable {
                         gate.resume(throwing: RuntimeError.noHandler("lx request"))
                         return
                     }
-                    // Ask the script for the track's own platform first
-                    // (wy 网易云 / tx QQ / qs 汽水 / kw 酷我 / kg 酷狗 /
-                    // mg 咪咕): always asking wy made QQ/汽水 tracks
-                    // resolve through the wrong catalogue (or fail on a
-                    // synthetic id). Fall back through the other
-                    // declared sources offering musicUrl.
-                    let declared = session.lxSources
-                    let preferred = Self.lxSourceKey(for: track)
-                    let fallbackOrder = [preferred, "wy", "tx", "qs", "kw", "kg", "mg"]
-                    let sourceKey = fallbackOrder.first {
-                        declared[$0]?.actions.contains("musicUrl") == true
-                    } ?? fallbackOrder.first { declared[$0] != nil }
-                        ?? declared.first(where: {
-                            $0.value.actions.contains("musicUrl")
-                        })?.key ?? preferred
-                    let declaredQualitys = declared[sourceKey]?.qualitys ?? []
-                    let lxQuality = LXQuality.bestMatch(for: quality, declared: declaredQualitys)
+                    let lxQuality = LXQuality.bestMatch(
+                        for: quality, declared: declaredQualitys)
                     let request: [String: Any] = [
                         "action": "musicUrl",
                         "source": sourceKey,
                         "info": [
                             "type": lxQuality,
-                            "musicInfo": Self.lxMusicInfo(track, source: sourceKey,
-                                                      qualitys: declaredQualitys),
+                            "musicInfo": Self.lxMusicInfo(
+                                track, source: sourceKey,
+                                qualitys: declaredQualitys),
                         ],
                     ]
+                    session.lastScriptException = nil
                     let returned = handler.call(withArguments: [request])
+                    if let message = session.lastScriptException {
+                        session.lastScriptException = nil
+                        gate.resume(throwing: RuntimeError.scriptError(message))
+                        return
+                    }
                     guard let returned, !returned.isUndefined, !returned.isNull else {
                         gate.resume(throwing: RuntimeError.invalidResult)
                         return
                     }
                     if returned.isString {
-                        // Bare URL, no metadata: preview
-                        // screening happens on the URL itself
-                        // in resolveAudioSource.
                         if let url = returned.toString(), url.count <= 16_384 {
                             gate.resume(returning: (url, nil))
                         } else {
@@ -1665,6 +1816,10 @@ final class PluginRuntime: @unchecked Sendable {
                             String(message.prefix(500))))
                     }
                     _ = returned.invokeMethod("then", withArguments: [onFulfilled, onRejected])
+                    if let message = session.lastScriptException {
+                        session.lastScriptException = nil
+                        gate.resume(throwing: RuntimeError.scriptError(message))
+                    }
                 }
             }
         } onCancel: {
@@ -1676,8 +1831,10 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     private func scheduleTimeout<T>(session: Session,
-                                    gate: PluginContinuationGate<T>) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + callTimeout) {
+                                    gate: PluginContinuationGate<T>,
+                                    timeout: TimeInterval? = nil) {
+        let budget = min(max(timeout ?? callTimeout, 0.1), callTimeout)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + budget) {
             [weak self] in
             let (claimed, continuation) = gate.claim(early: true)
             guard claimed else { return }
@@ -1843,7 +2000,11 @@ enum LXQuality {
         guard !declared.isEmpty else { return wanted }
         let wantedRank = ordered.firstIndex(of: wanted) ?? ordered.count - 1
         let candidates = declared.filter { ordered.contains($0) }
-        guard !candidates.isEmpty else { return declared[0] }
+        // Unknown declared tiers are not picked arbitrarily
+        // (declared[0] could be master for a standard
+        // request); ask for the wanted tier and let the
+        // script decide.
+        guard !candidates.isEmpty else { return wanted }
         let atOrBelow = candidates.filter {
             (ordered.firstIndex(of: $0) ?? 0) <= wantedRank
         }
@@ -1852,9 +2013,10 @@ enum LXQuality {
         }) {
             return best
         }
-        return candidates.min(by: {
-            (ordered.firstIndex(of: $0) ?? 0) < (ordered.firstIndex(of: $1) ?? 0)
-        }) ?? wanted
+        // Everything declared is above the chosen quality:
+        // do not silently exceed it (data/bitrate); ask for
+        // the wanted tier instead.
+        return wanted
     }
 }
 

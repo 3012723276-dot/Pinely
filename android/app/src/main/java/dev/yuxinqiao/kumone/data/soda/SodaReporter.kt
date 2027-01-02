@@ -44,38 +44,51 @@ internal class SodaReporter(
      *  song even after a mid-song switch. */
     private data class Snapshot(val accountId: String, val cookie: String)
 
-    private val startSnapshots = HashMap<String, Snapshot>()
+    private val startSnapshots =
+        LinkedHashMap<String, Snapshot>()
+
+    /**
+     * One serial lane for start legs and finish: bare parallel
+     * threads let finish overtake start (audio_over before
+     * audio_play, recently-played writes out of order).
+     */
+    private val lane = java.util.concurrent.Executors
+        .newSingleThreadExecutor { runnable ->
+            Thread(runnable, "soda-reporter").apply { isDaemon = true }
+        }
 
     private fun captureSnapshot(): Snapshot? =
         store.activeAccount()?.let { Snapshot(it.id, it.cookie) }
 
     private val lock = Any()
     private val flushing = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var lastReportTrackId: String? = null
-    private var lastReportAccountId: String? = null
-    private var lastReportAtMs: Long = 0L
+    /** accountId|trackId -> verified-landing time (not just last). */
+    private val lastReports = LinkedHashMap<String, Long>()
     private var cachedUserId: Pair<String, String>? = null // accountId -> userId
 
     fun reportPlayStart(track: Track) {
         if (track.id.isEmpty()) return
         val snapshot = captureSnapshot() ?: return
-        synchronized(lock) { startSnapshots[track.id] = snapshot }
-        // Three legs in parallel (iOS v0.1.9): a slow recently-played
-        // write must not delay audio_play / pc/action. All legs
-        // carry the start snapshot, not whatever account is
-        // active when their thread happens to run.
-        listOf<() -> Unit>(
-            { enqueue(track.id, seconds = 0, snapshot) },
-            {
+        synchronized(lock) {
+            startSnapshots[track.id] = snapshot
+            while (startSnapshots.size > 50) {
+                startSnapshots.remove(startSnapshots.keys.first())
+            }
+        }
+        // Three legs in order on the serial lane, all carrying the
+        // start snapshot; finish queues behind them.
+        lane.execute {
+            runCatching { enqueue(track.id, seconds = 0, snapshot) }
+            runCatching {
                 sendApplog(
-                    events = listOf(applogEvent("audio_play", track.id, JSONObject())),
+                    events = listOf(
+                        applogEvent("audio_play", track.id, JSONObject()),
+                    ),
                     isPlaying = true,
                     snapshot = snapshot,
                 )
-            },
-            { reportPlayAction(track.id, snapshot) },
-        ).forEach { leg ->
-            Thread { runCatching { leg() } }.apply { isDaemon = true }.start()
+            }
+            runCatching { reportPlayAction(track.id, snapshot) }
         }
     }
 
@@ -84,6 +97,15 @@ internal class SodaReporter(
         val snapshot = synchronized(lock) {
             startSnapshots.remove(track.id)
         } ?: captureSnapshot() ?: return
+        lane.execute { reportPlayFinishLocked(track, seconds, finished, snapshot) }
+    }
+
+    private fun reportPlayFinishLocked(
+        track: Track,
+        seconds: Int,
+        finished: Boolean,
+        snapshot: Snapshot,
+    ) {
         if (seconds < 5) {
             // Still flush the start write so it does not strand.
             flushOutbox()
@@ -148,9 +170,9 @@ internal class SodaReporter(
         // Recently-played: start already wrote this play; only backfill
         // when the start write never happened (e.g. resumed session).
         val recentStart = synchronized(lock) {
-            lastReportTrackId == track.id &&
-                lastReportAccountId == snapshot.accountId &&
-                System.currentTimeMillis() - lastReportAtMs < 3600_000L
+            val at = lastReports["${snapshot.accountId}|${track.id}"]
+            at != null &&
+                System.currentTimeMillis() - at < 3600_000L
         }
         if (recentStart) {
             flushOutbox()
@@ -362,7 +384,11 @@ internal class SodaReporter(
         if (entries.isEmpty()) return
         val done = HashSet<String>()
         val bumped = HashMap<String, Int>()
-        val readbackByAccount = HashMap<String, List<String>>()
+        // Two phases: write everything first, then one readback
+        // per account. The old per-account readback cache was
+        // filled after the first write and reused for later
+        // entries, whose tracks were not in that stale list yet.
+        val written = mutableListOf<Pair<OutboxEntry, String>>()
         for (entry in entries) {
             // Owning slot deleted: keep queued, never send under
             // whichever account is active now.
@@ -378,25 +404,31 @@ internal class SodaReporter(
                     bumped[entry.id] = entry.attempts + 1
                     continue
                 }
-                val readback = readbackByAccount.getOrPut(entry.accountId) {
-                    recentPlayedTrackIdsNative(cookie)
-                }
-                if (entry.trackId !in readback) {
-                    bumped[entry.id] = entry.attempts + 1
-                    continue
-                }
-                done += entry.id
+                written += entry to cookie
             } catch (_: Exception) {
+                bumped[entry.id] = entry.attempts + 1
+            }
+        }
+        val readbackByAccount = HashMap<String, List<String>>()
+        for ((entry, cookie) in written) {
+            val readback = readbackByAccount.getOrPut(entry.accountId) {
+                recentPlayedTrackIdsNative(cookie)
+            }
+            if (entry.trackId in readback) {
+                done += entry.id
+            } else {
                 bumped[entry.id] = entry.attempts + 1
             }
         }
         if (done.isEmpty() && bumped.isEmpty()) return
         synchronized(lock) {
             // Only a readback-verified landing counts as reported.
-            entries.filter { it.id in done }.lastOrNull()?.let {
-                lastReportTrackId = it.trackId
-                lastReportAccountId = it.accountId
-                lastReportAtMs = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            entries.filter { it.id in done }.forEach {
+                lastReports["${it.accountId}|${it.trackId}"] = now
+            }
+            while (lastReports.size > 500) {
+                lastReports.remove(lastReports.keys.first())
             }
             val remaining = loadOutbox()
                 .filter { it.id !in done }

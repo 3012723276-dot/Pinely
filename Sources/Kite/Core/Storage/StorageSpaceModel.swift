@@ -18,7 +18,10 @@ final class StorageSpaceModel: ObservableObject {
         self.images = images
         let musicCaches = Self.musicCacheDirectories
         self.reader = reader ?? StorageUsageReader(
-            roots: KitePaths.storageRoots + [images.directory, Bundle.main.bundleURL] + musicCaches,
+            // Bundle (the app itself) is excluded: Pinely 占用 is
+            // user data/cache, matching the page footer. The
+            // system already accounts the app binary separately.
+            roots: KitePaths.storageRoots + [images.directory] + musicCaches,
             imageDirectory: images.directory, musicCacheDirectories: musicCaches,
             downloadDirectory: audio.directory.appendingPathComponent("downloads"),
             volumeURL: KitePaths.applicationSupport)

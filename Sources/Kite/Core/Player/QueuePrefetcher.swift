@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 struct QueuePrefetchRequest: Equatable {
@@ -163,6 +164,29 @@ final class QueuePrefetcher {
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
         guard CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
         let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
+        // An HTML/JSON error body is not a song, whatever the
+        // URL claimed; and a fragment-length file is not
+        // filed as the full track.
+        if let contentType {
+            let mime = contentType.split(separator: ";", maxSplits: 1)
+                .first?.trimmingCharacters(in: .whitespaces)
+                .lowercased() ?? ""
+            guard mime.hasPrefix("audio/")
+                    || mime == "application/octet-stream"
+                    || mime == "binary/octet-stream"
+            else { return nil }
+        }
+        if track.durationMS > 0 {
+            let asset = AVURLAsset(url: temporary)
+            if let seconds = (try? await asset.load(.duration))?.seconds,
+               seconds.isFinite, seconds > 0,
+               UnblockService.isTrialDuration(
+                   trackDurationMS: track.durationMS,
+                   declaredMS: Int(seconds * 1000)) {
+                return nil
+            }
+        }
+        guard isCurrent(ticket) else { return nil }
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
@@ -219,7 +243,7 @@ final class QueuePrefetcher {
                 trackDurationMS: track.durationMS,
                 declaredMS: data.time > 0 ? data.time : nil),
               let string = data.url,
-              let url = URL(string: string.replacingOccurrences(of: "http://", with: "https://")),
+              let url = URL.httpsUpgraded(from: string),
               !UnblockService.isLikelyTrialURL(url) else { return nil }
         return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
     }

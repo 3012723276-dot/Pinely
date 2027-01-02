@@ -97,14 +97,19 @@ object LikedPlaylists {
         return (platformTracks + localTracks).filter { seen.add(it.key) }
     }
 
-    /** 网易云 liked summary: title match, else first created, else first. */
+    /**
+     * 网易云 liked summary fallback: own playlist whose name is
+     * exactly 我喜欢 or ends 喜欢的音乐. Never an arbitrary first
+     * row — that opened some other playlist as 我喜欢. The stable
+     * specialType==5 identity is tried first in loadNetease.
+     */
     fun neteaseLikedSummary(
         summaries: List<FfiPlaylistSummary>,
     ): FfiPlaylistSummary? =
         summaries.firstOrNull {
-            it.name.contains("喜欢的音乐") || it.name.contains("我喜欢")
-        } ?: summaries.firstOrNull { !it.subscribed }
-            ?: summaries.firstOrNull()
+            !it.subscribed &&
+                (it.name == "我喜欢" || it.name.endsWith("喜欢的音乐"))
+        }
 
     suspend fun load(
         context: Context,
@@ -146,7 +151,32 @@ object LikedPlaylists {
             )
         }
         val summaries = repository.userPlaylists(uid, limit = 1000)
-        val liked = neteaseLikedSummary(summaries)
+        // Stable identity: specialType==5 + own creator uid from
+        // the web user/playlist payload, before any title match.
+        val stableId = runCatching {
+            val response = NeteaseWebClient(context).weapi(
+                "/user/playlist",
+                mapOf("uid" to uid, "limit" to 1000, "offset" to 0),
+            )
+            val array = response.optJSONArray("playlist")
+            var found: Long? = null
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val creatorUid = item.optJSONObject("creator")
+                        ?.optLong("userId") ?: 0L
+                    if (item.optInt("specialType") == 5 &&
+                        creatorUid == uid
+                    ) {
+                        found = item.optLong("id").takeIf { it > 0 }
+                        break
+                    }
+                }
+            }
+            found
+        }.getOrNull()
+        val liked = summaries.firstOrNull { it.id == stableId }
+            ?: neteaseLikedSummary(summaries)
             ?: return LikedPlaylistResult(
                 MusicPlatform.NETEASE,
                 state = LikedLoadState.NOT_FOUND,
@@ -155,7 +185,7 @@ object LikedPlaylists {
         // full track list (iOS /v6/playlist/detail n=100000). The Rust
         // FFI detail is the proven fallback when the web shape fails.
         val web = try {
-            neteaseWebDetail(context, liked.id)
+            neteaseWebDetail(context, liked.id, uid.toString())
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -165,11 +195,12 @@ object LikedPlaylists {
         if (web != null && (web.tracks.isNotEmpty() || liked.trackCount == 0L)) {
             return web
         }
-        val detail = repository.playlistDetail(liked.id)
+        val detail = repository.playlistDetail(liked.id, uid.toString())
         return LikedPlaylistResult(
             platform = MusicPlatform.NETEASE,
             playlist = detail.summary.toPlaylist().let { summary ->
                 summary.copy(
+                    ownerAccountId = uid.toString(),
                     coverUrl = summary.coverUrl ?: liked.coverImgUrl,
                     trackCount = maxOf(summary.trackCount, liked.trackCount),
                     playCount = maxOf(summary.playCount, liked.playCount),
@@ -182,6 +213,7 @@ object LikedPlaylists {
     private suspend fun neteaseWebDetail(
         context: Context,
         playlistId: Long,
+        ownerAccountId: String? = null,
     ): LikedPlaylistResult {
         val response = NeteaseWebClient(context).weapi(
             "/v6/playlist/detail",
@@ -206,6 +238,13 @@ object LikedPlaylists {
                     track
                 }
             }
+        if (tracks.size < playlist.optLong("trackCount")) {
+            RunLog.warn(
+                "liked",
+                "网易云我喜欢未读全：${tracks.size}/" +
+                    "${playlist.optLong("trackCount")}首",
+            )
+        }
         return LikedPlaylistResult(
             platform = MusicPlatform.NETEASE,
             playlist = Playlist(
@@ -218,6 +257,7 @@ object LikedPlaylists {
                 playCount = playlist.optLong("playCount"),
                 description = playlist.optString("description")
                     .takeIf { it.isNotBlank() },
+                ownerAccountId = ownerAccountId,
             ),
             tracks = tracks,
         )
@@ -244,9 +284,11 @@ object LikedPlaylists {
         } else {
             qq.userPlaylists()
         }
+        // playlists.liked is the dirId-201 row (stable); fallback
+        // is exact title among own created only.
         val liked = playlists.liked
-            ?: (playlists.created + playlists.subscribed).firstOrNull {
-                it.name.contains("喜欢的音乐")
+            ?: playlists.created.firstOrNull {
+                it.name == "我喜欢" || it.name.endsWith("喜欢的音乐")
             }
             ?: return LikedPlaylistResult(
                 MusicPlatform.QQ,
@@ -260,6 +302,7 @@ object LikedPlaylists {
         return LikedPlaylistResult(
             platform = MusicPlatform.QQ,
             playlist = detail.playlist.copy(
+                ownerAccountId = snapshot?.first ?: qq.store.activeSlotId(),
                 name = detail.playlist.name.ifBlank { liked.name },
                 coverUrl = detail.playlist.coverUrl ?: liked.coverUrl,
                 trackCount = maxOf(
@@ -290,8 +333,10 @@ object LikedPlaylists {
             )
         }
         val playlists = soda.userPlaylists(cookieSnapshot)
-        val liked = soda.likedPlaylist(playlists)
-            ?: playlists.firstOrNull { it.name.contains("喜欢") }
+        val accountId = cookieSnapshot?.let {
+            dev.yuxinqiao.kumone.data.soda.SodaSessionStore.accountId(it)
+        } ?: soda.sessionStore.activeAccount()?.id
+        val liked = soda.likedPlaylist(playlists, accountId)
             ?: return LikedPlaylistResult(
                 MusicPlatform.SODA,
                 state = LikedLoadState.NOT_FOUND,
@@ -307,7 +352,7 @@ object LikedPlaylists {
             if (liked.trackCount == 0L) {
                 return LikedPlaylistResult(
                     platform = MusicPlatform.SODA,
-                    playlist = liked,
+                    playlist = liked.copy(ownerAccountId = accountId),
                     tracks = emptyList(),
                 )
             }
@@ -316,6 +361,7 @@ object LikedPlaylists {
         return LikedPlaylistResult(
             platform = MusicPlatform.SODA,
             playlist = detail.first.copy(
+                ownerAccountId = accountId,
                 name = detail.first.name.ifBlank { liked.name },
                 coverUrl = detail.first.coverUrl ?: liked.coverUrl,
                 trackCount = maxOf(
@@ -420,14 +466,24 @@ object LikedPlaylists {
                 val snapshot = slot.id to slot.cookie
                 qq.setLiked(track, favorite, snapshot.second)
                 verifyFavorite(track, favorite) {
-                    val result = loadQq(clients, snapshot)
-                    if (result.state != LikedLoadState.OK) {
-                        throw IllegalStateException(
-                            result.errorMessage
-                                ?: "QQ音乐我喜欢回读失败",
-                        )
+                    // Dedicated ids readback via dirId-201, paged
+                    // to completion; full-detail fallback only
+                    // when the stable id is unknown.
+                    val mids = qq.api.likedTrackMids(
+                        snapshot.first, snapshot.second,
+                    )
+                    if (mids != null) {
+                        track.id in mids
+                    } else {
+                        val result = loadQq(clients, snapshot)
+                        if (result.state != LikedLoadState.OK) {
+                            throw IllegalStateException(
+                                result.errorMessage
+                                    ?: "QQ音乐我喜欢回读失败",
+                            )
+                        }
+                        result.tracks.any { it.key == track.key }
                     }
-                    result.tracks.any { it.key == track.key }
                 }
             }
             MusicPlatform.SODA -> {
@@ -439,14 +495,19 @@ object LikedPlaylists {
                     )
                 soda.setLiked(track, favorite, account.cookie)
                 verifyFavorite(track, favorite) {
-                    val result = loadSoda(clients, account.cookie)
-                    if (result.state != LikedLoadState.OK) {
-                        throw IllegalStateException(
-                            result.errorMessage
-                                ?: "汽水音乐我喜欢回读失败",
-                        )
+                    val ids = soda.likedTrackIds(account.id, account.cookie)
+                    if (ids != null) {
+                        track.id in ids
+                    } else {
+                        val result = loadSoda(clients, account.cookie)
+                        if (result.state != LikedLoadState.OK) {
+                            throw IllegalStateException(
+                                result.errorMessage
+                                    ?: "汽水音乐我喜欢回读失败",
+                            )
+                        }
+                        result.tracks.any { it.key == track.key }
                     }
-                    result.tracks.any { it.key == track.key }
                 }
             }
         }

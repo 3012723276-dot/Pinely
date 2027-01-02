@@ -200,17 +200,29 @@ enum QQMusicClient {
         async throws -> PlatformSearchResult {
         switch category {
         case .all:
-            async let songs = searchSongs(keyword: keyword, pageSize: 12)
+            // One part blocked must not fail the whole
+            // 综合 page when other parts answered.
+            async let songsTask: PlatformSearchResult? = {
+                try? await searchSongs(keyword: keyword,
+                                       pageSize: 12)
+            }()
             async let artists = searchCategoryPart(
                 keyword: keyword, searchType: 1)
             async let albums = searchCategoryPart(
                 keyword: keyword, searchType: 2)
             async let playlists = searchCategoryPart(
                 keyword: keyword, searchType: 3)
-            var result = try await songs
+            let songsResult = await songsTask
             let artistResult = await artists
             let albumResult = await albums
             let playlistResult = await playlists
+            if songsResult == nil,
+               artistResult.artists.isEmpty,
+               albumResult.albums.isEmpty,
+               playlistResult.playlists.isEmpty {
+                throw ClientError.searchBlocked("综合")
+            }
+            var result = songsResult ?? PlatformSearchResult()
             if result.artists.isEmpty {
                 result.artists = artistResult.artists
             }
@@ -407,20 +419,53 @@ enum QQMusicClient {
     /// when both attempts yield nothing; failures are logged.
     private static func smartboxFallback(keyword: String) async
         -> PlatformSearchResult? {
+        func relevant(_ result: PlatformSearchResult)
+            -> PlatformSearchResult {
+            // True-empty searches must not surface
+            // unrelated smartbox suggestions as results.
+            let key = PlaybackSourceMatcher.normalized(keyword)
+            guard !key.isEmpty else { return result }
+            func hit(_ fields: [String]) -> Bool {
+                fields.contains {
+                    let field = PlaybackSourceMatcher
+                        .normalized($0)
+                    return !field.isEmpty
+                        && (field.contains(key)
+                            || key.contains(field))
+                }
+            }
+            var filtered = result
+            filtered.tracks = result.tracks.filter {
+                hit([$0.title, $0.artist, $0.album ?? ""])
+            }
+            filtered.artists = result.artists.filter {
+                hit([$0.name])
+            }
+            filtered.albums = result.albums.filter {
+                hit([$0.title, $0.artistName ?? ""])
+            }
+            filtered.playlists = result.playlists.filter {
+                hit([$0.title])
+            }
+            return filtered
+        }
         func usable(_ result: PlatformSearchResult?) -> Bool {
             guard let result else { return false }
-            return !result.tracks.isEmpty || !result.artists.isEmpty
-                || !result.albums.isEmpty
+            let filtered = relevant(result)
+            return !filtered.tracks.isEmpty
+                || !filtered.artists.isEmpty
+                || !filtered.albums.isEmpty
         }
         let first = try? await smartboxSearch(keyword: keyword,
                                               useCookie: true)
-        if usable(first) { return first }
+        if usable(first) { return first.map(relevant) }
         guard PlatformAccountStore.storedQQCookie != nil else {
-            return first
+            return first.map(relevant)
         }
         let retry = try? await smartboxSearch(keyword: keyword,
                                               useCookie: false)
-        return usable(retry) ? retry : first
+        return usable(retry) ? retry.map(relevant)
+            : first.map(relevant)
     }
 
     private static func logFailure(_ message: String) async {
@@ -437,7 +482,8 @@ enum QQMusicClient {
         }
     }
 
-    static func playlistDetail(id: String) async throws -> PlatformPlaylistResult {
+    static func playlistDetail(id: String,
+                               expectedAccountID: String? = nil) async throws -> PlatformPlaylistResult {
         var components = URLComponents(
             string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")!
         components.queryItems = [
@@ -457,7 +503,8 @@ enum QQMusicClient {
             .init(name: "platform", value: "yqq.json"),
             .init(name: "needNewCode", value: "0"),
         ]
-        let data = try await fetch(components.url!)
+        let data = try await fetch(components.url!,
+                                   expectedAccountID: expectedAccountID)
         return try parsePlaylistDetail(data, playlistID: id)
     }
 
@@ -672,9 +719,11 @@ enum QQMusicClient {
     /// a shared constant ("10000") is risk-flagged for VIP songs.
     static var vkeyGuid: String {
         let key = "qqmusicVkeyGuid"
-        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
+        if let saved = SecureSecondaryStore.string(forKey: key) {
+            return saved
+        }
         let guid = String(Int.random(in: 100_000_000...999_999_999))
-        UserDefaults.standard.set(guid, forKey: key)
+        SecureSecondaryStore.setString(guid, forKey: key)
         return guid
     }
 
@@ -703,14 +752,13 @@ enum QQMusicClient {
         let key = "\(uin ?? PlatformAccountStore.storedQQUin ?? ""):\(songMid)"
         vkeyCacheLock.lock()
         defer { vkeyCacheLock.unlock() }
-        var cache = defaults.dictionary(forKey: vkeyCacheKey)
-            as? [String: String] ?? [:]
+        var cache = loadVkeyCache(defaults: defaults)
         cache[key] = vkey
         while cache.count > 200,
               let victim = cache.keys.first(where: { $0 != key }) {
             cache.removeValue(forKey: victim)
         }
-        defaults.set(cache, forKey: vkeyCacheKey)
+        saveVkeyCache(cache, defaults: defaults)
     }
 
     static func cachedVkey(songMid: String,
@@ -720,9 +768,44 @@ enum QQMusicClient {
         let key = "\(uin ?? PlatformAccountStore.storedQQUin ?? ""):\(songMid)"
         vkeyCacheLock.lock()
         defer { vkeyCacheLock.unlock() }
-        let cache = defaults.dictionary(forKey: vkeyCacheKey)
+        return loadVkeyCache(defaults: defaults)[key]
+            .flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private static func loadVkeyCache(
+        defaults: UserDefaults
+    ) -> [String: String] {
+        if defaults === UserDefaults.standard {
+            if let data = SecureSecondaryStore.data(
+                    forKey: vkeyCacheKey),
+               let cache = try? JSONDecoder().decode(
+                   [String: String].self, from: data) {
+                return cache
+            }
+            // Legacy plaintext migration.
+            if let legacy = defaults.dictionary(
+                    forKey: vkeyCacheKey) as? [String: String] {
+                saveVkeyCache(legacy, defaults: defaults)
+                return legacy
+            }
+            return [:]
+        }
+        return defaults.dictionary(forKey: vkeyCacheKey)
             as? [String: String] ?? [:]
-        return cache[key].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private static func saveVkeyCache(
+        _ cache: [String: String], defaults: UserDefaults
+    ) {
+        if defaults === UserDefaults.standard {
+            if let data = try? JSONEncoder().encode(cache) {
+                SecureSecondaryStore.setData(
+                    data, forKey: vkeyCacheKey)
+            }
+            defaults.removeObject(forKey: vkeyCacheKey)
+        } else {
+            defaults.set(cache, forKey: vkeyCacheKey)
+        }
     }
 
     /// vkey comm in the shape the web player sends (cv 0, not the
@@ -874,8 +957,13 @@ enum QQMusicClient {
     /// playlists the public homepage payload omits. Either source
     /// alone is enough; both failing throws the homepage error.
     /// Every playlist's classification basis is logged.
-    static func userPlaylists() async throws -> UserPlaylists {
-        guard let uin = PlatformAccountStore.storedQQUin else {
+    static func userPlaylists(
+        expectedAccountID: String? = nil
+    ) async throws -> UserPlaylists {
+        guard let uin = expectedAccountID
+                ?? PlatformAccountStore.storedQQUin,
+              PlatformAccountStore.qqCookie(accountID: uin) != nil
+        else {
             throw ClientError.badResponse
         }
         func attempt<T>(
@@ -886,8 +974,12 @@ enum QQMusicClient {
         }
         async let profile = attempt { try await profileHomePlaylists(uin: uin) }
         async let byUin = attempt { try await createdPlaylistsByUin(uin: uin) }
+        async let collected = attempt {
+            try await collectedPlaylists(uin: uin)
+        }
         let profileResult = await profile
         let byUinResult = await byUin
+        let collectedResult = await collected
 
         var profilePlaylists: UserPlaylists?
         var profileNote = ""
@@ -908,14 +1000,21 @@ enum QQMusicClient {
         case .failure(let error):
             byUinNote = "GetPlaylistByUin失败（\(error.localizedDescription)）"
         }
+        var collectedRefs: [PlatformPlaylistRef] = []
+        if case .success(let refs) = collectedResult {
+            collectedRefs = refs
+        }
         if profilePlaylists == nil, byUinEntries.isEmpty,
+           collectedRefs.isEmpty,
            case .failure(let error) = profileResult {
             await logFailure(
                 "QQ歌单分类：\(profileNote)；\(byUinNote)，无可用来源")
             throw error
         }
-        let merged = mergeUserPlaylists(profile: profilePlaylists,
+        var merged = mergeUserPlaylists(profile: profilePlaylists,
                                         byUin: byUinEntries)
+        merged = mergeCollectedPlaylists(
+            base: merged, collected: collectedRefs)
         await logInfo(
             "QQ歌单分类：\(profileNote)；\(byUinNote)；"
             + "合并后创建\(merged.created.count)"
@@ -926,7 +1025,10 @@ enum QQMusicClient {
         // Switched mid-flight: these are the old account's
         // playlists; handing them to the new account's UI
         // would mix libraries.
-        guard PlatformAccountStore.storedQQUin == uin else {
+        // Pinned requests speak for `uin` even if active
+        // switched; unpinned must not hand old data to new.
+        guard expectedAccountID != nil
+                || PlatformAccountStore.storedQQUin == uin else {
             throw ClientError.badResponse
         }
         return merged
@@ -941,7 +1043,9 @@ enum QQMusicClient {
         var components = URLComponents(
             string: "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")!
         components.queryItems = [
-            .init(name: "g_tk", value: String(gTK)),
+            .init(name: "g_tk", value: String(gTK(
+                cookie: PlatformAccountStore.qqCookie(
+                    accountID: uin) ?? ""))),
             .init(name: "inCharset", value: "utf-8"),
             .init(name: "outCharset", value: "utf-8"),
             .init(name: "notice", value: "0"),
@@ -954,7 +1058,8 @@ enum QQMusicClient {
             .init(name: "reqfrom", value: "1"),
             .init(name: "reqtype", value: "0"),
         ]
-        let data = try await fetch(components.url!)
+        let data = try await fetch(components.url!,
+                                   expectedAccountID: uin)
         return try parseUserPlaylists(data, ownUin: uin)
     }
 
@@ -976,15 +1081,19 @@ enum QQMusicClient {
         // non-empty wins; an all-empty code-0 answer is a
         // real empty list, not an error.
         let uinInt = Int(uin) ?? 0
+        let slotCookie = PlatformAccountStore.qqCookie(
+            accountID: uin) ?? ""
+        let slotGTK = gTK(cookie: slotCookie)
         let webComm: [String: Any] = [
             "ct": 24, "cv": 0, "format": "json",
             "inCharset": "utf-8", "outCharset": "utf-8",
             "notice": 0, "platform": "yqq.json",
             "needNewCode": 1, "uin": uinInt,
-            "g_tk_new_20200303": Int(gTK), "g_tk": Int(gTK),
+            "g_tk_new_20200303": Int(slotGTK), "g_tk": Int(slotGTK),
         ]
         let shapes: [(String, [String: Any], [String: Any])] = [
-            ("uin数字+桌面comm", ["uin": uinInt], musicuComm()),
+            ("uin数字+桌面comm", ["uin": uinInt],
+             musicuComm(cookie: slotCookie)),
             ("uin字符串+网页comm", ["uin": uin], webComm),
             ("hostUin+网页comm",
              ["hostUin": uinInt, "uin": uinInt], webComm),
@@ -1007,7 +1116,8 @@ enum QQMusicClient {
             request.setValue("application/json",
                              forHTTPHeaderField: "Content-Type")
             do {
-                let data = try await fetch(request)
+                let data = try await fetch(
+                    request, expectedAccountID: uin)
                 let entries = try parseCreatedByUin(data)
                 await logInfo(
                     "QQ GetPlaylistByUin[\(label)]："
@@ -1024,6 +1134,98 @@ enum QQMusicClient {
         }
         if let lastError { throw lastError }
         return []
+    }
+
+    /// Collected playlists (fcg_get_profile_order_asset
+    /// reqtype=3), paged sin/ein until totaldiss/short page.
+    private static func collectedPlaylists(
+        uin: String
+    ) async throws -> [PlatformPlaylistRef] {
+        var all: [PlatformPlaylistRef] = []
+        var seen = Set<String>()
+        var sin = 0
+        for _ in 0..<20 {
+            var components = URLComponents(
+                string: "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg")!
+            components.queryItems = [
+                .init(name: "g_tk", value: String(gTK(
+                    cookie: PlatformAccountStore.qqCookie(
+                        accountID: uin) ?? ""))),
+                .init(name: "inCharset", value: "utf-8"),
+                .init(name: "outCharset", value: "utf-8"),
+                .init(name: "notice", value: "0"),
+                .init(name: "format", value: "json"),
+                .init(name: "platform", value: "h5"),
+                .init(name: "needNewCode", value: "1"),
+                .init(name: "cid", value: "205360956"),
+                .init(name: "ct", value: "20"),
+                .init(name: "userid", value: uin),
+                .init(name: "reqtype", value: "3"),
+                .init(name: "sin", value: String(sin)),
+                .init(name: "ein", value: String(sin + 200)),
+            ]
+            let data = try await fetch(components.url!,
+                                       expectedAccountID: uin)
+            let (refs, total) = try parseCollectedPlaylists(data)
+            let fresh = refs.filter {
+                seen.insert($0.playlistID).inserted
+            }
+            all += fresh
+            sin += 200
+            if refs.count < 200 || fresh.isEmpty
+                || (total > 0 && all.count >= total) { break }
+        }
+        return all
+    }
+
+    static func parseCollectedPlaylists(
+        _ data: Data
+    ) throws -> (refs: [PlatformPlaylistRef], total: Int) {
+        let root = try jsonObject(data)
+        let code = int(root, ["code"]) ?? 0
+        guard code == 0 else { throw ClientError.apiCode(code) }
+        let payload = dict(root["data"])
+        var rows = array(payload["cdlist"])
+        if rows.isEmpty { rows = array(payload["list"]) }
+        if rows.isEmpty { rows = array(root["cdlist"]) }
+        var seen = Set<String>()
+        let refs = rows.compactMap { item -> PlatformPlaylistRef? in
+            guard let id = string(item, ["dissid", "diss_id",
+                                         "tid", "id"]),
+                  id != "0", seen.insert(id).inserted
+            else { return nil }
+            let title = string(item, ["dissname", "diss_name",
+                                      "dirName", "title",
+                                      "name"]) ?? ""
+            guard !title.isEmpty else { return nil }
+            return PlatformPlaylistRef(
+                platformID: platformID, playlistID: id,
+                title: title,
+                coverURL: string(item, ["logo", "picurl",
+                                        "imgurl", "cover",
+                                        "diss_cover"]),
+                trackCount: int(item, ["songnum", "song_num",
+                                       "song_count",
+                                       "song_cnt", "num0"]))
+        }
+        return (refs, int(payload, ["totaldiss", "total"]) ?? 0)
+    }
+
+    static func mergeCollectedPlaylists(
+        base: UserPlaylists,
+        collected: [PlatformPlaylistRef]
+    ) -> UserPlaylists {
+        var result = base
+        for ref in collected
+        where !result.created.contains(
+                where: { $0.playlistID == ref.playlistID })
+            && !result.subscribed.contains(
+                where: { $0.playlistID == ref.playlistID }) {
+            result.subscribed.append(ref)
+            result.classificationBasis.append(
+                "「\(ref.title)」→收藏：order_asset收藏列表")
+        }
+        return result
     }
 
     /// One-line shape summary of a GetPlaylistByUin reply for
@@ -1088,7 +1290,8 @@ enum QQMusicClient {
                     coverURL: string(item, ["picurl", "imgurl", "cover",
                                             "logo", "picUrl"]),
                     trackCount: int(item, ["songNum", "songnum",
-                                           "song_count", "num0"])),
+                                           "song_count", "num0"]),
+                    extra: dirID.map { ["dirId": String($0)] }),
                 dirID: dirID)
         }
     }
@@ -1109,9 +1312,14 @@ enum QQMusicClient {
         for entry in byUin {
             let ref = entry.ref
             let dirNote = entry.dirID.map { "dirId=\($0)" } ?? "dirId缺失"
-            if result.created.contains(where: {
+            if let index = result.created.firstIndex(where: {
                 $0.playlistID == ref.playlistID
             }) {
+                if let dirID = entry.dirID {
+                    var extra = result.created[index].extra ?? [:]
+                    extra["dirId"] = String(dirID)
+                    result.created[index].extra = extra
+                }
                 result.classificationBasis.append(
                     "「\(ref.title)」(id=\(ref.playlistID))→创建："
                     + "GetPlaylistByUin确认（\(dirNote)），与主页重复合并")
@@ -1125,7 +1333,7 @@ enum QQMusicClient {
                     + "主页误判收藏，GetPlaylistByUin确认自建（\(dirNote)）")
             } else if entry.dirID == 201,
                       result.created.contains(where: {
-                          $0.title.contains("我喜欢")
+                          $0.extra?["dirId"] == "201"
                       }) {
                 result.classificationBasis.append(
                     "「\(ref.title)」(id=\(ref.playlistID))→创建："
@@ -1148,8 +1356,10 @@ enum QQMusicClient {
     static func likedPlaylist(
         in playlists: UserPlaylists
     ) -> PlatformPlaylistRef? {
+        // dirId 201 is the system liked list; a user
+        // playlist merely titled 我喜欢 is not it.
         (playlists.created + playlists.subscribed).first {
-            $0.title.contains("我喜欢")
+            $0.extra?["dirId"] == "201"
         }
     }
 
@@ -1161,8 +1371,12 @@ enum QQMusicClient {
     /// account active at tap time. Code 0 alone is not proof —
     /// the caller reads the liked list back.
     static func setLiked(ref: PlatformTrackRef,
-                         favorite: Bool) async throws {
-        guard let uin = PlatformAccountStore.storedQQUin else {
+                         favorite: Bool,
+                         expectedAccountID: String? = nil) async throws {
+        guard let uin = expectedAccountID
+                ?? PlatformAccountStore.storedQQUin,
+              PlatformAccountStore.qqCookie(accountID: uin) != nil
+        else {
             throw ClientError.badResponse
         }
         var songID = Int(ref.extra?["songID"] ?? "")
@@ -1189,12 +1403,18 @@ enum QQMusicClient {
     /// account's「我喜欢」right now? Throws when signed out or
     /// the liked playlist cannot be found, so the caller never
     /// mistakes "could not check" for "not there".
-    static func likedContains(trackID: String) async throws -> Bool {
-        let playlists = try await userPlaylists()
+    static func likedContains(
+        trackID: String,
+        expectedAccountID: String? = nil
+    ) async throws -> Bool {
+        let playlists = try await userPlaylists(
+            expectedAccountID: expectedAccountID)
         guard let liked = likedPlaylist(in: playlists) else {
             throw ClientError.badResponse
         }
-        let detail = try await playlistDetail(id: liked.playlistID)
+        let detail = try await playlistDetail(
+            id: liked.playlistID,
+            expectedAccountID: expectedAccountID)
         return detail.tracks.contains { $0.trackID == trackID }
     }
 
@@ -1210,8 +1430,13 @@ enum QQMusicClient {
     /// membership was always nil on device. A vip-login failure
     /// keeps the nickname profile with no badge, never a
     /// fabricated level.
-    static func accountProfile() async throws -> PlatformAccountInfo {
-        guard let uin = PlatformAccountStore.storedQQUin else {
+    static func accountProfile(
+        expectedAccountID: String? = nil
+    ) async throws -> PlatformAccountInfo {
+        guard let uin = expectedAccountID
+                ?? PlatformAccountStore.storedQQUin,
+              PlatformAccountStore.qqCookie(accountID: uin) != nil
+        else {
             throw ClientError.badResponse
         }
         var info: PlatformAccountInfo?
@@ -1229,7 +1454,8 @@ enum QQMusicClient {
         ])
         request.setValue("application/json",
                          forHTTPHeaderField: "Content-Type")
-        if let data = try? await fetch(request),
+        if let data = try? await fetch(
+                request, expectedAccountID: uin),
            let parsed = parseAccountProfile(data, uin: uin),
            parsed.nickname != String(localized: "QQ音乐账号") {
             info = parsed
@@ -1252,7 +1478,8 @@ enum QQMusicClient {
                 .init(name: "reqfrom", value: "1"),
                 .init(name: "reqtype", value: "0"),
             ]
-            let data = try await fetch(components.url!)
+            let data = try await fetch(components.url!,
+                                       expectedAccountID: uin)
             // No usable profile: throw so the caller keeps
             // the cached real profile instead of overwriting
             // it with a placeholder.
@@ -1269,7 +1496,8 @@ enum QQMusicClient {
         do {
             let data = try await musicu(
                 module: "VipLogin.VipLoginInter",
-                method: "vip_login_base", param: [:])
+                method: "vip_login_base", param: [:],
+                expectedAccountID: uin)
             await logInfo(
                 "QQ会员标识 vip_login_base：\(qqVipDiagnostics(data))")
             if let membership = parseQQVipMembership(data) {
@@ -1279,9 +1507,6 @@ enum QQMusicClient {
             await logFailure(
                 "QQ会员标识 vip_login_base 失败："
                 + error.localizedDescription + "，本轮不显示会员标识")
-        }
-        guard PlatformAccountStore.storedQQUin == uin else {
-            throw ClientError.badResponse
         }
         result.accountID = uin
         return result
@@ -1406,9 +1631,13 @@ enum QQMusicClient {
     /// Throws when signed out or no counted rows come back; the
     /// report falls back to local stats, never fabricating counts.
     static func recentPlayCounts(
-        period: ListeningStatsStore.Period
+        period: ListeningStatsStore.Period,
+        expectedAccountID: String? = nil
     ) async throws -> [(ref: PlatformTrackRef, plays: Int)] {
-        guard let uin = PlatformAccountStore.storedQQUin else {
+        guard let uin = expectedAccountID
+                ?? PlatformAccountStore.storedQQUin,
+              PlatformAccountStore.qqCookie(accountID: uin) != nil
+        else {
             throw ClientError.badResponse
         }
         let data: Data
@@ -1419,18 +1648,20 @@ enum QQMusicClient {
                 module: "music.individuation.ListenReportSvr",
                 method: "GetRank",
                 param: ["type": type, "uin": "", "version": "v2",
-                        "token": ""])
+                        "token": ""],
+                expectedAccountID: uin)
         case .all:
             data = try await musicu(
                 module: "music.musicasset.PlayRecentlyRead",
                 method: "GetPlayRecentlyInfo",
                 param: ["requestCnt": 2500, "type": 2,
-                        "updateTime": 0, "lastTime": 0])
+                        "updateTime": 0, "lastTime": 0],
+                expectedAccountID: uin)
         }
         let rows = parseRecentPlayCounts(data)
-        guard !rows.isEmpty,
-              PlatformAccountStore.storedQQUin == uin
-        else { throw ClientError.badResponse }
+        guard !rows.isEmpty else {
+            throw ClientError.badResponse
+        }
         return rows
     }
 
@@ -1569,19 +1800,48 @@ enum QQMusicClient {
     static func loadPlayReportOutbox(
         defaults: UserDefaults = .standard
     ) -> [PlayReportEntry] {
-        guard let data = defaults.data(
-            forKey: playReportOutboxKey),
-              let entries = try? JSONDecoder().decode(
-                [PlayReportEntry].self, from: data)
-        else { return [] }
-        return entries
+        let data = defaults === UserDefaults.standard
+            ? SecureSecondaryStore.data(forKey: playReportOutboxKey)
+            : defaults.data(forKey: playReportOutboxKey)
+        guard let data else { return [] }
+        if let entries = try? JSONDecoder().decode(
+            [PlayReportEntry].self, from: data) {
+            return entries
+        }
+        // Corrupt: quarantine copy, recover per entry,
+        // never let next save silently overwrite all.
+        SecureSecondaryStore.setData(
+            data, forKey: playReportOutboxKey + ".corrupt")
+        var recovered: [PlayReportEntry] = []
+        if let raw = try? JSONSerialization.jsonObject(with: data)
+            as? [Any] {
+            for item in raw {
+                if let itemData = try? JSONSerialization.data(
+                        withJSONObject: item),
+                   let entry = try? JSONDecoder().decode(
+                       PlayReportEntry.self, from: itemData) {
+                    recovered.append(entry)
+                }
+            }
+        }
+        return recovered
     }
 
     static func savePlayReportOutbox(
         _ entries: [PlayReportEntry],
         defaults: UserDefaults = .standard
     ) {
-        if entries.isEmpty {
+        if defaults === UserDefaults.standard {
+            if entries.isEmpty {
+                SecureSecondaryStore.setData(
+                    nil, forKey: playReportOutboxKey)
+            } else if let data = try? JSONEncoder()
+                .encode(entries) {
+                SecureSecondaryStore.setData(
+                    data, forKey: playReportOutboxKey)
+            }
+            defaults.removeObject(forKey: playReportOutboxKey)
+        } else if entries.isEmpty {
             defaults.removeObject(forKey: playReportOutboxKey)
         } else if let data = try? JSONEncoder().encode(entries) {
             defaults.set(data, forKey: playReportOutboxKey)
@@ -1660,7 +1920,9 @@ enum QQMusicClient {
         ref: PlatformTrackRef, seconds: Int,
         expectedAccountID: String? = nil
     ) async {
-        guard seconds >= 5 else { return }
+        // Short listens settle too (2-4s used to vanish: QQ
+        // has no start write, so nothing was ever counted).
+        guard seconds > 0 else { return }
         // The play belongs to the account active when it
         // started (snapshot), not whoever is active now.
         let uin = expectedAccountID
@@ -1939,6 +2201,15 @@ enum QQMusicClient {
         defaults: UserDefaults = .standard
     ) -> QQAndroidDevice {
         func persisted(_ key: String, make: () -> String) -> String {
+            if defaults === UserDefaults.standard {
+                if let saved = SecureSecondaryStore
+                    .string(forKey: key), !saved.isEmpty {
+                    return saved
+                }
+                let value = make()
+                SecureSecondaryStore.setString(value, forKey: key)
+                return value
+            }
             if let saved = defaults.string(forKey: key),
                !saved.isEmpty {
                 return saved
@@ -1977,9 +2248,9 @@ enum QQMusicClient {
     ) async -> QQAndroidSession? {
         let defaults = UserDefaults.standard
         androidSessionLock.lock()
-        let cachedUin = defaults.string(forKey: "qqAndroidSessionUin")
-        let cachedUID = defaults.string(forKey: "qqAndroidSessionUID")
-        let cachedSID = defaults.string(forKey: "qqAndroidSessionSID")
+        let cachedUin = SecureSecondaryStore.string(forKey: "qqAndroidSessionUin")
+        let cachedUID = SecureSecondaryStore.string(forKey: "qqAndroidSessionUID")
+        let cachedSID = SecureSecondaryStore.string(forKey: "qqAndroidSessionSID")
         let cachedAt = defaults.integer(forKey: "qqAndroidSessionAt")
         androidSessionLock.unlock()
         let now = Int(Date().timeIntervalSince1970)
@@ -2026,9 +2297,9 @@ enum QQMusicClient {
                 return nil
             }
             androidSessionLock.lock()
-            defaults.set(uin, forKey: "qqAndroidSessionUin")
-            defaults.set(session.uid, forKey: "qqAndroidSessionUID")
-            defaults.set(session.sid, forKey: "qqAndroidSessionSID")
+            SecureSecondaryStore.setString(uin, forKey: "qqAndroidSessionUin")
+            SecureSecondaryStore.setString(session.uid, forKey: "qqAndroidSessionUID")
+            SecureSecondaryStore.setString(session.sid, forKey: "qqAndroidSessionSID")
             defaults.set(now, forKey: "qqAndroidSessionAt")
             androidSessionLock.unlock()
             await logInfo("QQ GetSession 成功，uid/sid 已缓存")
@@ -2361,9 +2632,13 @@ enum QQMusicClient {
 
     // MARK: - Transport
 
-    private static func fetch(_ url: URL,
-                              useCookie: Bool = true) async throws -> Data {
-        try await fetch(URLRequest(url: url), useCookie: useCookie)
+    private static func fetch(
+        _ url: URL, useCookie: Bool = true,
+        expectedAccountID: String? = nil
+    ) async throws -> Data {
+        try await fetch(URLRequest(url: url),
+                        useCookie: useCookie,
+                        expectedAccountID: expectedAccountID)
     }
 
     /// Cookie-free session: the shared jar could re-attach a
@@ -2374,7 +2649,8 @@ enum QQMusicClient {
 
     private static func fetch(
         _ request: URLRequest, useCookie: Bool = true,
-        cookieOverride: String? = nil
+        cookieOverride: String? = nil,
+        expectedAccountID: String? = nil
     ) async throws -> Data {
         var request = request
         guard let url = request.url,
@@ -2387,9 +2663,24 @@ enum QQMusicClient {
             forHTTPHeaderField: "User-Agent")
         request.httpShouldHandleCookies = false
         if useCookie {
-            if let cookie = cookieOverride
-                    ?? PlatformAccountStore.storedQQCookie,
-               !cookie.isEmpty {
+            // Pinned: cookie only from that slot; gone slot
+            // throws instead of falling back to active.
+            let pinned: String?
+            if let expectedAccountID {
+                guard let slot = PlatformAccountStore
+                        .qqCookie(accountID: expectedAccountID)
+                else { throw ClientError.badResponse }
+                if let cookieOverride,
+                   PlatformAccountStore.parseUin(cookieOverride)
+                       != expectedAccountID {
+                    throw ClientError.badResponse
+                }
+                pinned = slot
+            } else {
+                pinned = cookieOverride
+                    ?? PlatformAccountStore.storedQQCookie
+            }
+            if let cookie = pinned, !cookie.isEmpty {
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             } else {
                 request.setValue(nil, forHTTPHeaderField: "Cookie")
@@ -2893,7 +3184,9 @@ enum QQMusicClient {
                 coverURL: string(item, ["picurl", "imgurl", "cover",
                                         "logo"]),
                 trackCount: int(item, ["songnum", "song_num",
-                                       "song_count", "num0"]))
+                                       "song_count", "num0"]),
+                extra: int(item, ["dirId", "dir_id", "dirid"])
+                    .map { ["dirId": String($0)] })
         }
         /// Only a purely numeric value (optional `o` prefix) is
         /// comparable with the account uin. An encrypted uin is
@@ -2995,16 +3288,47 @@ enum QQMusicClient {
     ) -> PlatformAccountInfo? {
         guard let root = try? jsonObject(data) else { return nil }
 
-        func collectDicts(_ value: Any, into: inout [[String: Any]]) {
+        // Only profile-shaped nodes: under a user/profile
+        // key, or carrying nickname + avatar/id together.
+        // Whole-payload first-match grabbed song/artist
+        // names from nested lists.
+        func collectDicts(_ value: Any, key: String?,
+                          into: inout [[String: Any]]) {
             if let dict = value as? [String: Any] {
-                into.append(dict)
-                for child in dict.values { collectDicts(child, into: &into) }
+                let profileKeys: Set<String> = [
+                    "user", "profile", "me", "userinfo",
+                    "user_info", "account", "creator",
+                    "data", "result",
+                ]
+                let hasNick = ["nickname", "nick_name", "nick",
+                               "user_name"]
+                    .contains { dict[$0] != nil }
+                let hasIdentity = [
+                    "avatar_url", "avatar", "headpic", "headurl",
+                    "uid", "uin", "user_id", "id", "unique_id",
+                    "is_vip", "vip_level",
+                ].contains { dict[$0] != nil }
+                if (key.map { profileKeys.contains($0) } ?? true)
+                    && (hasNick || hasIdentity)
+                    || (hasNick && hasIdentity) {
+                    into.append(dict)
+                }
+                for (childKey, child) in dict {
+                    collectDicts(child, key: childKey, into: &into)
+                }
             } else if let list = value as? [Any] {
-                for child in list { collectDicts(child, into: &into) }
+                // Lists are songs/artists, not the account.
+                for child in list {
+                    if let dict = child as? [String: Any],
+                       dict["track"] == nil, dict["song"] == nil {
+                        continue
+                    }
+                    collectDicts(child, key: key, into: &into)
+                }
             }
         }
         var dicts: [[String: Any]] = []
-        collectDicts(root, into: &dicts)
+        collectDicts(root, key: nil, into: &dicts)
 
         let nicknameKeys = ["nick", "nickname", "name", "user_name"]
         let avatarKeys = ["headpic", "headurl", "head_url", "avatar",
@@ -3027,6 +3351,7 @@ enum QQMusicClient {
         // accountProfile() merges it from vip_login_base.
         return PlatformAccountInfo(
             platformID: platformID,
+            accountID: uin,
             nickname: nickname ?? String(localized: "QQ音乐账号"),
             avatarURL: avatar
                 ?? "https://q.qlogo.cn/headimg_dl?dst_uin=\(uin)&spec=100",

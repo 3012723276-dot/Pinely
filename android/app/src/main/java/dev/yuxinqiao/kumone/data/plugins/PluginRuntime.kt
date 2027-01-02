@@ -76,11 +76,32 @@ class PluginRuntime(
          *  cold-starting the script after every abandoned call. */
         @Volatile var interrupted: Boolean = false
 
+        /** When the active call started; a call far past the
+         *  watchdog means the session is wedged even if a queued
+         *  call is the one that timed out. */
+        @Volatile var activeCallStartedAtMs: Long = 0L
+
+        /** Calls waiting on [mutex]; bounded so a wedged session
+         *  cannot accumulate an unbounded queue of doomed calls. */
+        val waitingCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+        /** Set by invalidate() while a call is active: the context
+         *  is closed when that call finishes instead of being
+         *  closed under it (or queued behind a wedged evaluate
+         *  forever). */
+        @Volatile var retired: Boolean = false
+
+        /** Load-failure cache expiry: a failed load is retried
+         *  after a cooldown instead of being cached forever. */
+        @Volatile var loadErrorAtMs: Long = 0L
+
+        /** Concurrent host timers (setTimeout/setInterval delays). */
+        val activeTimers = java.util.concurrent.atomic.AtomicInteger(0)
+
         fun close() {
             // Close on the session thread, behind any in-flight evaluate:
             // closing a QuickJS context from another thread while JS is
-            // running is not documented as safe. A wedged script is
-            // interrupted by watchdog cancellation first, then this runs.
+            // running is not documented as safe.
             val toClose = quickJs
             quickJs = null
             runCatching {
@@ -93,15 +114,43 @@ class PluginRuntime(
                 executor.shutdown()
             }
         }
+
+        /** Wedged session: the session thread will never run the
+         *  queued close, so interrupt it and close from here. The
+         *  context is abandoned either way; leaving it registered
+         *  made the plugin permanently unusable. */
+        fun forceClose() {
+            retired = true
+            val toClose = quickJs
+            quickJs = null
+            executor.shutdownNow()
+            runCatching { toClose?.close() }
+        }
     }
 
     private val sessionsLock = Any()
     private val sessions = mutableMapOf<String, Session>()
 
-    /** Drops a plugin's context (install/update/disable/delete/timeout). */
+    /** Drops a plugin's context (install/update/disable/delete/timeout).
+     *  A session with a call in flight is retired and closed when
+     *  that call finishes — closing under it (or queueing the
+     *  close behind a wedged evaluate) either corrupted the call
+     *  or never ran. The next call gets a fresh session at once. */
     fun invalidate(pluginID: String) {
         val session = synchronized(sessionsLock) { sessions.remove(pluginID) }
-        session?.close()
+            ?: return
+        if (session.activeCall != null) {
+            session.retired = true
+        } else {
+            session.close()
+        }
+    }
+
+    private fun invalidateWedged(pluginID: String, session: Session) {
+        synchronized(sessionsLock) {
+            if (sessions[pluginID] === session) sessions.remove(pluginID)
+        }
+        session.forceClose()
     }
 
     fun shutdown() {
@@ -151,6 +200,9 @@ class PluginRuntime(
             }
             if (!urlString.startsWith("https://", ignoreCase = true)) {
                 throw RuntimeException("插件返回了非 HTTPS 链接")
+            }
+            if (PrivateHostGuard.isPrivateUrl(urlString)) {
+                throw RuntimeException("插件返回了私有/回环地址")
             }
             if (PreviewDetector.isPreviewUrl(urlString)) {
                 throw RuntimeException("插件返回了试听链接")
@@ -280,60 +332,99 @@ class PluginRuntime(
         val session = synchronized(sessionsLock) {
             sessions.getOrPut(plugin.id) { Session(plugin) }
         }
+        // Bounded queue: a wedged session used to accumulate every
+        // later call behind its mutex, each burning the full 30 s
+        // watchdog and none ever recovering the plugin.
+        if (session.waitingCalls.incrementAndGet() > MAX_QUEUED_CALLS) {
+            session.waitingCalls.decrementAndGet()
+            // A queue that full behind an over-age active call is
+            // a wedge, not load: force-destroy so the next call
+            // starts a fresh session.
+            if (session.activeCall != null &&
+                System.currentTimeMillis() - session.activeCallStartedAtMs >
+                CALL_TIMEOUT_MS + WEDGE_GRACE_MS
+            ) {
+                invalidateWedged(plugin.id, session)
+            }
+            throw RuntimeException("插件忙碌（${plugin.manifest.name}）")
+        }
         val token = Any()
-        val result = try {
-            withTimeoutOrNull(CALL_TIMEOUT_MS) {
-                session.mutex.withLock {
-                    session.activeCall = token
-                    try {
-                        ensureLoaded(session)
-                        val value = block(session)
-                        session.interrupted = false
-                        value
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // Script-level failures (our RuntimeException:
-                        // no handler, invalid result, load error) leave
-                        // a healthy context. A raw engine exception
-                        // right after an interrupted call means the
-                        // context did not survive the interrupt: drop
-                        // it so the next call starts fresh instead of
-                        // failing forever on a damaged session.
-                        if (session.interrupted && e !is RuntimeException) {
+        try {
+            val result = try {
+                withTimeoutOrNull(CALL_TIMEOUT_MS) {
+                    session.mutex.withLock {
+                        session.activeCall = token
+                        session.activeCallStartedAtMs =
+                            System.currentTimeMillis()
+                        try {
+                            ensureLoaded(session)
+                            val value = block(session)
                             session.interrupted = false
-                            invalidate(plugin.id)
+                            value
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (session.interrupted && e !is RuntimeException) {
+                                session.interrupted = false
+                                invalidate(plugin.id)
+                            }
+                            throw e
+                        } finally {
+                            if (session.activeCall === token) {
+                                session.activeCall = null
+                                session.activeCallStartedAtMs = 0L
+                            }
+                            // invalidate() retired this session while
+                            // we were running: close now that the
+                            // call is done, not under it.
+                            if (session.retired) session.close()
                         }
-                        throw e
-                    } finally {
-                        if (session.activeCall === token) session.activeCall = null
                     }
                 }
-            }
-        } catch (e: CancellationException) {
-            // Caller cancelled (scheduler abandoned this source, a
-            // faster source won, user skipped): keep the session.
-            // quickjs-kt interrupts the JS loop on cancel and host
-            // fetches settle on their own deadlines, so the context
-            // stays usable and warm for the next track.
-            if (session.activeCall === token) session.interrupted = true
-            throw e
-        }
-        if (result == null) {
-            // Watchdog: only a wedged script loses its context. A
-            // call that merely queued behind a healthy one (activeCall
-            // is someone else's token) must not kill it either.
-            if (session.activeCall === token || session.activeCall == null) {
-                if (session.isWedged()) {
-                    invalidate(plugin.id)
-                } else {
+            } catch (e: CancellationException) {
+                if (session.activeCall === token) {
                     session.interrupted = true
+                    // Cancelled while wedged in a JS loop: the
+                    // interrupt may not land, and keeping the
+                    // session made every later call queue behind
+                    // the corpse. Probe and force-destroy.
+                    if (session.isWedged()) {
+                        invalidateWedged(plugin.id, session)
+                    }
                 }
+                throw e
             }
-            logger(RunLog.Level.WARN, "插件响应超时（${plugin.manifest.name}）")
-            throw RuntimeException("插件响应超时")
+            if (result == null) {
+                // Watchdog. Whoever timed out — the active call or
+                // one queued behind it — a session whose thread no
+                // longer runs work, or whose active call is far
+                // past the watchdog, is wedged and is force-
+                // destroyed. The old code only checked when the
+                // timed-out token was the active one, so a wedged
+                // active call poisoned the plugin permanently:
+                // every later call queued, timed out, and left
+                // the corpse in place.
+                val activeAgeMs = if (session.activeCall != null) {
+                    System.currentTimeMillis() -
+                        session.activeCallStartedAtMs
+                } else {
+                    0L
+                }
+                when {
+                    session.isWedged() ||
+                        activeAgeMs > CALL_TIMEOUT_MS + WEDGE_GRACE_MS ->
+                        invalidateWedged(plugin.id, session)
+                    session.activeCall === token ||
+                        session.activeCall == null ->
+                        session.interrupted = true
+                }
+                logger(RunLog.Level.WARN, "插件响应超时（${plugin.manifest.name}）")
+                throw RuntimeException("插件响应超时")
+            }
+            return result
+        } finally {
+            session.waitingCalls.decrementAndGet()
         }
-        return result
     }
 
     /** True when the session thread no longer runs queued work
@@ -351,8 +442,21 @@ class PluginRuntime(
 
     private suspend fun ensureLoaded(session: Session) {
         if (session.loaded) {
-            session.loadError?.let { throw RuntimeException(it) }
-            return
+            val loadError = session.loadError
+            if (loadError != null) {
+                // Retry after a cooldown instead of caching the
+                // failure forever (a transient asset/read error or
+                // a script fixed by an update must recover).
+                if (System.currentTimeMillis() - session.loadErrorAtMs <
+                    LOAD_ERROR_COOLDOWN_MS
+                ) {
+                    throw RuntimeException(loadError)
+                }
+                session.loaded = false
+                session.loadError = null
+            } else {
+                return
+            }
         }
         // loaded is only set after the script actually loads. It used
         // to be set up front: a load cancelled mid-evaluate (user
@@ -364,6 +468,7 @@ class PluginRuntime(
             ?: throw RuntimeException("插件脚本不可用").also {
                 session.loaded = true
                 session.loadError = it.message
+                session.loadErrorAtMs = System.currentTimeMillis()
             }
         try {
             withContext(session.dispatcher) {
@@ -440,6 +545,7 @@ class PluginRuntime(
             val message = e.message ?: "插件加载失败"
             session.loaded = true
             session.loadError = message
+            session.loadErrorAtMs = System.currentTimeMillis()
             logger(RunLog.Level.WARN, "插件脚本异常（${session.plugin.manifest.name}）：$message")
             throw RuntimeException(message)
         }
@@ -467,7 +573,17 @@ class PluginRuntime(
         }
         quickJs.asyncFunction<Any?>("__pinelyHostDelay") { args ->
             val ms = (args.getOrNull(0) as? Number)?.toLong() ?: 0L
-            delay(ms.coerceIn(0, MAX_TIMER_MS))
+            // Bounded timers: a script arming setTimeout in a loop
+            // must not accumulate unbounded delayed coroutines.
+            if (session.activeTimers.incrementAndGet() > MAX_TIMERS) {
+                session.activeTimers.decrementAndGet()
+                return@asyncFunction null
+            }
+            try {
+                delay(ms.coerceIn(0, MAX_TIMER_MS))
+            } finally {
+                session.activeTimers.decrementAndGet()
+            }
             null
         }
         quickJs.function<String>("__pinelyHostMd5") { args ->
@@ -774,6 +890,10 @@ class PluginRuntime(
         const val MEMORY_LIMIT_BYTES = 64L * 1024 * 1024
         const val MAX_STACK_BYTES = 1024L * 1024
         const val MAX_TIMER_MS = 5_000L
+        const val MAX_QUEUED_CALLS = 8
+        const val MAX_TIMERS = 64
+        const val WEDGE_GRACE_MS = 5_000L
+        const val LOAD_ERROR_COOLDOWN_MS = 30_000L
     }
 }
 

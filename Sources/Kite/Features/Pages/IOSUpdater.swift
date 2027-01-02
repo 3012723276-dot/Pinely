@@ -30,6 +30,8 @@ final class IOSUpdater: NSObject, ObservableObject {
     @Published var showSheet = false
 
     private var downloadTask: URLSessionDownloadTask?
+    private var checkGeneration = 0
+    private var downloadSession: URLSession?
     private var progressContinuation: CheckedContinuation<URL, Error>?
     /// Destination filename for the current download. Set on the main actor in
     /// `download(_:)` before the task starts, then read once from the download
@@ -37,11 +39,15 @@ final class IOSUpdater: NSObject, ObservableObject {
     nonisolated(unsafe) private var pendingDownloadFilename = "Kite.ipa"
 
     func check(interactive: Bool) {
+        if case .downloading = phase { return }
+        checkGeneration += 1
+        let generation = checkGeneration
         phase = .checking
         if interactive { showSheet = true }
         Task {
             do {
                 let latest = try await ReleaseChecker.latest()
+                guard generation == checkGeneration else { return }
                 if ReleaseChecker.isNewer(latest.version, than: ReleaseChecker.currentVersion) {
                     phase = .available(latest)
                     showSheet = true
@@ -50,6 +56,7 @@ final class IOSUpdater: NSObject, ObservableObject {
                     if !interactive { showSheet = false }
                 }
             } catch {
+                guard generation == checkGeneration else { return }
                 phase = .failed(error.localizedDescription)
             }
         }
@@ -91,8 +98,16 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// Files app under On My iPhone ▸ Kite), then open the share sheet so the
     /// user can Save to Files or hand it straight to a signing app.
     func download(_ release: ReleaseChecker.Release) {
+        if case .downloading = phase { return }
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
+            return
+        }
+        // No digest from GitHub means the download cannot be
+        // verified; say so and refuse instead of silently
+        // handing an unverified IPA to a signing tool.
+        guard let expected = release.ipaSHA256 else {
+            phase = .failed(String(localized: "该版本未提供校验摘要，无法验证下载文件，已取消下载"))
             return
         }
         pendingDownloadFilename = "Kite-\(release.version).ipa"
@@ -100,23 +115,43 @@ final class IOSUpdater: NSObject, ObservableObject {
         Task {
             do {
                 let localURL = try await downloadIPA(from: ipaURL)
-                if let expected = release.ipaSHA256 {
-                    let data = try Data(contentsOf: localURL)
-                    let actual = SHA256.hash(data: data)
-                        .map { String(format: "%02x", $0) }.joined()
-                    guard actual == expected else {
-                        try? FileManager.default.removeItem(at: localURL)
-                        throw NSError(domain: "PinelyUpdater", code: 1,
-                                      userInfo: [NSLocalizedDescriptionKey:
-                                        String(localized: "下载的 IPA 校验失败，已删除，请重试")])
-                    }
+                // Stream the hash off the main actor; reading the
+                // whole IPA into memory here froze the UI.
+                let actual = try await Self.sha256Hex(of: localURL)
+                guard actual == expected else {
+                    try? FileManager.default.removeItem(at: localURL)
+                    throw NSError(domain: "PinelyUpdater", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                    String(localized: "下载的 IPA 校验失败，已删除，请重试")])
                 }
                 phase = .readyToInstall(localURL)
                 share(localURL)
+            } catch let error as NSError
+                where error.domain == NSURLErrorDomain
+                    && error.code == NSURLErrorCancelled {
+                phase = .failed(String(localized: "下载已取消"))
             } catch {
                 phase = .failed(error.localizedDescription)
             }
         }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+    }
+
+    private nonisolated static func sha256Hex(of url: URL) async throws -> String {
+        try await Task.detached(priority: .utility) {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while let chunk = try handle.read(upToCount: 1024 * 1024),
+                  !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize()
+                .map { String(format: "%02x", $0) }.joined()
+        }.value
     }
 
     func openReleasePage(_ release: ReleaseChecker.Release) {
@@ -127,6 +162,8 @@ final class IOSUpdater: NSObject, ObservableObject {
 
     private func downloadIPA(from url: URL) async throws -> URL {
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        downloadSession = session
+        defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { continuation in
             progressContinuation = continuation
             let task = session.downloadTask(with: url)
@@ -182,10 +219,24 @@ extension IOSUpdater: URLSessionDownloadDelegate {
             ?? FileManager.default.temporaryDirectory
         let dest = dir.appendingPathComponent(pendingDownloadFilename)
         try? FileManager.default.removeItem(at: dest)
-        let moved = (try? { try FileManager.default.moveItem(at: location, to: dest); return true }()) ?? false
-        let result = moved ? dest : location
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+        } catch {
+            // Never hand back the system temp URL: it is reaped
+            // as soon as this callback returns. Report the
+            // failure and clean up any partial destination.
+            try? FileManager.default.removeItem(at: dest)
+            Task { @MainActor in
+                self.progressContinuation?.resume(throwing: NSError(
+                    domain: "PinelyUpdater", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        String(localized: "下载完成但保存 IPA 失败，请检查剩余空间后重试")]))
+                self.progressContinuation = nil
+            }
+            return
+        }
         Task { @MainActor in
-            self.progressContinuation?.resume(returning: result)
+            self.progressContinuation?.resume(returning: dest)
             self.progressContinuation = nil
         }
     }
@@ -246,6 +297,10 @@ struct IOSUpdaterSheet: View {
                 ProgressRing(progress: progress)
                 Text("正在下载 \(Int(progress * 100))%")
                     .font(.headline).monospacedDigit()
+                Button("取消下载") { updater.cancelDownload() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.specifiedBlue)
 
             case .readyToInstall(let url):
                 Image(systemName: "square.and.arrow.down.fill")

@@ -3,7 +3,10 @@ package dev.yuxinqiao.kumone.data.netease
 import android.content.Context
 import android.content.SharedPreferences
 import dev.yuxinqiao.kumone.data.AccountSlot
+import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
+import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
+import dev.yuxinqiao.kumone.data.CredentialCipher
 import dev.yuxinqiao.kumone.data.DurableStore
 import dev.yuxinqiao.kumone.data.RunLog
 import org.json.JSONArray
@@ -33,8 +36,9 @@ import org.json.JSONObject
  */
 class NeteaseAccountStore(context: Context) {
 
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** One saved login slot; the cookie jar never leaves this class
      *  except into the shared session jar. */
@@ -45,11 +49,17 @@ class NeteaseAccountStore(context: Context) {
         val avatarUrl: String? = null,
         val customNickname: String? = null,
         val customAvatarUri: String? = null,
+        /** 黑胶/SVIP as last reported by profile vipType /
+         *  membership endpoint; null = none/unknown. */
+        val membership: MembershipBadgeInfo? = null,
     )
 
     @Synchronized
     fun accounts(): List<SavedAccount> {
-        val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
+        val stored = DurableStore.safeString(prefs, KEY_ACCOUNTS)
+            ?: return emptyList()
+        val raw = CredentialCipher.decryptOrPlain(stored)
+            ?: return emptyList()
         // Row-by-row salvage + raw backup: one corrupt slot must
         // not empty the credential list (the next save would then
         // overwrite every login with the salvaged remainder).
@@ -71,12 +81,31 @@ class NeteaseAccountStore(context: Context) {
                             .ifEmpty { null },
                         customAvatarUri = obj.optString("customAvatarUri")
                             .ifEmpty { null },
+                        membership = obj.optJSONObject("membership")
+                            ?.let { m ->
+                                MembershipKind.entries.firstOrNull {
+                                    it.name == m.optString("kind")
+                                }?.let { kind ->
+                                    MembershipBadgeInfo(
+                                        kind,
+                                        m.optInt("level", 0).takeIf {
+                                            level -> level > 0
+                                        },
+                                    )
+                                }
+                            },
                     )
                 }
             }.getOrNull().also { if (it == null) dropped++ }
         }.distinctBy { it.id }
         if (salvaged.corrupt || dropped > 0) {
             DurableStore.backupCorruptPreference(prefs, KEY_ACCOUNTS, raw)
+        }
+        if (!CredentialCipher.isEncrypted(stored) && accounts.isNotEmpty()) {
+            val encrypted = CredentialCipher.encryptOrPlain(stored)
+            if (encrypted != stored) {
+                prefs.edit().putString(KEY_ACCOUNTS, encrypted).commit()
+            }
         }
         return accounts
     }
@@ -93,22 +122,39 @@ class NeteaseAccountStore(context: Context) {
                     .put("nickname", account.nickname)
                     .put("avatarUrl", account.avatarUrl ?: "")
                     .put("customNickname", account.customNickname ?: "")
-                    .put("customAvatarUri", account.customAvatarUri ?: ""),
+                    .put("customAvatarUri", account.customAvatarUri ?: "")
+                    .apply {
+                        account.membership?.let { info ->
+                            put(
+                                "membership",
+                                JSONObject()
+                                    .put("kind", info.kind.name)
+                                    .put("level", info.level ?: 0),
+                            )
+                        }
+                    },
             )
         }
+        val stored = DurableStore.safeString(prefs, KEY_ACCOUNTS)
+        val existingRaw = CredentialCipher.decryptOrPlain(stored)
+        if (stored != null && existingRaw == null) {
+            RunLog.warn("store", "网易云账号密文无法解密，已保留原数据，未覆写")
+            return
+        }
         if (accounts.isEmpty() &&
-            DurableStore.blocksEmptyOverwrite(
-                prefs.getString(KEY_ACCOUNTS, null),
-            )
+            DurableStore.blocksEmptyOverwrite(existingRaw)
         ) {
             DurableStore.backupCorruptPreference(
-                prefs, KEY_ACCOUNTS, prefs.getString(KEY_ACCOUNTS, null),
+                prefs, KEY_ACCOUNTS, existingRaw,
             )
             RunLog.warn("store", "网易云账号数据损坏，已保留原数据，未用空列表覆写")
             return
         }
         // commit(), not apply(): this is the login itself.
-        if (!prefs.edit().putString(KEY_ACCOUNTS, array.toString()).commit()) {
+        if (!prefs.edit().putString(
+                KEY_ACCOUNTS,
+                CredentialCipher.encryptOrPlain(array.toString()),
+            ).commit()) {
             RunLog.warn("store", "网易云账号保存失败（commit 未成功）")
         }
     }
@@ -137,6 +183,10 @@ class NeteaseAccountStore(context: Context) {
         nickname: String = "",
         avatarUrl: String? = null,
         makeActive: Boolean = true,
+        membership: MembershipBadgeInfo? = null,
+        /** True when [membership] is an authoritative verdict
+         *  (profile vipType), so null clears a stale badge. */
+        membershipKnown: Boolean = false,
     ): Boolean {
         if (id.isEmpty() || cookies["MUSIC_U"].isNullOrBlank()) return false
         val existing = accounts()
@@ -148,6 +198,17 @@ class NeteaseAccountStore(context: Context) {
             avatarUrl = avatarUrl ?: previous?.avatarUrl,
             customNickname = previous?.customNickname,
             customAvatarUri = previous?.customAvatarUri,
+            membership = when {
+                // vipType verdict without level must not erase a
+                // level the membership endpoint already gave.
+                membership != null && membership.level == null &&
+                    previous?.membership?.kind == membership.kind &&
+                    previous.membership.level != null ->
+                    previous.membership
+                membership != null -> membership
+                membershipKnown -> null
+                else -> previous?.membership
+            },
         )
         saveAccounts(existing.filter { it.id != id } + merged)
         if (!makeActive) return true
@@ -159,6 +220,29 @@ class NeteaseAccountStore(context: Context) {
 
     /** Refreshes the active slot's jar after Set-Cookie absorption, so a
      *  later switch back restores the freshest cookies, not stale ones. */
+    /**
+     * Merge [cookies] into the slot that owned [ownerMusicU] before
+     * this refresh (rotation may change MUSIC_U itself, so matching
+     * on the new value alone would miss the owning slot).
+     */
+    @Synchronized
+    fun refreshCookiesForOwner(
+        ownerMusicU: String?,
+        cookies: Map<String, String>,
+    ) {
+        if (ownerMusicU.isNullOrBlank()) return
+        if (cookies["MUSIC_U"].isNullOrBlank()) return
+        val owner = accounts().firstOrNull {
+            it.cookies["MUSIC_U"] == ownerMusicU
+        } ?: return
+        if (owner.cookies == cookies) return
+        saveAccounts(
+            accounts().map {
+                if (it.id == owner.id) it.copy(cookies = cookies) else it
+            },
+        )
+    }
+
     @Synchronized
     fun refreshActiveCookies(cookies: Map<String, String>) {
         // Merge into the slot that owns this MUSIC_U, whichever
@@ -201,8 +285,14 @@ class NeteaseAccountStore(context: Context) {
      *  active. Returns the promoted slot id, or null when none remain. */
     @Synchronized
     fun removeAccount(id: String): String? {
+        val removed = accounts().firstOrNull { it.id == id }
         val remaining = accounts().filter { it.id != id }
         saveAccounts(remaining)
+        CredentialCipher.deleteLocalAvatarFile(
+            removed?.customAvatarUri,
+            appContext.filesDir, appContext.cacheDir,
+        )
+        prefs.edit().remove("$KEY_ACCOUNTS.corrupt-backup").commit()
         if (activeAccountId() == id) {
             val next = remaining.lastOrNull()?.id
             val editor = prefs.edit()
@@ -219,7 +309,8 @@ class NeteaseAccountStore(context: Context) {
         return activeAccountId()
     }
 
-    fun activeAccountId(): String? = prefs.getString(KEY_ACTIVE_ID, null)
+    fun activeAccountId(): String? =
+        DurableStore.safeString(prefs, KEY_ACTIVE_ID)
 
     /** Makes [id] the active slot; false when no such slot is saved. */
     @Synchronized
@@ -266,6 +357,7 @@ class NeteaseAccountStore(context: Context) {
                 customNickname = account.customNickname,
                 customAvatarUri = account.customAvatarUri,
                 active = account.id == activeId,
+                membership = account.membership,
             )
         }
     }

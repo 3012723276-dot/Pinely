@@ -1,5 +1,6 @@
 package dev.yuxinqiao.kumone.data.soda
 
+import dev.yuxinqiao.kumone.data.DurableStore
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.TrustedHosts
 import org.json.JSONObject
@@ -36,6 +37,8 @@ class SodaHttp(private val store: SodaSessionStore) {
         private const val API_BASE = "https://api.qishui.com"
         private const val TIMEOUT_MS = 10_000
         private const val GATE_COOLDOWN_MS = 60_000L
+        private const val MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+        private const val MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
         /** Web-player query identity (iOS baseQueryItems). */
         fun baseQuery(): List<Pair<String, String>> = listOf(
@@ -315,7 +318,15 @@ class SodaHttp(private val store: SodaSessionStore) {
                         "汽水音乐接口返回异常（HTTP $code），请稍后重试",
                     )
                 }
-                val data = connection.inputStream.use { it.readBytes() }
+                val data = connection.inputStream.use { input ->
+                    try {
+                        DurableStore.readBounded(
+                            input, MAX_RESPONSE_BYTES,
+                        )
+                    } catch (error: IllegalStateException) {
+                        throw SodaException("汽水音乐接口响应过大，已拒绝")
+                    }
+                }
                 if (data.isEmpty()) {
                     if (gate != null) {
                         synchronized(gateCooldownUntilMs) {
@@ -363,6 +374,9 @@ class SodaHttp(private val store: SodaSessionStore) {
 
     /** Downloads binary content (encrypted audio); longer timeout, no cookie. */
     fun download(url: String, userAgent: String?): ByteArray {
+        if (!url.startsWith("https://", ignoreCase = true)) {
+            throw SodaException("汽水音频地址不可信")
+        }
         val connection = open(url, 60_000)
         try {
             connection.requestMethod = "GET"
@@ -370,7 +384,20 @@ class SodaHttp(private val store: SodaSessionStore) {
             connection.setRequestProperty("User-Agent", userAgent ?: WEB_USER_AGENT)
             val code = connection.responseCode
             if (code !in 200..299) throw SodaException("汽水音乐接口返回异常（HTTP $code）")
-            return connection.inputStream.use { it.readBytes() }
+            if (connection.url.protocol != "https") {
+                throw SodaException("汽水音频地址不可信")
+            }
+            val declared = connection.contentLengthLong
+            if (declared > MAX_DOWNLOAD_BYTES) {
+                throw SodaException("汽水音频文件过大，已拒绝下载")
+            }
+            return connection.inputStream.use { input ->
+                try {
+                    DurableStore.readBounded(input, MAX_DOWNLOAD_BYTES)
+                } catch (error: IllegalStateException) {
+                    throw SodaException("汽水音频文件过大，已拒绝下载")
+                }
+            }
         } catch (e: IOException) {
             throw SodaException("汽水音乐请求失败，请检查网络后重试")
         } finally {

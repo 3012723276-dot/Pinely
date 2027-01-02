@@ -271,6 +271,11 @@ object RunLog {
         out = URL_PARAM.replace(out) { "${it.groupValues[1]}***" }
         out = KEY_VALUE.replace(out) { "${it.groupValues[1]}${it.groupValues[2]}***" }
         out = JWT.replace(out, "***")
+        // Bare tickets: URL path segments after a ticket-ish segment,
+        // and long mixed alphanumeric blobs with no key at all (JS
+        // verifyLog / server error strings carry these).
+        out = URL_PATH_SECRET.replace(out) { "${it.groupValues[1]}***" }
+        out = BARE_TOKEN.replace(out, "***")
         return out
     }
 
@@ -285,7 +290,10 @@ object RunLog {
             "qrsig|ptqrtoken|qqmusic_uin|p_uin|pt2gguin|uid_tt(?:_ss)?|" +
             "sid|openid|unionid|wxopenid|wxunionid|wxskey|euin|" +
             "authkey|vkey|g_tk|ticket|sign|signature|luna_[a-z0-9_]+|" +
-            "psrf_[a-z0-9_]+|qm_refresh_key|refresh_key|access-token"
+            "psrf_[a-z0-9_]+|qm_refresh_key|refresh_key|access-token|" +
+            "verify_ticket|auth_ticket|biz_params|std_verify_[a-z0-9_]+|" +
+            "ttwid|mstoken|ms_token|x-ss-stub|spade_a|playauth|qrsig|" +
+            "scan_token|qr_token|login_token|passport_ticket"
 
     private val COOKIE_HEADER = Regex(
         "(?i)\\b(cookie|set-cookie)(\\s*[:=]\\s*)[^\\r\\n]+",
@@ -316,6 +324,15 @@ object RunLog {
     )
     private val KEY_VALUE = Regex(
         "(?i)\\b($SECRET_KEYS)(\\s*[:=]\\s*\"?)[^\\s\"',;}&]+",
+    )
+    private val URL_PATH_SECRET = Regex(
+        "(?i)(/(?:ticket|token|verify_ticket|auth_ticket|session|code|auth)/)" +
+            "[^/\\s\"'<>?#]+",
+    )
+    /** 40+ char mixed letter+digit blob (hex/base64url ticket shape). */
+    private val BARE_TOKEN = Regex(
+        "\\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*[0-9])" +
+            "[A-Za-z0-9_-]{40,}\\b",
     )
     private val JWT = Regex(
         "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+",

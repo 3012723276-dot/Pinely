@@ -112,6 +112,10 @@ struct PluginManifest: Codable, Hashable {
     /// File-system-safe identifier: lowercase ASCII letters, digits, `.`,
     /// `_`, `-`; anything else collapses to `-`. Falls back to a stable
     /// hash of the display name so CJK-only names still get a usable id.
+    static let reservedPlatformIDs: Set<String> = [
+        "netease", "qqmusic", "qishui", "plugin", "local",
+    ]
+
     static func sanitizedID(_ raw: String, fallbackName: String = "") -> String {
         var result = ""
         for scalar in raw.lowercased().unicodeScalars {
@@ -124,6 +128,12 @@ struct PluginManifest: Codable, Hashable {
         }
         result = result.trimmingCharacters(in: CharacterSet(charactersIn: ".-_"))
         if result.count > 64 { result = String(result.prefix(64)) }
+        // A plugin must never register a built-in platform
+        // id (it would impersonate QQ/汽水/网易云 in results,
+        // favorites sync and account routing).
+        if Self.reservedPlatformIDs.contains(result) {
+            result = "plugin-" + result
+        }
         if result.isEmpty {
             // FNV-1a over the fallback name, same scheme as local tracks.
             var hash: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -338,22 +348,28 @@ struct PlatformPlaylistRef: Codable, Hashable, Identifiable {
     /// album by another artist never gets mixed in (汽水 album
     /// pages resolve by search, see AggregatePlatformService).
     var artistName: String? = nil
+    /// System identity extras: QQ dirId, 汽水 system type /
+    /// owner id, owning account id. Liked-list recognition
+    /// must use these, never the title.
+    var extra: [String: String]? = nil
 
     var id: String { "\(platformID):\(playlistID)" }
 
     private enum CodingKeys: String, CodingKey {
-        case platformID, playlistID, title, coverURL, trackCount, artistName
+        case platformID, playlistID, title, coverURL, trackCount, artistName, extra
     }
 
     init(platformID: String, playlistID: String, title: String,
          coverURL: String? = nil, trackCount: Int? = nil,
-         artistName: String? = nil) {
+         artistName: String? = nil,
+         extra: [String: String]? = nil) {
         self.platformID = platformID
         self.playlistID = playlistID
         self.title = title
         self.coverURL = coverURL
         self.trackCount = trackCount
         self.artistName = artistName
+        self.extra = extra
     }
 
     init(from decoder: Decoder) throws {
@@ -366,6 +382,13 @@ struct PlatformPlaylistRef: Codable, Hashable, Identifiable {
         trackCount = (try? c.decode(Int.self, forKey: .trackCount))
             .map { min(max($0, 0), 1_000_000) }
         artistName = try? c.decode(String.self, forKey: .artistName)
+        extra = (try? c.decode([String: String].self, forKey: .extra))
+            .map { dict in
+                Dictionary(dict.prefix(32).map {
+                    (String($0.key.prefix(64)),
+                     String($0.value.prefix(512)))
+                }, uniquingKeysWith: { first, _ in first })
+            }
     }
 }
 

@@ -122,8 +122,12 @@ struct Stage2FeatureTests {
         #expect(reloaded.events.count == 1)
         #expect(reloaded.events[0].seconds == 60)
 
+        // Strong-hash names: scopes that sanitized to the
+        // same legacy name no longer collide.
         #expect(ListeningStatsStore.fileName(forScope: "netease:42")
-            == "listening-stats-netease_42.json")
+            != ListeningStatsStore.fileName(forScope: "netease_42"))
+        #expect(ListeningStatsStore.fileName(forScope: "netease:42")
+            .hasPrefix("listening-stats-"))
     }
 
     // MARK: - Local music

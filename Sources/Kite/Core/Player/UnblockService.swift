@@ -21,7 +21,8 @@ enum UnblockService {
         enabledSources: Set<AudioSourceID>,
         excluding attemptedSources: Set<AudioSourceID>,
         orderedSources: [AudioSourceID] =
-            AudioSourceID.priorityOrder
+            AudioSourceID.priorityOrder,
+        timeout: TimeInterval = 8
     ) async -> Resolution {
         // Beta9 切歌加速：all sources are asked concurrently and
         // collected in priority order under one budget, instead of
@@ -62,12 +63,19 @@ enum UnblockService {
         defer { attempts.forEach { $0.1.cancel() } }
 
         var newlyAttemptedSources = Set<AudioSourceID>()
-        let deadline = Date().addingTimeInterval(8)
+        let deadline = Date().addingTimeInterval(max(timeout, 0.1))
         for (sourceID, task) in attempts {
-            newlyAttemptedSources.insert(sourceID)
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
-            if let resolved = await race(task, timeout: remaining) {
+            let outcome = await race(task, timeout: remaining)
+            // A source that merely timed out is NOT marked
+            // attempted: it may be slow rather than unable,
+            // and the failure fall-through must be able to
+            // retry it instead of skipping it for this track.
+            if !outcome.timedOut {
+                newlyAttemptedSources.insert(sourceID)
+            }
+            if let resolved = outcome.value {
                 // A trial fragment is never a playable version,
                 // whichever builtin source produced it (酷狗/酷我
                 // hand back bare URLs with no trial metadata, so
@@ -93,28 +101,29 @@ enum UnblockService {
     private static func race(
         _ task: Task<ResolvedAudioSource?, Never>,
         timeout: TimeInterval
-    ) async -> ResolvedAudioSource? {
+    ) async -> (value: ResolvedAudioSource?, timedOut: Bool) {
         await withCheckedContinuation { continuation in
             let box = RaceBox(continuation: continuation)
-            Task { box.finish(await task.value) }
+            Task { box.finish((await task.value, false)) }
             Task {
                 try? await Task.sleep(
-                    nanoseconds: UInt64(timeout * 1_000_000_000))
+                    nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
                 task.cancel()
-                box.finish(nil)
+                box.finish((nil, true))
             }
         }
     }
 
     private final class RaceBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation:
-            CheckedContinuation<ResolvedAudioSource?, Never>?
-        init(continuation:
-                CheckedContinuation<ResolvedAudioSource?, Never>) {
+        private var continuation: CheckedContinuation<
+            (value: ResolvedAudioSource?, timedOut: Bool), Never>?
+        init(continuation: CheckedContinuation<
+                (value: ResolvedAudioSource?, timedOut: Bool), Never>) {
             self.continuation = continuation
         }
-        func finish(_ value: ResolvedAudioSource?) {
+        func finish(_ value: (value: ResolvedAudioSource?,
+                              timedOut: Bool)) {
             lock.lock()
             let pending = continuation
             continuation = nil
@@ -148,22 +157,41 @@ enum UnblockService {
                 title: $0.title, artist: $0.artist,
                 durationMS: $0.durationMS ?? 0)
         }
-        guard let index = PlaybackSourceMatcher.bestIndex(
-                wanted: wanted, candidates: candidates)
-        else { return nil }
-        let ref = result.tracks[index]
-        let url = source == .qqmusic
-            ? try await QQMusicClient.playbackURL(
-                ref: ref,
-                quality: UserDefaults.standard.string(
-                    forKey: SettingsManager.Keys.quality) ?? "standard")
-            : try await SodaMusicClient.playbackURL(ref: ref)
-        // QQ vkey / 汽水直出 can hand a non-VIP account a
-        // preview URL with no error; never pass it on as a
-        // full track.
-        guard !isLikelyTrialURL(url) else { return nil }
-        return ResolvedAudioSource(
-            id: source, displayName: source.displayName, url: url)
+        // Try every strict match in rank order: the best
+        // candidate's stream may be preview-only or fail
+        // while the next identical version plays.
+        for index in PlaybackSourceMatcher.rankedIndices(
+            wanted: wanted, candidates: candidates) {
+            if Task.isCancelled { return nil }
+            let ref = result.tracks[index]
+            let url: URL
+            var servingRef = ref
+            do {
+                if source == .qqmusic {
+                    url = try await QQMusicClient.playbackURL(
+                        ref: ref,
+                        quality: UserDefaults.standard.string(
+                            forKey: SettingsManager.Keys.quality) ?? "standard")
+                } else {
+                    // Same-name fallback inside 汽水 may serve a
+                    // different ref; credit that one.
+                    let resolved = try await SodaMusicClient
+                        .playbackURLWithRef(ref: ref)
+                    url = resolved.url
+                    servingRef = resolved.ref
+                }
+            } catch {
+                continue
+            }
+            // QQ vkey / 汽水直出 can hand a non-VIP account a
+            // preview URL with no error; never pass it on as a
+            // full track.
+            guard !isLikelyTrialURL(url) else { continue }
+            return ResolvedAudioSource(
+                id: source, displayName: source.displayName, url: url,
+                serving: source == .qqmusic ? .qq(servingRef) : .soda(servingRef))
+        }
+        return nil
     }
 
     private static func pyncmd(_ track: Track) async throws -> ResolvedAudioSource {
@@ -197,7 +225,7 @@ enum UnblockService {
         guard let urlValue = object["url"] as? String else {
             throw AudioSourceProviderError.missingStreamURL
         }
-        guard let url = URL(string: urlValue.replacingOccurrences(of: "http://", with: "https://")) else {
+        guard let url = URL.httpsUpgraded(from: urlValue) else {
             throw AudioSourceProviderError.invalidURL
         }
         // pyncmd mirrors NetEase answers, trial included: a
@@ -207,7 +235,7 @@ enum UnblockService {
               !isTrialDuration(trackDurationMS: track.durationMS,
                                declaredMS: declaredDurationMS(object))
         else { throw AudioSourceProviderError.missingStreamURL }
-        return ResolvedAudioSource(id: .pyncmd, displayName: AudioSourceID.pyncmd.displayName, url: url)
+        return ResolvedAudioSource(id: .pyncmd, displayName: AudioSourceID.pyncmd.displayName, url: url, serving: .netease(neteaseID))
     }
 
     // MARK: - Trial / preview rejection

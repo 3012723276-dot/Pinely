@@ -1,10 +1,10 @@
 package dev.yuxinqiao.kumone.data.qq
 
+import dev.yuxinqiao.kumone.data.DurableStore
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.TrustedHosts
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -26,6 +26,9 @@ import javax.crypto.spec.SecretKeySpec
  * Cookie values never enter logs.
  */
 internal object QQHttp {
+
+    /** API body cap; probes pass a far smaller [maxBytes]. */
+    const val MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
     const val WEB_UA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
@@ -60,6 +63,7 @@ internal object QQHttp {
         explicitCookie: String? = null,
         followRedirects: Boolean = true,
         timeoutMs: Int = 10_000,
+        maxBytes: Int = MAX_RESPONSE_BYTES,
     ): Response {
         // Credential allowlist (iOS isTrustedQQURL): the login jar /
         // account cookie only ever rides to https on qq.com /
@@ -165,15 +169,17 @@ internal object QQHttp {
                     continue
                 }
                 val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+                // Bounded read: a stream URL probe (Range 0-0) whose
+                // CDN ignores Range used to download the whole song
+                // into memory; API bodies are capped too.
                 val bytes = stream?.use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
+                    try {
+                        DurableStore.readBounded(input, maxBytes)
+                    } catch (error: IllegalStateException) {
+                        throw QQException.BadResponse(
+                            "QQ音乐接口响应过大，已拒绝",
+                        )
                     }
-                    out.toByteArray()
                 } ?: ByteArray(0)
                 return Response(status, bytes, currentUrl, harvested, location)
             } finally {

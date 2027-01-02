@@ -14,12 +14,31 @@ struct LoginKeyFile: Codable, Equatable {
     let verifier: Data
 
     static let defaultRounds = 600_000
-    static let minimumPassphraseLength = 8
+    static let minimumPassphraseLength = 12
+
+    /// Strength gate for a NEW passphrase (unlocking an old
+    /// folder key is never gated): at least 12 characters
+    /// spanning 3+ character classes, or a 20+ character
+    /// passphrase sentence of any composition. The old
+    /// 8-anything rule let "12345678" seal login cookies.
+    static func isStrongPassphrase(_ passphrase: String) -> Bool {
+        guard passphrase.count >= minimumPassphraseLength
+        else { return false }
+        if passphrase.count >= 20 { return true }
+        var classes = 0
+        if passphrase.contains(where: \.isLowercase) { classes += 1 }
+        if passphrase.contains(where: \.isUppercase) { classes += 1 }
+        if passphrase.contains(where: \.isNumber) { classes += 1 }
+        if passphrase.contains(where: {
+            !$0.isLetter && !$0.isNumber && !$0.isWhitespace
+        }) { classes += 1 }
+        return classes >= 3
+    }
 
     /// A new key replaces every earlier one: offers sealed under it can no
     /// longer be opened, and other devices must enter the new passphrase.
     static func make(passphrase: String, rounds: Int = defaultRounds) throws -> (Self, LoginKey) {
-        guard passphrase.count >= minimumPassphraseLength else { throw SyncError.weakPassphrase }
+        guard isStrongPassphrase(passphrase) else { throw SyncError.weakPassphrase }
         let salt = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
         let id = UUID()
         let key = LoginKey(id: id, secret: try LoginKey.secret(passphrase: passphrase, salt: salt, rounds: rounds))

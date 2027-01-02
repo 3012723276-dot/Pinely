@@ -58,11 +58,19 @@ struct LibraryView: View {
             }
         }
         #if os(iOS)
-        .task { await loadPlatformCreatedPlaylists() }
+        .task(id: platformIdentity) {
+            await loadPlatformCreatedPlaylists()
+        }
         #endif
     }
 
     #if os(iOS)
+    private var platformIdentity: String {
+        "qq:\(PlatformAccountStore.activeQQAccountID ?? "-")"
+            + "|qs:\(PlatformAccountStore.activeQishuiAccountID ?? "-")"
+            + "|ne:\(account.profile?.userId ?? 0)"
+    }
+
     /// QQ: only the created bucket (collected playlists stay out
     /// of 创建的歌单); the counts/titles and any failure are
     /// logged — a silent empty created bucket is how Beta15 hid
@@ -70,10 +78,15 @@ struct LibraryView: View {
     /// own playlists without a created/collected split, so they
     /// are shown as returned; failure leaves the rows absent.
     private func loadPlatformCreatedPlaylists() async {
+        let identity = platformIdentity
+        qqCreatedPlaylists = []
+        sodaPlaylists = []
         async let qq: [PlatformPlaylistRef] = {
-            guard PlatformAccountStore.storedQQUin != nil else { return [] }
+            guard let qqID = PlatformAccountStore
+                    .activeQQAccountID else { return [] }
             do {
-                let playlists = try await QQMusicClient.userPlaylists()
+                let playlists = try await QQMusicClient
+                    .userPlaylists(expectedAccountID: qqID)
                 await MainActor.run {
                     RunLogStore.shared.log(
                         "资料库创建区 QQ歌单：创建\(playlists.created.count)个"
@@ -92,13 +105,18 @@ struct LibraryView: View {
             }
         }()
         async let soda: [PlatformPlaylistRef] = {
-            guard PlatformAccountStore.storedQishuiCookie != nil,
-                  let playlists = try? await SodaMusicClient.userPlaylists()
+            guard let sodaID = PlatformAccountStore
+                    .activeQishuiAccountID,
+                  let playlists = try? await SodaMusicClient
+                      .userPlaylists(expectedAccountID: sodaID)
             else { return [] }
             return playlists
         }()
-        qqCreatedPlaylists = await qq
-        sodaPlaylists = await soda
+        let (qqResult, sodaResult) = await (qq, soda)
+        guard identity == platformIdentity,
+              !Task.isCancelled else { return }
+        qqCreatedPlaylists = qqResult
+        sodaPlaylists = sodaResult
     }
     #endif
 
@@ -448,6 +466,7 @@ struct LikedSongsView: View {
     @State private var platformRef: PlatformPlaylistRef?
     @State private var isLoadingPlatform = false
     @State private var platformError: String?
+    @State private var loadedLikedIdentity: String?
     #endif
 
     var body: some View {
@@ -479,7 +498,7 @@ struct LikedSongsView: View {
                 }
             }
         }
-        .task(id: platform) { await loadPlatformLiked() }
+        .task(id: likedIdentity) { await loadPlatformLiked() }
         .task {
             if account.hasAuthCookie, account.likedSongsPlaylist == nil {
                 await account.refreshLibrary()
@@ -526,7 +545,7 @@ struct LikedSongsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let platformRef {
             PlatformPlaylistView(playlist: platformRef, isLikedList: true)
-                .id(platformRef.playlistID)
+                .id(likedIdentity + platformRef.playlistID)
         } else {
             VStack(spacing: 12) {
                 EmptyStateView(
@@ -552,30 +571,55 @@ struct LikedSongsView: View {
         }
     }
 
+    private var likedIdentity: String {
+        "\(platform)|qq:\(PlatformAccountStore.activeQQAccountID ?? "-")"
+            + "|qs:\(PlatformAccountStore.activeQishuiAccountID ?? "-")"
+    }
+
     private func loadPlatformLiked(force: Bool = false) async {
-        guard platform != .netease, isSignedInToPlatform else { return }
-        if !force, platformRef?.platformID
-            == (platform == .qq ? QQMusicClient.platformID
-                                : SodaMusicClient.platformID) {
+        guard platform != .netease, isSignedInToPlatform else {
+            platformRef = nil
             return
         }
+        let identity = likedIdentity
+        let requested = platform
+        if !force, loadedLikedIdentity == identity,
+           platformRef != nil {
+            return
+        }
+        platformRef = nil
         isLoadingPlatform = true
         platformError = nil
-        defer { isLoadingPlatform = false }
+        defer {
+            if identity == likedIdentity {
+                isLoadingPlatform = false
+            }
+        }
         do {
-            switch platform {
+            switch requested {
             case .qq:
-                let playlists = try await QQMusicClient.userPlaylists()
-                platformRef = QQMusicClient.likedPlaylist(in: playlists)
+                let qqID = PlatformAccountStore.activeQQAccountID
+                let playlists = try await QQMusicClient
+                    .userPlaylists(expectedAccountID: qqID)
+                guard identity == likedIdentity else { return }
+                platformRef = QQMusicClient.likedPlaylist(
+                    in: playlists)
             case .qishui:
-                let playlists = try await SodaMusicClient.userPlaylists()
-                platformRef = SodaMusicClient.likedPlaylist(in: playlists)
+                let sodaID = PlatformAccountStore
+                    .activeQishuiAccountID
+                let playlists = try await SodaMusicClient
+                    .userPlaylists(expectedAccountID: sodaID)
+                guard identity == likedIdentity else { return }
+                platformRef = SodaMusicClient.likedPlaylist(
+                    in: playlists, ownerID: sodaID)
             case .netease:
                 break
             }
+            loadedLikedIdentity = identity
         } catch is CancellationError {
             return
         } catch {
+            guard identity == likedIdentity else { return }
             platformRef = nil
             platformError = error.localizedDescription
         }

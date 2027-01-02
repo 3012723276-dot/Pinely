@@ -84,6 +84,9 @@ private fun parseAppVersion(raw: String): ParsedAppVersion? {
     }
     if (base.isEmpty()) return null
     val prereleaseText = text.substringAfter('-', "")
+    // "0.1.1-" 有横线没 prerelease 是坏版本, 不能当正式版
+    // (正式版 > 同基线 prerelease, 误判会让公告/更新定向错)。
+    if ('-' in text && prereleaseText.isBlank()) return null
     val prerelease = if (prereleaseText.isEmpty()) {
         null
     } else {

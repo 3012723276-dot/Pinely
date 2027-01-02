@@ -8,6 +8,10 @@ final class NowPlayingManager {
     static let shared = NowPlayingManager()
 
     private weak var player: PlayerService?
+    /// Remote-command targets are registered exactly once;
+    /// a second attach used to stack duplicate handlers
+    /// (one tap, two skips).
+    private var commandsRegistered = false
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
@@ -33,33 +37,41 @@ final class NowPlayingManager {
         self.player = player
         playbackStateCancellables.removeAll()
         let center = MPRemoteCommandCenter.shared()
+        if !commandsRegistered {
+            commandsRegistered = true
+            registerCommands(center)
+        }
+        observePlaybackState(of: player, center: center)
+    }
 
-        center.playCommand.addTarget { [weak player] _ in
-            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+    private func registerCommands(_ center: MPRemoteCommandCenter) {
+
+        center.playCommand.addTarget { [weak self] _ in
+            guard let player = self?.player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if !player.isPlaying { player.togglePlayPause() }
             return .success
         }
-        center.pauseCommand.addTarget { [weak player] _ in
-            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+        center.pauseCommand.addTarget { [weak self] _ in
+            guard let player = self?.player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if player.isPlaying { player.togglePlayPause() }
             return .success
         }
-        center.togglePlayPauseCommand.addTarget { [weak player] _ in
-            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let player = self?.player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             player.togglePlayPause()
             return .success
         }
-        center.nextTrackCommand.addTarget { [weak player] _ in
-            player?.next()
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            self?.player?.next()
             return .success
         }
-        center.previousTrackCommand.addTarget { [weak player] _ in
-            player?.previous()
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            self?.player?.previous()
             return .success
         }
-        center.changePlaybackPositionCommand.addTarget { [weak player] event in
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            player?.seek(to: event.positionTime)
+            self?.player?.seek(to: event.positionTime)
             return .success
         }
 
@@ -67,11 +79,11 @@ final class NowPlayingManager {
         center.likeCommand.isEnabled = true
         center.likeCommand.localizedTitle = String(localized: "喜欢")
         center.likeCommand.localizedShortTitle = String(localized: "喜欢")
-        center.likeCommand.addTarget { [weak player] _ in
+        center.likeCommand.addTarget { [weak self] _ in
             // The like endpoint is NetEase's: a QQ/汽水/plugin
             // track's synthetic id (or a local file's hash id)
             // must never be sent to it.
-            guard let track = player?.currentTrack,
+            guard let track = self?.player?.currentTrack,
                   track.platformRef == nil, !track.isLocal
             else { return .noActionableNowPlayingItem }
             Task { @MainActor in
@@ -89,15 +101,15 @@ final class NowPlayingManager {
         // media buttons everywhere, including CarPlay.
 
         // Shuffle / Repeat — backs the shuffle and repeat buttons on the CarPlay Now Playing screen.
-        center.changeShuffleModeCommand.addTarget { [weak player] event in
-            guard let player,
+        center.changeShuffleModeCommand.addTarget { [weak self] event in
+            guard let player = self?.player,
                   let event = event as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
             let wantOn = event.shuffleType != .off
             if player.shuffleEnabled != wantOn { player.toggleShuffle() }
             return .success
         }
-        center.changeRepeatModeCommand.addTarget { [weak player] event in
-            guard let player,
+        center.changeRepeatModeCommand.addTarget { [weak self] event in
+            guard let player = self?.player,
                   let event = event as? MPChangeRepeatModeCommandEvent else { return .commandFailed }
             // MPRepeatType: .off / .one / .all → RepeatMode: .off / .one / .all
             let target: RepeatMode? = switch event.repeatType {
@@ -110,6 +122,10 @@ final class NowPlayingManager {
             return .success
         }
 
+    }
+
+    private func observePlaybackState(of player: PlayerService,
+                                      center: MPRemoteCommandCenter) {
         #if os(macOS)
         // Shuffle is one of the queue orders on macOS (`shuffleEnabled` is
         // derived), so observe the order and map it back to on/off.
@@ -267,7 +283,16 @@ final class NowPlayingManager {
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
+        if let player, !player.activeQueue.isEmpty,
+           player.currentIndex >= 0 {
+            info[MPNowPlayingInfoPropertyPlaybackQueueCount] =
+                player.activeQueue.count
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] =
+                player.currentIndex
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState =
             rate > 0 ? .playing : .paused
@@ -293,6 +318,7 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        let elapsed = elapsed.isFinite ? max(elapsed, 0) : 0
         lastElapsedValue = elapsed
         lastElapsedStamp = Date()
         lastRate = rate

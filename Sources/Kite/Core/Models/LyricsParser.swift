@@ -61,8 +61,18 @@ struct ParsedLyrics: Hashable {
 enum LyricsParser {
     /// Parses an LRC body into (time, text) pairs. Handles multiple timestamps
     /// per line and both `.` / `:` millisecond separators.
+    /// `[offset:+500]` shifts every line earlier by that many
+    /// ms (positive = lyrics advance); `[offset:-500]` later.
+    static func offsetSeconds(in body: String) -> TimeInterval {
+        guard let match = body.firstMatch(
+            of: #/\[offset:\s*([+-]?\d+(?:\.\d+)?)\]/#),
+              let ms = Double(match.output.1) else { return 0 }
+        return -ms / 1000
+    }
+
     static func parseLRC(_ lrc: String) -> [(time: TimeInterval, text: String)] {
         var result: [(TimeInterval, String)] = []
+        let offset = offsetSeconds(in: lrc)
         let timeTag = #/\[(\d+):(\d+)(?:[.:](\d+))?\]/#
 
         for rawLine in lrc.components(separatedBy: .newlines) {
@@ -80,7 +90,7 @@ enum LyricsParser {
                 if let msStr = match.output.3, let ms = Double(msStr) {
                     frac = ms / pow(10, Double(msStr.count))
                 }
-                result.append((min * 60 + sec + frac, content))
+                result.append((max(0, min * 60 + sec + frac + offset), content))
             }
         }
         return result.sorted { $0.0 < $1.0 }
@@ -92,27 +102,36 @@ enum LyricsParser {
     /// skipped. A blank token — the gap between two words — rides on the word
     /// before it, so the words' text joined is the line's text.
     static func parseYRC(_ yrc: String) -> [LyricLine] {
+        let offset = offsetSeconds(in: yrc)
         let lineTag = #/^\[(\d+),(\d+)\]/#
-        let wordTag = #/\((\d+),(\d+),\d+\)([^(]*)/#
+        // Word text runs until the next word tag, so a word
+        // containing "(" (backing vocals "(yeah)") is kept
+        // instead of being truncated at the bracket.
+        let wordTag = #/\((\d+),(\d+),\d+\)/#
         var lines: [LyricLine] = []
         for raw in yrc.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard let head = line.firstMatch(of: lineTag) else { continue }
-            let lineStart = (Double(head.output.1) ?? 0) / 1000
+            let lineStart = max(0, (Double(head.output.1) ?? 0) / 1000 + offset)
             let lineDuration = (Double(head.output.2) ?? 0) / 1000
+            let body = line[head.range.upperBound...]
+            let tags = Array(body.matches(of: wordTag))
             var words: [LyricWord] = []
-            for w in line.matches(of: wordTag) {
-                let piece = String(w.output.3)
+            for (index, tag) in tags.enumerated() {
+                let pieceEnd = index + 1 < tags.count
+                    ? tags[index + 1].range.lowerBound : body.endIndex
+                let piece = String(body[tag.range.upperBound..<pieceEnd])
                 if piece.allSatisfy(\.isWhitespace) {
                     if let last = words.indices.last {
                         words[last] = words[last].replacingText(words[last].text + piece)
                     }
                     continue
                 }
-                let start = (Double(w.output.1) ?? 0) / 1000
-                let duration = (Double(w.output.2) ?? 0) / 1000
+                let start = max(0, (Double(tag.output.1) ?? 0) / 1000 + offset)
+                let duration = (Double(tag.output.2) ?? 0) / 1000
                 words.append(LyricWord(text: piece, start: start, duration: duration))
             }
+            words.sort { $0.start < $1.start }
             if let first = words.indices.first {
                 words[first] = words[first].replacingText(
                     String(words[first].text.drop(while: \.isWhitespace)))
@@ -127,7 +146,13 @@ enum LyricsParser {
             let end = lineDuration > 0 ? lineStart + lineDuration : (words.last?.end ?? lineStart)
             lines.append(LyricLine(id: lines.count, time: lineStart, end: end, text: text, words: words))
         }
-        return lines
+        // activeIndex binary-searches by time; unsorted YRC
+        // (some uploads are) must be ordered, ids reassigned.
+        return lines.sorted { $0.time < $1.time }
+            .enumerated().map { index, line in
+                LyricLine(id: index, time: line.time, end: line.end,
+                          text: line.text, words: line.words)
+            }
     }
 
     static func parse(_ response: LyricResponse) -> ParsedLyrics {

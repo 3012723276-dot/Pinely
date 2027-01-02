@@ -37,33 +37,50 @@ enum ReleaseChecker {
     }
 
     static func latest() async throws -> Release {
-        var best: Release?
-        // Paginate: a single per_page=100 page would eventually push
-        // the newest iOS-bearing release off the first page as
-        // Android-only pages accumulate. Ten pages is a hard stop,
-        // not an expectation.
-        for page in 1...10 {
-            let releases = try await fetchReleasesPage(page)
-            for obj in releases {
-                guard let candidate = parseRelease(obj) else { continue }
-                if let current = best {
-                    // Highest iOS version wins; on a tie keep the
-                    // first seen (the list is newest-first, so that
-                    // is the most recently published page carrying
-                    // that version).
-                    if isNewer(candidate.version, than: current.version) {
-                        best = candidate
+        // Releases are newest-first. Page 1 (100 entries) almost
+        // always carries the newest iOS IPA; pages 2-3 are fetched
+        // concurrently only as a safety net for long runs of
+        // Android-only pages, instead of scanning ten pages
+        // sequentially. Three pages is the hard stop.
+        func best(in pages: [[[String: Any]]]) -> Release? {
+            var result: Release?
+            for page in pages {
+                for obj in page {
+                    guard let candidate = parseRelease(obj) else { continue }
+                    if let current = result {
+                        if isNewer(candidate.version, than: current.version) {
+                            result = candidate
+                        }
+                    } else {
+                        result = candidate
                     }
-                } else {
-                    best = candidate
                 }
             }
-            if releases.count < releasesPerPage { break }
+            return result
         }
-        // No trustworthy iOS IPA anywhere: report failure rather
-        // than falsely claiming the installed build is current.
-        guard let best else { throw NeteaseAPIError.decoding("release") }
-        return best
+        let first = try await fetchReleasesPage(1)
+        var pages = [first]
+        if first.count >= releasesPerPage {
+            let extra = await withTaskGroup(of: [[String: Any]]?.self) { group in
+                for page in 2...3 {
+                    group.addTask { try? await fetchReleasesPage(page) }
+                }
+                var collected: [[[String: Any]]] = []
+                for await page in group {
+                    if let page { collected.append(page) }
+                }
+                return collected
+            }
+            // A later page failing (rate limit etc.) must not fail
+            // the whole check when page 1 already answered; only
+            // propagate when nothing was found at all, which the
+            // guard below reports as a decoding failure.
+            pages += extra
+        }
+        guard let found = best(in: pages) else {
+            throw NeteaseAPIError.decoding("release")
+        }
+        return found
     }
 
     private static func fetchReleasesPage(_ page: Int) async throws -> [[String: Any]] {
@@ -73,7 +90,8 @@ enum ReleaseChecker {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
+        guard data.count <= 8 * 1024 * 1024,
+              (response as? HTTPURLResponse)?.statusCode == 200,
               let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         else { throw NeteaseAPIError.decoding("release") }
         return list
@@ -113,14 +131,23 @@ enum ReleaseChecker {
         guard let chosen else { return nil }
 
         let ipaURL = (chosen.asset["browser_download_url"] as? String).flatMap(URL.init)
-        let digest = (chosen.asset["digest"] as? String)?
-            .lowercased().replacingOccurrences(of: "sha256:", with: "")
+        var digest: String?
+        if let rawDigest = chosen.asset["digest"] {
+            // A present-but-malformed digest means the payload
+            // cannot be trusted; a missing one is left nil and
+            // the updater refuses to download unverified.
+            guard let text = rawDigest as? String,
+                  text.lowercased().hasPrefix("sha256:") else { return nil }
+            let hex = String(text.dropFirst("sha256:".count)).lowercased()
+            guard hex.count == 64, hex.allSatisfy(\.isHexDigit) else { return nil }
+            digest = hex
+        }
         // Canonical page URL built from the validated tag, never
         // trusted from the payload.
         guard let pageURL = URL(string: "https://github.com/\(repo)/releases/tag/\(tag)")
         else { return nil }
         return Release(version: chosen.version, url: pageURL, ipaURL: ipaURL,
-                       ipaSHA256: (digest?.count == 64) ? digest : nil)
+                       ipaSHA256: digest)
     }
 
     /// `Kite-iOS-0.2.1.ipa` / `Pinely-iOS-0.2.1.ipa` → `0.2.1`.
@@ -153,15 +180,88 @@ enum ReleaseChecker {
             && url.path == "/\(repo)/releases/download/\(tag)/\(name)"
     }
 
-    /// True when `remote` is newer than `local` (numeric dotted compare).
+    /// True when `remote` is newer than `local`.
     static func isNewer(_ remote: String, than local: String) -> Bool {
-        let a = remote.split(separator: ".").map { Int($0) ?? 0 }
-        let b = local.split(separator: ".").map { Int($0) ?? 0 }
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0
-            let y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
+        compareVersions(remote, local) > 0
+    }
+
+    /// Semver-ish validity: numeric dotted core, optional
+    /// `-prerelease` dot identifiers, optional `+build`.
+    /// Malformed versions are invalid, not silently zeroed.
+    static func isValidVersion(_ value: String) -> Bool {
+        parseVersion(value) != nil
+    }
+
+    /// -1 / 0 / 1. Prerelease sorts before the same core release
+    /// (0.2.0-beta.1 < 0.2.0); numeric prerelease identifiers
+    /// compare numerically and sort before alphanumeric ones.
+    /// Unparseable input compares as the lowest version.
+    static func compareVersions(_ a: String, _ b: String) -> Int {
+        let pa = parseVersion(a)
+        let pb = parseVersion(b)
+        switch (pa, pb) {
+        case (nil, nil): return 0
+        case (nil, _): return -1
+        case (_, nil): return 1
+        case let (x?, y?):
+            for i in 0..<max(x.core.count, y.core.count) {
+                let lhs = i < x.core.count ? x.core[i] : 0
+                let rhs = i < y.core.count ? y.core[i] : 0
+                if lhs != rhs { return lhs < rhs ? -1 : 1 }
+            }
+            switch (x.prerelease.isEmpty, y.prerelease.isEmpty) {
+            case (true, true): return 0
+            case (true, false): return 1
+            case (false, true): return -1
+            case (false, false):
+                for i in 0..<max(x.prerelease.count, y.prerelease.count) {
+                    if i >= x.prerelease.count { return -1 }
+                    if i >= y.prerelease.count { return 1 }
+                    let lhs = x.prerelease[i], rhs = y.prerelease[i]
+                    if lhs == rhs { continue }
+                    switch (Int(lhs), Int(rhs)) {
+                    case let (l?, r?): return l < r ? -1 : 1
+                    case (_?, nil): return -1
+                    case (nil, _?): return 1
+                    case (nil, nil): return lhs < rhs ? -1 : 1
+                    }
+                }
+                return 0
+            }
         }
-        return false
+    }
+
+    private static func parseVersion(
+        _ value: String
+    ) -> (core: [Int], prerelease: [String])? {
+        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("v") || text.hasPrefix("V") { text.removeFirst() }
+        guard !text.isEmpty, text.count <= 64 else { return nil }
+        if let plus = text.firstIndex(of: "+") {
+            let build = text[text.index(after: plus)...]
+            guard !build.isEmpty,
+                  build.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" })
+            else { return nil }
+            text = String(text[..<plus])
+        }
+        var prerelease: [String] = []
+        if let dash = text.firstIndex(of: "-") {
+            let tail = String(text[text.index(after: dash)...])
+            text = String(text[..<dash])
+            prerelease = tail.split(separator: ".", omittingEmptySubsequences: false)
+                .map(String.init)
+            guard prerelease.allSatisfy({
+                !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+            }) else { return nil }
+        }
+        let coreParts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard !coreParts.isEmpty, coreParts.count <= 6 else { return nil }
+        var core: [Int] = []
+        for part in coreParts {
+            guard !part.isEmpty, part.allSatisfy(\.isNumber),
+                  let number = Int(part) else { return nil }
+            core.append(number)
+        }
+        return (core, prerelease)
     }
 }

@@ -100,32 +100,88 @@ internal object PluginPrelude {
     };
 
     // Timers. QuickJS has none; lx scripts occasionally retry with delays.
-    // One-shot only, clamped: a pending host job keeps evaluate() waiting,
-    // so an unbounded timer would wedge the session until the watchdog.
+    // Delays clamp to 5s per arm (host bound). setInterval really
+    // repeats (iOS scheduleTimer repeats:true): scripts polling with
+    // an interval used to fire once and stall. A forgotten interval
+    // still cannot run forever: min 50ms between fires and a total
+    // fire cap, same shape as iOS.
     (function () {
       var nextId = 1;
       var cancelled = {};
-      function schedule(fn, ms, args) {
+      function schedule(fn, ms, args, repeats) {
         var id = nextId++;
-        var delay = Math.min(Math.max(Number(ms) || 0, 0), 5000);
-        __pinelyHostDelay(delay).then(function () {
-          if (cancelled[id]) { delete cancelled[id]; return; }
-          try { fn.apply(null, args); } catch (e) {
-            __pinelyHostLog('error', 'timer error: ' + String(e && e.message || e));
-          }
-        });
+        var raw = Number(ms);
+        if (!isFinite(raw)) raw = 0;
+        var delay = Math.min(Math.max(raw, repeats ? 50 : 0), 5000);
+        var fires = 0;
+        function arm() {
+          __pinelyHostDelay(delay).then(function () {
+            if (cancelled[id]) { delete cancelled[id]; return; }
+            fires++;
+            try { fn.apply(null, args); } catch (e) {
+              __pinelyHostLog('error', 'timer error: ' + String(e && e.message || e));
+            }
+            // Callback may have cleared itself; cap total fires.
+            if (repeats && !cancelled[id] && fires < 10000) arm();
+            else delete cancelled[id];
+          });
+        }
+        arm();
         return id;
       }
       globalThis.setTimeout = function (fn, ms) {
-        return schedule(fn, ms, Array.prototype.slice.call(arguments, 2));
+        return schedule(fn, ms, Array.prototype.slice.call(arguments, 2), false);
       };
       globalThis.clearTimeout = function (id) { cancelled[id] = true; };
-      // No repeating timers: fire once, like setTimeout.
       globalThis.setInterval = function (fn, ms) {
-        return schedule(fn, ms, Array.prototype.slice.call(arguments, 2));
+        return schedule(fn, ms, Array.prototype.slice.call(arguments, 2), true);
       };
       globalThis.clearInterval = function (id) { cancelled[id] = true; };
     })();
+
+    // Minimal AbortController/AbortSignal (QuickJS has neither):
+    // scripts racing fetch against a timeout pass {signal} and
+    // abort it; without this the option was silently dropped and
+    // the fetch ran to the host timeout anyway.
+    if (typeof globalThis.AbortController !== 'function') {
+      globalThis.AbortController = function () {
+        var listeners = [];
+        this.signal = {
+          aborted: false,
+          reason: undefined,
+          addEventListener: function (type, fn) {
+            if (type === 'abort' && typeof fn === 'function') {
+              listeners.push(fn);
+            }
+          },
+          removeEventListener: function (type, fn) {
+            listeners = listeners.filter(function (f) { return f !== fn; });
+          },
+          throwIfAborted: function () {
+            if (this.aborted) {
+              throw this.reason || new Error('AbortError');
+            }
+          },
+          _fire: function () {
+            listeners.slice().forEach(function (fn) {
+              try { fn(); } catch (e) {}
+            });
+            listeners = [];
+          }
+        };
+      };
+      globalThis.AbortController.prototype.abort = function (reason) {
+        if (this.signal.aborted) return;
+        this.signal.aborted = true;
+        this.signal.reason = reason || new Error('AbortError');
+        if (this.signal.reason &&
+            (!this.signal.reason.name ||
+                this.signal.reason.name === 'Error')) {
+          try { this.signal.reason.name = 'AbortError'; } catch (e) {}
+        }
+        this.signal._fire();
+      };
+    }
 
     // --- byte / base64 / utf8 helpers (lx.utils.buffer surface) ---
     var __pinelyBytes = (function () {
@@ -316,10 +372,51 @@ internal object PluginPrelude {
         }
         if (options.form) opts.form = options.form;
       }
-      return __pinelyHostFetch(String(url), JSON.stringify(opts)).then(function (json) {
-        var result = JSON.parse(json);
-        if (result.error) throw new Error(result.error);
-        return result;
+      var signal = options && options.signal;
+      function abortError() {
+        var reason = signal && signal.reason;
+        if (reason instanceof Error) return reason;
+        var err = new Error('AbortError');
+        err.name = 'AbortError';
+        return err;
+      }
+      if (signal && signal.aborted) return Promise.reject(abortError());
+      var request = __pinelyHostFetch(String(url), JSON.stringify(opts))
+        .then(function (json) {
+          var result = JSON.parse(json);
+          if (result.error) throw new Error(result.error);
+          return result;
+        });
+      if (!signal || typeof signal.addEventListener !== 'function') {
+        return request;
+      }
+      // Signal 透传: abort rejects the JS promise immediately.
+      // The host request itself cannot be cancelled through the
+      // string-only primitive, so it finishes in the background
+      // and its result is dropped -- the script still unblocks.
+      return new Promise(function (resolve, reject) {
+        var settled = false;
+        function onAbort() {
+          if (settled) return;
+          settled = true;
+          reject(abortError());
+        }
+        signal.addEventListener('abort', onAbort);
+        request.then(function (result) {
+          if (settled) return;
+          settled = true;
+          if (typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+          resolve(result);
+        }, function (err) {
+          if (settled) return;
+          settled = true;
+          if (typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+          reject(err);
+        });
       });
     }
 

@@ -20,12 +20,9 @@ import org.json.JSONObject
  * 自建反馈 / 赞赏后端客户端（替代原来的 FormSubmit 中继，见仓库
  * `backend/feedback-worker/`，Cloudflare Worker + Resend 转发邮件）。
  *
- * 接口地址可配置，优先级：
- *   1. SharedPreferences（文件 `pinely-feedback`，key `feedback.backendUrl`）
- *      —— 将来远程配置下发地址时写这里即可，不用发版；
- *   2. [DEFAULT_BASE_URL] 代码常量 —— 部署后把占位地址改成真实 workers.dev
- *      域名（或自定义域名）再发版。
- * 设置页不提供改地址的 UI 入口，避免用户误改。
+ * 接口地址固定为 [DEFAULT_BASE_URL]（https 精确 host）：反馈内容含
+ * 运行日志，地址可被改到任意 http 主机等于把日志送给第三方。
+ * 旧版 SharedPreferences 里存过的地址一律忽略。
  *
  * 后端还没部署 / 邮件没配好时，所有方法都返回人话失败，调用方据此
  * 展示 mailto 兜底按钮（[mailtoUrl]，收件人同后端 MAIL_TO）。
@@ -49,6 +46,7 @@ object FeedbackBackend {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
     private const val READ_TIMEOUT_UPLOAD_MS = 30_000
+    private const val MAX_RESPONSE_BYTES = 256 * 1024
 
     /** 人话错误；[code] 是后端错误码（或客户端本地错误码），供调用方区分场景。 */
     class FeedbackException(val code: String, message: String) : Exception(message)
@@ -97,24 +95,26 @@ object FeedbackBackend {
         appVersion = appVersion,
     )
 
-    fun baseUrl(context: Context): String {
-        val configured = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_BACKEND_URL, null)
-            ?.trim()
-            ?.trimEnd('/')
-        return configured?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-            ?: DEFAULT_BASE_URL
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun baseUrl(context: Context): String = DEFAULT_BASE_URL
 
-    /** 供将来远程配置写入后端地址；传 null / 空清除，回到 [DEFAULT_BASE_URL]。 */
+    /**
+     * Kept for call-site compatibility: only the fixed official
+     * address (or clearing) is accepted; anything else is refused
+     * and logged, never stored.
+     */
     fun setBackendUrl(context: Context, url: String?) {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (url.isNullOrBlank()) {
+        if (url.isNullOrBlank() ||
+            url.trim().trimEnd('/') == DEFAULT_BASE_URL
+        ) {
             prefs.edit().remove(KEY_BACKEND_URL).apply()
         } else {
-            prefs.edit().putString(KEY_BACKEND_URL, url.trim().trimEnd('/')).apply()
+            RunLog.warn(
+                "feedback",
+                "拒绝改写反馈后端地址（固定官方 https 地址）",
+            )
         }
     }
 
@@ -302,6 +302,8 @@ object FeedbackBackend {
         val connection = URL(base + path).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = method
+            // Never follow a redirect with feedback/log payloads.
+            connection.instanceFollowRedirects = false
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = if (upload) READ_TIMEOUT_UPLOAD_MS else READ_TIMEOUT_MS
             connection.setRequestProperty("Accept", "application/json")
@@ -318,7 +320,12 @@ object FeedbackBackend {
             } else {
                 connection.errorStream
             }
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            val body = stream?.use { input ->
+                String(
+                    DurableStore.readBounded(input, MAX_RESPONSE_BYTES),
+                    Charsets.UTF_8,
+                )
+            } ?: ""
             val json = runCatching { JSONObject(body) }.getOrNull()
             if (status in 200 until 300 && json?.optBoolean("ok") == true) {
                 return json

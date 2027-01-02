@@ -3,13 +3,17 @@ import SwiftUI
 struct SyncedLoginButtons: View {
     @ObservedObject private var sync = SyncService.shared
     @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var platformAccounts =
+        PlatformAccountStore.shared
     var onStart: () -> Void = {}
     var onFinished: (Bool) -> Void = { _ in }
     @State private var passphraseMode: LoginPassphraseMode?
     @State private var pendingRecord: SyncRecord<SyncedLogin>?
 
     var body: some View {
-        if sync.enabled, sync.connected, account.isBootstrapped, account.authenticatedAccountID == nil {
+        // Signed-in devices can still import another synced
+        // account as a second saved slot (live login kept).
+        if sync.enabled, sync.connected, account.isBootstrapped {
             ForEach(sync.logins) { record in
                 if let login = record.payload {
                     Button {
@@ -23,12 +27,15 @@ struct SyncedLoginButtons: View {
                     } label: {
                         HStack {
                             Image(systemName: "icloud")
-                            Text("以\(login.nickname)登录").lineLimit(1)
+                            Text(buttonTitle(for: login))
+                                .lineLimit(1)
                             if sync.importingLogin { ProgressView().controlSize(.small) }
                         }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(sync.importingLogin)
+                    .disabled(sync.importingLogin
+                        || login.accountID
+                            == account.authenticatedAccountID)
                 }
             }
             if !sync.logins.isEmpty {
@@ -50,6 +57,19 @@ struct SyncedLoginButtons: View {
                     }
             }
         }
+    }
+
+    private func buttonTitle(for login: SyncedLogin) -> String {
+        if login.accountID == account.authenticatedAccountID {
+            return "\(login.nickname)（当前账号）"
+        }
+        if account.authenticatedAccountID != nil {
+            return platformAccounts.neteaseAccountIDs
+                .contains(String(login.accountID))
+                ? "重新导入\(login.nickname)（第二账号）"
+                : "导入\(login.nickname)为第二账号"
+        }
+        return "以\(login.nickname)登录"
     }
 
     private func signIn(with record: SyncRecord<SyncedLogin>) {

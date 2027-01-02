@@ -3,7 +3,10 @@ package dev.yuxinqiao.kumone.data.qq
 import android.content.Context
 import android.content.SharedPreferences
 import dev.yuxinqiao.kumone.data.AccountSlot
+import dev.yuxinqiao.kumone.data.CredentialCipher
 import dev.yuxinqiao.kumone.data.DurableStore
+import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
+import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.RunLog
 import org.json.JSONArray
@@ -25,8 +28,9 @@ import java.util.UUID
  */
 class QQSessionStore(context: Context) {
 
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** One stored slot: shared [AccountSlot] fields + credential + membership. */
     data class StoredSlot(
@@ -46,12 +50,36 @@ class QQSessionStore(context: Context) {
             customNickname = customNickname,
             customAvatarUri = customAvatarUri,
             active = active,
+            // iOS qqHandle: 数字 uin 才是 QQ号; 非数字 id
+            // (微信扫码 shapes) 不是微信号, 不编。
+            accountHandle = id.takeIf {
+                it.isNotEmpty() && it.all { c -> c.isDigit() }
+            }?.let { "QQ号 $it" },
+            membership = membership?.let { info ->
+                MembershipBadgeInfo(
+                    when (info.kind) {
+                        QQMembership.SVIP -> MembershipKind.QQ_SVIP
+                        QQMembership.LUXURY_GREEN_DIAMOND ->
+                            MembershipKind.QQ_LUXURY_GREEN_DIAMOND
+                        QQMembership.GREEN_DIAMOND ->
+                            MembershipKind.QQ_GREEN_DIAMOND
+                    },
+                    info.level,
+                )
+            },
         )
     }
 
     @Synchronized
     fun slots(): List<StoredSlot> {
-        val raw = prefs.getString(KEY_SLOTS, null) ?: return emptyList()
+        val stored = DurableStore.safeString(prefs, KEY_SLOTS)
+            ?: return emptyList()
+        // Encrypted at rest (Keystore AES-GCM); a plain value is a
+        // pre-migration archive and is rewritten encrypted below.
+        // Undecryptable ciphertext reads as empty here but
+        // saveSlots refuses to overwrite it.
+        val raw = CredentialCipher.decryptOrPlain(stored)
+            ?: return emptyList()
         // Row-by-row salvage + raw backup (see DurableStore): one
         // corrupt slot must not empty every QQ login.
         val salvaged = DurableStore.salvageJsonArray(raw)
@@ -82,6 +110,13 @@ class QQSessionStore(context: Context) {
         if (salvaged.corrupt || dropped > 0) {
             DurableStore.backupCorruptPreference(prefs, KEY_SLOTS, raw)
         }
+        if (!CredentialCipher.isEncrypted(stored) && slots.isNotEmpty()) {
+            // Migrate legacy plaintext credentials to encrypted.
+            val encrypted = CredentialCipher.encryptOrPlain(stored)
+            if (encrypted != stored) {
+                prefs.edit().putString(KEY_SLOTS, encrypted).commit()
+            }
+        }
         return slots
     }
 
@@ -109,16 +144,25 @@ class QQSessionStore(context: Context) {
         // lose the slot and the next launch would show no playlists
         // for an account the user just signed in (iOS keychain is
         // synchronous). The file is tiny.
+        val stored = DurableStore.safeString(prefs, KEY_SLOTS)
+        val existingRaw = CredentialCipher.decryptOrPlain(stored)
+        if (stored != null && existingRaw == null) {
+            RunLog.warn("store", "QQ账号密文无法解密，已保留原数据，未覆写")
+            return
+        }
         if (slots.isEmpty() &&
-            DurableStore.blocksEmptyOverwrite(prefs.getString(KEY_SLOTS, null))
+            DurableStore.blocksEmptyOverwrite(existingRaw)
         ) {
             DurableStore.backupCorruptPreference(
-                prefs, KEY_SLOTS, prefs.getString(KEY_SLOTS, null),
+                prefs, KEY_SLOTS, existingRaw,
             )
             RunLog.warn("store", "QQ账号数据损坏，已保留原数据，未用空列表覆写")
             return
         }
-        if (!prefs.edit().putString(KEY_SLOTS, array.toString()).commit()) {
+        if (!prefs.edit().putString(
+                KEY_SLOTS,
+                CredentialCipher.encryptOrPlain(array.toString()),
+            ).commit()) {
             RunLog.warn("store", "QQ账号保存失败（commit 未成功）")
         }
     }
@@ -131,7 +175,7 @@ class QQSessionStore(context: Context) {
     /** Explicitly active uin only; no first-slot fallback (a lost
      *  active id must not silently run as an arbitrary account). */
     fun activeSlotId(): String? =
-        prefs.getString(KEY_ACTIVE_ID, null)?.takeIf { id -> slots().any { it.id == id } }
+        DurableStore.safeString(prefs, KEY_ACTIVE_ID)?.takeIf { id -> slots().any { it.id == id } }
 
     fun activeSlot(): StoredSlot? {
         val id = activeSlotId() ?: return null
@@ -203,9 +247,60 @@ class QQSessionStore(context: Context) {
     /** Local-only delete (no server logout); clears the slot's local edits. */
     @Synchronized
     fun removeSlot(id: String) {
+        val removed = slots().firstOrNull { it.id == id }
         val remaining = slots().filter { it.id != id }
         saveSlots(remaining)
-        if (prefs.getString(KEY_ACTIVE_ID, null) == id) {
+        // Delete residue: corrupt backups hold the deleted cookie,
+        // the outbox/vkey cache/android session are account-scoped,
+        // and the custom avatar file is local-only data.
+        CredentialCipher.deleteLocalAvatarFile(
+            removed?.customAvatarUri,
+            appContext.filesDir, appContext.cacheDir,
+        )
+        val editor = prefs.edit()
+            .remove("$KEY_SLOTS.corrupt-backup")
+            .remove("qqPlayReportOutbox.v1.corrupt-backup")
+        // Outbox entries for the deleted uin.
+        DurableStore.safeString(prefs, "qqPlayReportOutbox.v1")?.let { raw ->
+            val kept = runCatching {
+                val array = JSONArray(raw)
+                val out = JSONArray()
+                for (i in 0 until array.length()) {
+                    val row = array.optJSONObject(i) ?: continue
+                    if (row.optString("uin") != id) out.put(row)
+                }
+                out
+            }.getOrNull()
+            if (kept != null) {
+                if (kept.length() == 0) {
+                    editor.remove("qqPlayReportOutbox.v1")
+                } else {
+                    editor.putString(
+                        "qqPlayReportOutbox.v1", kept.toString(),
+                    )
+                }
+            }
+        }
+        // Vkey cache entries keyed "$uin|$songMid".
+        val cache = vkeyCache().filterKeys { !it.startsWith("$id|") }
+        if (cache.isEmpty()) {
+            editor.remove(KEY_VKEY_CACHE)
+        } else {
+            editor.putString(
+                KEY_VKEY_CACHE,
+                CredentialCipher.encryptOrPlain(
+                    JSONObject(cache as Map<*, *>).toString(),
+                ),
+            )
+        }
+        if (DurableStore.safeString(prefs, "qqAndroidSessionUin") == id) {
+            editor.remove("qqAndroidSessionUin")
+                .remove("qqAndroidSessionUID")
+                .remove("qqAndroidSessionSID")
+                .remove("qqAndroidSessionAt")
+        }
+        editor.commit()
+        if (DurableStore.safeString(prefs, KEY_ACTIVE_ID) == id) {
             val next = remaining.firstOrNull()?.id
             prefs.edit().apply {
                 if (next == null) remove(KEY_ACTIVE_ID) else putString(KEY_ACTIVE_ID, next)
@@ -229,7 +324,7 @@ class QQSessionStore(context: Context) {
 
     /** Persistent random guid; QQ binds the issued vkey to it. */
     fun vkeyGuid(): String {
-        prefs.getString(KEY_GUID, null)?.let { return it }
+        DurableStore.safeString(prefs, KEY_GUID)?.let { return it }
         val guid = (100_000_000..999_999_999).random().toString()
         prefs.edit().putString(KEY_GUID, guid).apply()
         return guid
@@ -248,14 +343,21 @@ class QQSessionStore(context: Context) {
             val victim = cache.keys.firstOrNull { it != key } ?: break
             cache.remove(victim)
         }
-        prefs.edit().putString(KEY_VKEY_CACHE, JSONObject(cache as Map<*, *>).toString()).apply()
+        prefs.edit().putString(
+            KEY_VKEY_CACHE,
+            CredentialCipher.encryptOrPlain(
+                JSONObject(cache as Map<*, *>).toString(),
+            ),
+        ).apply()
     }
 
     fun cachedVkey(uin: String, songMid: String): String? =
         vkeyCache()["$uin|$songMid"]?.ifEmpty { null }
 
     private fun vkeyCache(): Map<String, String> {
-        val raw = prefs.getString(KEY_VKEY_CACHE, null) ?: return emptyMap()
+        val raw = CredentialCipher.decryptOrPlain(
+            DurableStore.safeString(prefs, KEY_VKEY_CACHE),
+        ) ?: return emptyMap()
         return try {
             val o = JSONObject(raw)
             o.keys().asSequence().associateWith { o.optString(it) }
@@ -275,7 +377,7 @@ class QQSessionStore(context: Context) {
 
     fun androidDevice(): AndroidDevice {
         fun persisted(key: String, length: Int): String {
-            prefs.getString(key, null)?.takeIf { it.isNotEmpty() }?.let { return it }
+            DurableStore.safeString(prefs, key)?.takeIf { it.isNotEmpty() }?.let { return it }
             val value = UUID.randomUUID().toString().replace("-", "").lowercase().take(length)
             prefs.edit().putString(key, value).apply()
             return value
@@ -291,10 +393,16 @@ class QQSessionStore(context: Context) {
     data class AndroidSession(val uid: String, val sid: String)
 
     fun cachedAndroidSession(uin: String): AndroidSession? {
-        if (prefs.getString("qqAndroidSessionUin", null) != uin) return null
-        val uid = prefs.getString("qqAndroidSessionUID", null)?.ifEmpty { null } ?: return null
-        val sid = prefs.getString("qqAndroidSessionSID", null)?.ifEmpty { null } ?: return null
-        val at = prefs.getLong("qqAndroidSessionAt", 0L)
+        if (DurableStore.safeString(prefs, "qqAndroidSessionUin") != uin) {
+            return null
+        }
+        val uid = CredentialCipher.decryptOrPlain(
+            DurableStore.safeString(prefs, "qqAndroidSessionUID"),
+        )?.ifEmpty { null } ?: return null
+        val sid = CredentialCipher.decryptOrPlain(
+            DurableStore.safeString(prefs, "qqAndroidSessionSID"),
+        )?.ifEmpty { null } ?: return null
+        val at = DurableStore.safeLong(prefs, "qqAndroidSessionAt", 0L)
         if (System.currentTimeMillis() / 1000 - at >= 86_400) return null
         return AndroidSession(uid, sid)
     }
@@ -302,14 +410,21 @@ class QQSessionStore(context: Context) {
     fun saveAndroidSession(uin: String, session: AndroidSession) {
         prefs.edit()
             .putString("qqAndroidSessionUin", uin)
-            .putString("qqAndroidSessionUID", session.uid)
-            .putString("qqAndroidSessionSID", session.sid)
+            .putString(
+                "qqAndroidSessionUID",
+                CredentialCipher.encryptOrPlain(session.uid),
+            )
+            .putString(
+                "qqAndroidSessionSID",
+                CredentialCipher.encryptOrPlain(session.sid),
+            )
             .putLong("qqAndroidSessionAt", System.currentTimeMillis() / 1000)
             .apply()
     }
 
     /** Raw string slot for the play-report outbox (QQPlayReporter owns the shape). */
-    fun rawString(key: String): String? = prefs.getString(key, null)
+    fun rawString(key: String): String? =
+        DurableStore.safeString(prefs, key)
 
     fun putRawString(key: String, value: String) {
         // Outbox durability: a queued play report must survive the
@@ -322,6 +437,23 @@ class QQSessionStore(context: Context) {
     /** Preserve a corrupt raw value before a salvaged rewrite. */
     fun backupCorruptRaw(key: String, raw: String?) {
         DurableStore.backupCorruptPreference(prefs, key, raw)
+    }
+
+    /**
+     * Settings → 音质 mapped to the QQ ladder. QQ playback used to
+     * hard-code ATMOS in the platform client, so the quality
+     * setting never applied to QQ.
+     */
+    fun preferredQuality(): QQQuality {
+        val raw = appContext.getSharedPreferences(
+            "pinely-settings", Context.MODE_PRIVATE,
+        ).let { DurableStore.safeString(it, "settings.audioQuality") }
+        return when (raw?.lowercase()) {
+            // AudioQuality tiers without a QQ rung map to the
+            // nearest one; unset = settings default （极高）.
+            null, "", "exhigh", "higher" -> QQQuality.EXHIGH
+            else -> QQQuality.fromToken(raw.lowercase())
+        }
     }
 
     /** Slot by uin, for account-scoped work (outbox flush) that

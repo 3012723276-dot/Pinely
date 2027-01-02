@@ -59,7 +59,7 @@ enum SyncError: LocalizedError {
         case .accountMismatch: return String(localized: "接续需要登录同一网易云账号")
         case .loginLocked: return String(localized: "需要输入同步密码")
         case .wrongPassphrase: return String(localized: "同步密码不正确")
-        case .weakPassphrase: return String(localized: "同步密码至少需要 8 个字符")
+        case .weakPassphrase: return String(localized: "同步密码至少需要 12 个字符，且包含大小写字母、数字、符号中的至少三类（或 20 个字符以上）")
         case .passphraseMismatch: return String(localized: "两次输入的同步密码不一致")
         }
     }

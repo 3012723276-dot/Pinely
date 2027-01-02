@@ -24,6 +24,7 @@ struct ListeningReportView: View {
     #if os(iOS)
     @ObservedObject private var platformAccounts = PlatformAccountStore.shared
     @State private var synced: [String: ListeningStatsStore.Report] = [:]
+    @State private var syncGeneration = 0
     @State private var isSyncing = false
     @State private var showLogin = false
     @State private var statsExportURL: URL?
@@ -148,7 +149,10 @@ struct ListeningReportView: View {
             #endif
         }
         #if os(iOS)
-        .onChange(of: signedInPlatforms) { _ in
+        .onChange(of: syncIdentityKey) { _ in
+            // Account switch (not just sign-in/out):
+            // drop old synced data and re-sync.
+            synced = [:]
             Task { await syncPlatforms() }
         }
         #endif
@@ -230,7 +234,7 @@ struct ListeningReportView: View {
             } header: {
                 Text("各平台听歌时长")
             } footer: {
-                Text("平台同步的时长按播放次数 × 歌曲长度估算；网易云音乐和 QQ音乐只显示平台同步（Pinely 播放已计入），汽水音乐再加上 Pinely 本机统计，合计为两者相加，本机播放若已同步到平台可能重复计算；同步不到的平台只显示本机统计。")
+                Text("平台同步的时长按播放次数 × 歌曲长度估算；网易云音乐和 QQ音乐只显示平台同步（Pinely 播放已计入），同步不到时显示无同步、不拿本机统计冒充；汽水音乐平台同步与本机统计分开标注、合计为两者相加，本机播放若已同步到平台可能重复计算。")
             }
 
             if !report.topTracks.isEmpty {
@@ -271,7 +275,7 @@ struct ListeningReportView: View {
             } label: {
                 platformRowLabel(
                     platform,
-                    trailing: Self.sourceLabel(platform.source))
+                    trailing: Self.sourceLabel(platform.source, playCount: platform.report.playCount))
             }
         }
     }
@@ -313,22 +317,43 @@ struct ListeningReportView: View {
     }
 
     static func sourceLabel(
-        _ source: PlatformListening.Source
+        _ source: PlatformListening.Source,
+        playCount: Int = 1
     ) -> LocalizedStringKey {
         switch source {
-        case .synced: return "平台同步"
+        case .synced:
+            return playCount > 0 ? "平台同步" : "无同步"
         case .local: return "本机统计"
         case .syncedPlusLocal: return "平台同步 + 本机统计"
         }
     }
 
+    private var syncIdentityKey: String {
+        "\(period.rawValue)|\(account.profile?.userId ?? 0)"
+            + "|\(PlatformAccountStore.activeQQAccountID ?? "-")"
+            + "|\(PlatformAccountStore.activeQishuiAccountID ?? "-")"
+    }
+
     private func syncPlatforms() async {
+        syncGeneration += 1
+        let generation = syncGeneration
+        let identity = syncIdentityKey
+        let requestedPeriod = period
         isSyncing = true
-        synced = await ListeningReportSync.fetchSynced(
-            period: period,
+        let result = await ListeningReportSync.fetchSynced(
+            period: requestedPeriod,
             neteaseUID: account.isLoggedIn ? account.profile?.userId : nil,
             qqSignedIn: platformAccounts.hasQQCookie,
-            qishuiSignedIn: platformAccounts.hasQishuiCookie)
+            qishuiSignedIn: platformAccounts.hasQishuiCookie,
+            qqAccountID: PlatformAccountStore.activeQQAccountID,
+            qishuiAccountID: PlatformAccountStore
+                .activeQishuiAccountID)
+        // Stale generation / switched account or period:
+        // discard instead of showing the old account.
+        guard generation == syncGeneration,
+              identity == syncIdentityKey,
+              requestedPeriod == period else { return }
+        synced = result
         isSyncing = false
         refreshShareCard()
     }
@@ -543,8 +568,9 @@ struct PlatformListeningDetailView: View {
                         Text("\(ListeningReportView.platformName(platform.platform)) · \(ListeningReportView.periodName(period))")
                             .font(.headline)
                         Spacer()
-                        Text(ListeningReportView
-                            .sourceLabel(platform.source))
+                        Text(ListeningReportView.sourceLabel(
+                            platform.source,
+                            playCount: platform.report.playCount))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -34,13 +34,15 @@ final class SleepTimer: ObservableObject {
     private var generation = 0
 
     func schedule(afterMinutes minutes: Int) {
-        precondition(minutes > 0, "Sleep timer duration must be positive")
+        // Clamp instead of trapping/overflowing on absurd
+        // input: minutes * 60 overflowed Int for huge values.
+        let minutes = min(max(minutes, 1), 24 * 60)
 
         generation += 1
         let scheduledGeneration = generation
         deadlineTask?.cancel()
 
-        let seconds = TimeInterval(minutes * 60)
+        let seconds = TimeInterval(minutes) * 60
         state = .countdown(deadline: Date.now.addingTimeInterval(seconds))
         deadlineTask = Task { [weak self] in
             do {

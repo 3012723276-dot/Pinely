@@ -84,8 +84,14 @@ enum NeteaseAPI {
         _ = try client.decoded(CodeOnly.self, from: data)
     }
 
-    static func refreshLogin() async {
-        _ = try? await client.weapi("/login/token/refresh")
+    @discardableResult
+    static func refreshLogin() async -> Bool {
+        guard let data = try? await client.weapi(
+                "/login/token/refresh"),
+              let resp = try? client.decoded(
+                  CodeOnly.self, from: data)
+        else { return false }
+        return resp.code == 200
     }
 
     struct AccountResponse: Decodable {
@@ -104,12 +110,32 @@ enum NeteaseAPI {
     /// falls back to the profile's `vipType` (badge without level).
     /// Never fabricates a level.
     static func vipMembership() async -> MembershipBadgeInfo? {
+        await vipMembershipState().badge
+    }
+
+    /// badge + whether the payload authoritatively
+    /// described membership (so nil means expired/none,
+    /// not merely a failed fetch).
+    static func vipMembershipState() async
+        -> (badge: MembershipBadgeInfo?, authoritative: Bool) {
         for path in ["/music-vip-membership/front/vip/info", "/vip/info"] {
-            guard let data = try? await client.weapi(path),
-                  let info = parseVipMembership(data) else { continue }
-            return info
+            guard let data = try? await client.weapi(path)
+            else { continue }
+            let state = parseVipMembershipState(data)
+            if state.authoritative { return state }
         }
-        return nil
+        return (nil, false)
+    }
+
+    static func parseVipMembershipState(_ data: Data)
+        -> (badge: MembershipBadgeInfo?, authoritative: Bool) {
+        guard let root = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return (nil, false) }
+        let payload = (root["data"] as? [String: Any]) ?? root
+        let authoritative = payload["associator"] != nil
+            || payload["musicPackage"] != nil
+            || payload["redVipLevel"] != nil
+        return (parseVipMembership(data), authoritative)
     }
 
     /// Tolerant parser for the membership payload: `data.associator`
@@ -134,10 +160,11 @@ enum NeteaseAPI {
         }
         func isActive(_ dict: [String: Any]) -> Bool {
             // expireTime is epoch ms; 0/absent means no package.
-            if let expire = int(dict, ["expireTime", "expire_time"]) {
+            if let expire = int(dict, ["expireTime", "expire_time"]),
+               expire > 0 {
                 return expire > Int(Date().timeIntervalSince1970 * 1000)
             }
-            return int(dict, ["vipCode", "vip_code"]) != nil
+            return (int(dict, ["vipCode", "vip_code"]) ?? 0) > 0
         }
 
         let associator = payload["associator"] as? [String: Any] ?? [:]
@@ -146,7 +173,8 @@ enum NeteaseAPI {
         let associatorLevel = int(
             associator, ["vipLevel", "vip_level", "level"])
 
-        if let redVipLevel, redVipLevel > 0 {
+        if let redVipLevel, redVipLevel > 0,
+           isActive(associator) {
             return MembershipBadgeInfo(kind: .neteaseSVIP,
                                        level: redVipLevel)
         }
@@ -257,17 +285,41 @@ enum NeteaseAPI {
     }
 
     /// `play` weblog — increments the listening-ranking play count and time.
-    static func scrobbleFinish(trackID: Int, sourceID: Int, seconds: Int) async {
+    /// `end`/`wifi`/`download`/`source` carry the real finish
+    /// facts (played through vs skipped away, actual network,
+    /// downloaded-file playback, queue origin kind) instead of
+    /// the old hardcoded playend/wifi=0/download=0/list, which
+    /// claimed every skip was a full play on cellular.
+    static func scrobbleFinish(
+        trackID: Int, sourceID: Int, seconds: Int,
+        completed: Bool = false, downloaded: Bool = false,
+        isWiFi: Bool = false, sourceKind: String = "none"
+    ) async {
         await sendWeblog([[
             "action": "play",
             "json": [
-                "download": 0, "end": "playend", "id": trackID,
+                "download": downloaded ? 1 : 0,
+                "end": completed ? "playend" : "skip",
+                "id": trackID,
                 "sourceId": String(sourceID), "time": seconds,
-                "type": "song", "wifi": 0, "source": "list",
+                "type": "song", "wifi": isWiFi ? 1 : 0,
+                "source": Self.weblogSource(sourceKind),
                 "mainsite": "1", "mainsiteWeb": "1",
                 "content": "id=\(sourceID)",
             ],
         ]])
+    }
+
+    /// Queue origin kind -> weblog `source` value. Only kinds
+    /// the player actually knows; unknown origins stay "list"
+    /// (the historical default) rather than inventing a value.
+    static func weblogSource(_ sourceKind: String) -> String {
+        switch sourceKind {
+        case "album": return "album"
+        case "artist": return "artist"
+        case "daily", "cloud", "fm": return sourceKind
+        default: return "list"
+        }
     }
 
     /// Routed via eapi with the desktop-client cookie (`os=osx`) to match the
@@ -428,7 +480,12 @@ enum NeteaseAPI {
     }
 
     static func subscribePlaylist(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(CodeOnly.self, "/playlist/\(subscribe ? "subscribe" : "unsubscribe")", ["id": id])
+        let resp = try await weapi(CodeOnly.self, "/playlist/\(subscribe ? "subscribe" : "unsubscribe")", ["id": id])
+        guard resp.code == 200 else {
+            throw NeteaseAPIError.business(
+                code: resp.code,
+                message: String(localized: "操作失败，请重试"))
+        }
     }
 
     struct ManipulateResponse: Decodable {
@@ -439,13 +496,25 @@ enum NeteaseAPI {
         let ids = "[" + trackIDs.map(String.init).joined(separator: ",") + "]"
         let data = try await client.weapi("/playlist/manipulate/tracks",
                                           ["op": op, "pid": playlistID, "trackIds": ids, "imme": "true"])
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let code = obj["code"] as? Int, code != 200 {
-            // 512: already-in-playlist quirk — retry with doubled ids like the reference impl
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = obj["code"] as? Int else {
+            throw NeteaseAPIError.business(
+                code: -1,
+                message: String(localized: "操作失败，请重试"))
+        }
+        if code != 200 {
             if code == 512, op == "add" {
                 let doubled = "[" + (trackIDs + trackIDs).map(String.init).joined(separator: ",") + "]"
-                _ = try await client.weapi("/playlist/manipulate/tracks",
+                let retry = try await client.weapi("/playlist/manipulate/tracks",
                                            ["op": op, "pid": playlistID, "trackIds": doubled, "imme": "true"])
+                let retryCode = (try? JSONSerialization
+                    .jsonObject(with: retry) as? [String: Any])?["code"]
+                    as? Int
+                guard retryCode == 200 else {
+                    throw NeteaseAPIError.business(
+                        code: retryCode ?? code,
+                        message: obj["message"] as? String)
+                }
                 return
             }
             throw NeteaseAPIError.business(code: code, message: obj["message"] as? String)
@@ -599,7 +668,10 @@ enum NeteaseAPI {
     }
 
     static func subscribeAlbum(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
+        let resp = try await weapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
+        guard resp.code == 200 else {
+            throw NeteaseAPIError.business(code: resp.code, message: String(localized: "操作失败，请重试"))
+        }
     }
 
     // MARK: - Artists
@@ -646,8 +718,8 @@ enum NeteaseAPI {
                 response = try await artistSongs(
                     id: id, limit: 50, offset: offset)
             } catch {
-                if page == 0 { throw error }
-                break
+                // No silent partial: caller keeps hot head.
+                throw error
             }
             if response.songs.isEmpty { break }
             for song in response.songs
@@ -684,8 +756,7 @@ enum NeteaseAPI {
                 response = try await artistAlbums(
                     id: id, limit: 100, offset: offset)
             } catch {
-                if page == 0 { throw error }
-                break
+                throw error
             }
             if response.hotAlbums.isEmpty { break }
             for album in response.hotAlbums
@@ -699,8 +770,13 @@ enum NeteaseAPI {
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(CodeOnly.self, "/artist/\(subscribe ? "sub" : "unsub")",
+        let resp = try await weapi(CodeOnly.self, "/artist/\(subscribe ? "sub" : "unsub")",
                             ["artistId": id, "artistIds": "[\(id)]"])
+        guard resp.code == 200 else {
+            throw NeteaseAPIError.business(
+                code: resp.code,
+                message: String(localized: "操作失败，请重试"))
+        }
     }
 
     struct ToplistArtistResponse: Decodable {

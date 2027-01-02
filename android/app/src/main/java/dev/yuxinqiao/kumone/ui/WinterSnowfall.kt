@@ -30,6 +30,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -287,9 +289,9 @@ internal object SnowTiltMonitor : SensorEventListener {
 private class Flake(
     var x: Float,
     var y: Float,
-    val radius: Float,
+    var radius: Float,
     val alpha: Float,
-    val fallSpeed: Float,
+    var fallSpeed: Float,
     val swayPhase: Float,
     val swayFrequency: Float,
 )
@@ -311,6 +313,15 @@ private fun Context.findLifecycleOwner(): LifecycleOwner? {
         current = (current as? ContextWrapper)?.baseContext
     }
     return null
+}
+
+/**
+ * SHEET 层去重：播放页/评论/弹窗叠在一起时每层都挂一个 SHEET
+ * 雪花会重复模拟好几份。只有最上面那层 SHEET 真正模拟+绘制，
+ * 底下的暂停（它们本来就被盖住看不见）。
+ */
+private object SnowSheetGate {
+    val owners = mutableStateListOf<Any>()
 }
 
 /**
@@ -358,6 +369,37 @@ fun WinterSnowfall(
     val simulation = remember(layer) { SnowSimulation() }
     var frame by remember(layer) { mutableLongStateOf(0L) }
     val consumer = remember(layer) { Any() }
+    // SHEET 去重注册：只有栈顶 SHEET 模拟，见 SnowSheetGate。
+    val sheetToken = remember(layer) { Any() }
+    DisposableEffect(sheetToken, layer) {
+        if (layer == SnowLayer.SHEET) SnowSheetGate.owners.add(sheetToken)
+        onDispose { SnowSheetGate.owners.remove(sheetToken) }
+    }
+    val isActiveSheet = layer != SnowLayer.SHEET ||
+        SnowSheetGate.owners.lastOrNull() === sheetToken
+    // 设置/density 变化不重启模拟：最新值经 updatedState 喂给 tick，
+    // 滑杆每拖 1% 不再把 LaunchedEffect 取消重跑一遍。
+    val currentSize by rememberUpdatedState(sizeMultiplier)
+    val currentCount by rememberUpdatedState(countMultiplier)
+    val currentSpeed by rememberUpdatedState(speedMultiplier)
+    val currentTilt by rememberUpdatedState(effectiveTiltEnabled)
+    val currentTiltIntensity by rememberUpdatedState(tiltIntensity)
+    val currentDensity by rememberUpdatedState(density)
+    // density 变化（字体/显示缩放、折叠屏切换）时把已有粒子按比例
+    // 缩放，不然旧 px 半径/速度跟新 density 脱节。
+    var lastDensity by remember(layer) { mutableStateOf(density) }
+    LaunchedEffect(density) {
+        if (lastDensity > 0f && density != lastDensity) {
+            val ratio = density / lastDensity
+            for (flake in simulation.flakes) {
+                flake.x *= ratio
+                flake.y *= ratio
+                flake.radius *= ratio
+                flake.fallSpeed *= ratio
+            }
+        }
+        lastDensity = density
+    }
 
     // Background gate: composition (and DisposableEffect) survives
     // Home / screen-off, so without this the gravity sensor stayed
@@ -385,18 +427,16 @@ fun WinterSnowfall(
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(consumer, effectiveTiltEnabled, paused, isResumed) {
+    DisposableEffect(consumer, effectiveTiltEnabled, paused, isResumed, isActiveSheet) {
         SnowTiltMonitor.setConsumer(
-            context, consumer, effectiveTiltEnabled && !paused && isResumed,
+            context, consumer,
+            effectiveTiltEnabled && !paused && isResumed && isActiveSheet,
         )
         onDispose { SnowTiltMonitor.setConsumer(context, consumer, false) }
     }
 
-    LaunchedEffect(
-        layer, paused, isResumed, sizeMultiplier, countMultiplier,
-        speedMultiplier, effectiveTiltEnabled, tiltIntensity,
-    ) {
-        if (paused || !isResumed) return@LaunchedEffect
+    LaunchedEffect(layer, paused, isResumed, isActiveSheet) {
+        if (paused || !isResumed || !isActiveSheet) return@LaunchedEffect
         // Resume after background: do not let the first tick jump.
         simulation.lastTickMs = null
         var lastFrameMs = 0L
@@ -410,12 +450,12 @@ fun WinterSnowfall(
                     simulation = simulation,
                     layer = layer,
                     nowMs = nowMs,
-                    density = density,
-                    sizeMultiplier = sizeMultiplier,
-                    countMultiplier = countMultiplier,
-                    speedMultiplier = speedMultiplier,
-                    tiltEnabled = effectiveTiltEnabled,
-                    tiltIntensity = tiltIntensity,
+                    density = currentDensity,
+                    sizeMultiplier = currentSize,
+                    countMultiplier = currentCount,
+                    speedMultiplier = currentSpeed,
+                    tiltEnabled = currentTilt,
+                    tiltIntensity = currentTiltIntensity,
                     displayRotation = view.display?.rotation ?: Surface.ROTATION_0,
                 )
                 frame = nowMs
@@ -423,6 +463,7 @@ fun WinterSnowfall(
         }
     }
 
+    if (!isActiveSheet) return
     Canvas(
         modifier = modifier
             .clearAndSetSemantics { }
@@ -673,14 +714,9 @@ private fun tickSnow(
     }
     if (dt <= 0f) return
 
-    // Default ~140 flakes on a phone screen (base = old 50%
-    // effect), scaled by the count setting (iOS targetFlakeCount)
-    // and by canvas area, so a small dialog canvas does not get a
-    // full-screen blizzard packed into it.
-    val areaScale = ((width / density) * (height / density) /
-        (390f * 844f)).coerceIn(0.08f, 1f)
-    val targetCount = Math.round(140f * countMultiplier * areaScale)
-        .coerceAtLeast(8)
+    // iOS 固定基准：默认同屏约 140 粒（基础值按原 50% 效果定），
+    // 只乘数量设置，不按画布面积缩放——弹窗小画布也照 iOS 同数。
+    val targetCount = Math.round(140f * countMultiplier).coerceAtLeast(1)
     if (!simulation.seeded) {
         // Snow is already in the air on entry; card tops start clean
         // and only collect what actually lands.

@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CryptoKit
 import Foundation
 
 /// Imported local audio files (stage 2). Deliberately separate from
@@ -22,6 +23,9 @@ final class LocalMusicStore: ObservableObject {
         var durationMS: Int
         let byteCount: Int64
         let importedAt: Date
+        /// SHA-256 of file contents for de-duplication; nil in
+        /// indexes written before it existed.
+        var contentHash: String? = nil
 
         var track: Track {
             Track(localFileName: fileName, name: title, artist: artist,
@@ -31,13 +35,35 @@ final class LocalMusicStore: ObservableObject {
 
     enum ImportError: LocalizedError {
         case unreadable(String)
+        case unsupported(String)
+        case tooLarge(String)
 
         var errorDescription: String? {
             switch self {
             case .unreadable(let name):
                 return String(localized: "无法读取文件：\(name)")
+            case .unsupported(let name):
+                return String(localized: "不支持的音频格式：\(name)")
+            case .tooLarge(let name):
+                return String(localized: "文件过大，无法导入：\(name)")
             }
         }
+    }
+
+    private static let supportedExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "caf", "mp4", "ogg", "opus",
+    ]
+    private static let maxImportBytes: Int64 = 500 * 1024 * 1024
+
+    /// Index file names must be plain basenames inside Files/.
+    /// Anything with a path separator or dot segment is rejected,
+    /// so a tampered index can never point deletion (or playback)
+    /// at arbitrary sandbox files.
+    nonisolated static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 255
+            && name == URL(fileURLWithPath: name).lastPathComponent
+            && !name.contains("/") && !name.contains("\\")
+            && name != "." && name != ".."
     }
 
     @Published private(set) var items: [Item] = []
@@ -61,6 +87,7 @@ final class LocalMusicStore: ObservableObject {
             ?? KitePaths.applicationSupport.appendingPathComponent("LocalMusic", isDirectory: true)
         let loaded = ResilientJSON.loadArray(Item.self, from: indexURL)
         self.items = loaded.elements
+            .filter { Self.isSafeFileName($0.fileName) }
             .map { item in
                 var item = item
                 item.durationMS = min(max(item.durationMS, 0), 86_400_000)
@@ -71,13 +98,17 @@ final class LocalMusicStore: ObservableObject {
     }
 
     func fileURL(for item: Item) -> URL {
-        filesDirectory.appendingPathComponent(item.fileName)
+        // Unsafe names resolve to a non-existent file inside
+        // Files/ rather than escaping the directory.
+        let name = Self.isSafeFileName(item.fileName) ? item.fileName : ".invalid"
+        return filesDirectory.appendingPathComponent(name)
     }
 
     /// Resolves a local track back to its file, or nil when the file is
     /// gone (deleted outside the app, index restored without files…).
     func fileURL(forTrack track: Track) -> URL? {
-        guard let fileName = track.localFileName else { return nil }
+        guard let fileName = track.localFileName,
+              Self.isSafeFileName(fileName) else { return nil }
         let url = filesDirectory.appendingPathComponent(fileName)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -98,8 +129,14 @@ final class LocalMusicStore: ObservableObject {
 
     func delete(_ item: Item) {
         items.removeAll { $0.id == item.id }
-        try? FileManager.default.removeItem(at: fileURL(for: item))
-        persistIndex()
+        if Self.isSafeFileName(item.fileName) {
+            try? FileManager.default.removeItem(at: fileURL(for: item))
+        }
+        do { try persistIndex() } catch {
+            RunLogStore.shared.log(
+                "本地音乐索引写入失败：\(error.localizedDescription)",
+                level: .warning, category: "local-music")
+        }
     }
 
     func delete(atOffsets offsets: IndexSet) {
@@ -114,6 +151,19 @@ final class LocalMusicStore: ObservableObject {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
 
+        let ext = source.pathExtension.lowercased()
+        guard Self.supportedExtensions.contains(ext) else {
+            throw ImportError.unsupported(source.lastPathComponent)
+        }
+        let sourceSize = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            .map(Int64.init) ?? 0
+        guard sourceSize > 0 else {
+            throw ImportError.unreadable(source.lastPathComponent)
+        }
+        guard sourceSize <= Self.maxImportBytes else {
+            throw ImportError.tooLarge(source.lastPathComponent)
+        }
+
         let fileManager = FileManager.default
         do {
             try fileManager.createDirectory(at: filesDirectory,
@@ -127,33 +177,64 @@ final class LocalMusicStore: ObservableObject {
             existing: Set(items.map(\.fileName))
         )
         let destination = filesDirectory.appendingPathComponent(storedName)
+        // Copy + hash off the main actor; a large file must not
+        // freeze the UI. Security scope stays open across the await.
+        let contentHash: String
         do {
-            if fileManager.fileExists(atPath: destination.path) {
-                try fileManager.removeItem(at: destination)
-            }
-            try fileManager.copyItem(at: source, to: destination)
+            contentHash = try await Task.detached(priority: .utility) {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.copyItem(at: source, to: destination)
+                let handle = try FileHandle(forReadingFrom: destination)
+                defer { try? handle.close() }
+                var hasher = SHA256()
+                while let chunk = try handle.read(upToCount: 1024 * 1024),
+                      !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                }
+                return hasher.finalize()
+                    .map { String(format: "%02x", $0) }.joined()
+            }.value
         } catch {
+            try? fileManager.removeItem(at: destination)
             throw ImportError.unreadable(source.lastPathComponent)
         }
 
+        // De-duplicate by content: importing the same file twice
+        // returns the existing item instead of a second copy.
+        if let existing = items.first(where: { $0.contentHash == contentHash }) {
+            try? fileManager.removeItem(at: destination)
+            return existing
+        }
+
         let attributes = try? fileManager.attributesOfItem(atPath: destination.path)
-        let byteCount = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let byteCount = (attributes?[.size] as? NSNumber)?.int64Value ?? sourceSize
         let metadata = await Self.readMetadata(from: destination)
 
         let fallbackTitle = source.deletingPathExtension().lastPathComponent
         let item = Item(
             id: UUID(),
             fileName: storedName,
-            title: metadata.title ?? fallbackTitle,
-            artist: metadata.artist ?? "",
-            album: metadata.album ?? "",
+            title: String((metadata.title ?? fallbackTitle).prefix(500)),
+            artist: String((metadata.artist ?? "").prefix(500)),
+            album: String((metadata.album ?? "").prefix(500)),
             durationMS: metadata.durationMS,
             byteCount: byteCount,
-            importedAt: Date()
+            importedAt: Date(),
+            contentHash: contentHash
         )
         items.append(item)
         items.sort { $0.importedAt < $1.importedAt }
-        persistIndex()
+        do {
+            try persistIndex()
+        } catch {
+            // Roll back: an item that cannot be persisted must not
+            // appear imported and then vanish (or orphan its file).
+            items.removeAll { $0.id == item.id }
+            try? fileManager.removeItem(at: destination)
+            throw ImportError.unreadable(source.lastPathComponent)
+        }
         return item
     }
 
@@ -205,18 +286,13 @@ final class LocalMusicStore: ObservableObject {
 
     // MARK: - Index persistence
 
-    private func persistIndex() {
-        guard safeToPersist else { return }
-        do {
-            try FileManager.default.createDirectory(at: directory,
-                                                    withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(items)
-            try data.write(to: indexURL, options: .atomic)
-        } catch {
-            // The files are already copied; a failed index write is
-            // surfaced by the items simply not surviving a relaunch.
-            RunLogStore.shared.log("本地音乐索引写入失败：\(error.localizedDescription)",
-                                   level: .warning, category: "local-music")
+    private func persistIndex() throws {
+        guard safeToPersist else {
+            throw ImportError.unreadable("index.json")
         }
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(items)
+        try data.write(to: indexURL, options: .atomic)
     }
 }

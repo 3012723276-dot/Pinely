@@ -125,7 +125,7 @@ struct StorageSpaceView: View {
             Section {
                 usageRow("应用数据", icon: "internaldrive", category: .appData)
             } footer: {
-                Text("应用、歌词、离线封面与账号资料。")
+                Text("歌词、离线封面与账号资料（不含应用本体）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,17 +151,33 @@ struct StorageSpaceView: View {
         }
         #else
         .task(id: [settings.enableAudioCache ? (settings.audioCacheAutomatic ? -1 : settings.audioCacheSizeMB) : 0]) {
+            // Opening this page must not evict cache: only read
+            // the effective limit for display. Enforcement runs
+            // when the user actually changes the limit below.
             guard settings.enableAudioCache else { await DownloadManager.shared.refreshCachedTracks(); return }
             let limit = await settings.effectiveAudioCacheSizeMB(refresh: true)
             automaticLimitMB = settings.audioCacheAutomatic ? limit : nil
-            try? await AudioCache.shared.enforce(maximumSizeMB: limit)
             await DownloadManager.shared.refreshCachedTracks()
             await model.reload()
         }
+        .onChange(of: settings.audioCacheSizeMB) { _ in enforceCacheLimit() }
+        .onChange(of: settings.audioCacheAutomatic) { _ in enforceCacheLimit() }
         #endif
     }
 
     private var busy: Bool { model.isLoading || model.isClearing }
+
+    #if os(iOS)
+    private func enforceCacheLimit() {
+        guard settings.enableAudioCache else { return }
+        Task {
+            let limit = await settings.effectiveAudioCacheSizeMB(refresh: true)
+            try? await AudioCache.shared.enforce(maximumSizeMB: limit)
+            await DownloadManager.shared.refreshCachedTracks()
+            await model.reload()
+        }
+    }
+    #endif
     #if os(iOS)
     /// Tag 0 is the automatic limit; the rest are megabytes.
     private var cacheLimitSelection: Binding<Int> {

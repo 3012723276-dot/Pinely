@@ -20,6 +20,7 @@ final class SearchViewModel: ObservableObject {
     @Published var playlists: [PlaylistSummary] = []
     @Published var isLoading = false
     @Published var loadedTabs: Set<Tab> = []
+    private var generation = 0
 
     init(query: String) {
         self.query = query
@@ -27,6 +28,7 @@ final class SearchViewModel: ObservableObject {
 
     func setQuery(_ newQuery: String) {
         guard newQuery != query else { return }
+        generation += 1
         query = newQuery
         loadedTabs.removeAll()
         songs = []
@@ -39,30 +41,60 @@ final class SearchViewModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !loadedTabs.contains(tab) else { return }
+        generation += 1
+        let ticket = generation
+        let requestedQuery = trimmed
         isLoading = true
-        defer { isLoading = false }
-        loadedTabs.insert(tab)
+        defer { if ticket == generation { isLoading = false } }
+        // Failure must not mark loaded: only insert on
+        // a successful response for this generation.
 
+        func current() -> Bool {
+            ticket == generation
+                && query.trimmingCharacters(
+                    in: .whitespacesAndNewlines) == requestedQuery
+                && !Task.isCancelled
+        }
         switch tab {
         case .all:
             async let songsTask = try? NeteaseAPI.search(trimmed, type: .songs, limit: 12)
             async let artistsTask = try? NeteaseAPI.search(trimmed, type: .artists, limit: 10)
             async let albumsTask = try? NeteaseAPI.search(trimmed, type: .albums, limit: 10)
             async let playlistsTask = try? NeteaseAPI.search(trimmed, type: .playlists, limit: 10)
-            songs = (await songsTask)?.songs ?? []
-            artists = (await artistsTask)?.artists ?? []
-            albums = (await albumsTask)?.albums ?? []
-            playlists = (await playlistsTask)?.playlists ?? []
+            let (s, a, al, p) = await (songsTask, artistsTask,
+                                       albumsTask, playlistsTask)
+            guard current() else { return }
+            if s == nil, a == nil, al == nil, p == nil { return }
+            songs = s?.songs ?? []
+            artists = a?.artists ?? []
+            albums = al?.albums ?? []
+            playlists = p?.playlists ?? []
+            loadedTabs.insert(tab)
         case .songs:
-            songs = (try? await NeteaseAPI.search(trimmed, type: .songs, limit: 100))?.songs ?? songs
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .songs, limit: 100),
+                  current() else { return }
+            songs = result.songs ?? []
+            loadedTabs.insert(tab)
         case .artists:
-            artists = (try? await NeteaseAPI.search(trimmed, type: .artists, limit: 50))?.artists ?? artists
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .artists, limit: 50),
+                  current() else { return }
+            artists = result.artists ?? []
+            loadedTabs.insert(tab)
         case .albums:
-            albums = (try? await NeteaseAPI.search(trimmed, type: .albums, limit: 50))?.albums ?? albums
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .albums, limit: 50),
+                  current() else { return }
+            albums = result.albums ?? []
+            loadedTabs.insert(tab)
         case .playlists:
-            playlists = (try? await NeteaseAPI.search(trimmed, type: .playlists, limit: 50))?.playlists ?? playlists
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .playlists, limit: 50),
+                  current() else { return }
+            playlists = result.playlists ?? []
+            loadedTabs.insert(tab)
         }
-    }
 }
 
 /// Stage 5 aggregate search sources (iOS). NetEase keeps the native

@@ -15,6 +15,18 @@ final class OfflineAudioDatabase {
             throw OfflineAudioError.database(message)
         }
         sqlite3_busy_timeout(handle, 5_000)
+        // A corrupt index file must be detected here so the caller
+        // can quarantine it (keeping a backup) and start a fresh
+        // index instead of failing every offline lookup forever.
+        let integrity = try statement("PRAGMA quick_check") { statement -> String in
+            guard sqlite3_step(statement) == SQLITE_ROW,
+                  let text = sqlite3_column_text(statement, 0)
+            else { throw failure() }
+            return String(cString: text)
+        }
+        guard integrity == "ok" else {
+            throw OfflineAudioError.database("Offline index is corrupt: \(integrity)")
+        }
         try execute("PRAGMA journal_mode=WAL")
         try execute("PRAGMA synchronous=FULL")
         let version = try statement("PRAGMA user_version") { statement -> Int32 in
@@ -42,6 +54,17 @@ final class OfflineAudioDatabase {
 
     func record(id: String) throws -> OfflineAudioRecord? {
         try records(sql: "SELECT payload FROM assets WHERE id=?", values: [id]).first
+    }
+
+    /// True when a row exists even if its payload no longer
+    /// decodes. Orphan cleanup must use this, or one corrupt row
+    /// would make its (still good) audio file look orphaned and
+    /// get it deleted.
+    func exists(id: String) throws -> Bool {
+        try statement("SELECT 1 FROM assets WHERE id=? LIMIT 1") { stmt in
+            try bind(id, to: stmt, at: 1)
+            return sqlite3_step(stmt) == SQLITE_ROW
+        }
     }
 
     func records(scope: String, trackID: Int) throws -> [OfflineAudioRecord] {
@@ -79,7 +102,13 @@ final class OfflineAudioDatabase {
                 if result == SQLITE_DONE { return rows }
                 guard result == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) else { throw failure() }
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
-                rows.append(try JSONDecoder().decode(OfflineAudioRecord.self, from: data))
+                // One corrupt payload must not take down the whole
+                // library: skip that row, keep the rest. The row
+                // itself stays (see exists(id:)) so its file is
+                // preserved for possible manual recovery.
+                if let record = try? JSONDecoder().decode(OfflineAudioRecord.self, from: data) {
+                    rows.append(record)
+                }
             }
         }
     }

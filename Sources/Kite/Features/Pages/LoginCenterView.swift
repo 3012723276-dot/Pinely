@@ -400,6 +400,7 @@ struct QishuiLoginView: View {
     @State private var saveError: String?
     @State private var qrImage: UIImage?
     @State private var qrSessionID = UUID()
+    @State private var loginGeneration = 0
     @State private var pcDevice: SodaMusicClient.PCDevice?
     @State private var qrStatus = ""
     /// Beta18: risk-block / polling-failure status renders
@@ -433,7 +434,8 @@ struct QishuiLoginView: View {
     @State private var challenge2046 = false
 
     var body: some View {
-        ZStack {
+        let currentSession = session
+        return ZStack {
             // Isolated SDK web view driving the PC QR flow;
             // native UI renders the QR it posts. Full-size
             // behind the native UI (a 1x1 frame gave bdms a
@@ -445,6 +447,7 @@ struct QishuiLoginView: View {
                     device: pcDevice,
                     session: session,
                     onQR: { url in
+                        guard session === currentSession else { return }
                         qrImage = Self.qrImage(for: url)
                         qrStatus = ""
                         qrStatusIsError = false
@@ -458,10 +461,12 @@ struct QishuiLoginView: View {
                             category: "qishui")
                     },
                     onStatus: { text, isError in
+                        guard session === currentSession else { return }
                         qrStatus = text
                         qrStatusIsError = isError
                     },
                     onConfirmed: { header in
+                        guard session === currentSession else { return }
                         guard !finished, !cancelled else { return }
                         finished = true
                         challengeVisible = false
@@ -482,6 +487,7 @@ struct QishuiLoginView: View {
                         }
                     },
                     onError: { message in
+                        guard session === currentSession else { return }
                         qrStatusIsError = true
                         qrStatus = message
                         challengeVisible = false
@@ -716,6 +722,8 @@ struct QishuiLoginView: View {
     }
 
     private func startPCLogin(resetDevice: Bool = false) async {
+        loginGeneration += 1
+        let generation = loginGeneration
         cancelled = false
         qrStatus = ""
         qrStatusIsError = false
@@ -733,9 +741,13 @@ struct QishuiLoginView: View {
         session = SodaPCLoginSession()
         qrSessionID = UUID()
         do {
-            pcDevice = try await SodaMusicClient.pcDevice(
+            let device = try await SodaMusicClient.pcDevice(
                 forceNew: resetDevice)
+            guard generation == loginGeneration,
+                  !cancelled else { return }
+            pcDevice = device
         } catch {
+            guard generation == loginGeneration else { return }
             qrStatusIsError = true
             qrStatus = String(localized:
                 "二维码获取失败，点刷新重试")
@@ -1079,13 +1091,26 @@ private struct SodaPCLoginWebView: UIViewRepresentable {
             self.onChallenge2046 = onChallenge2046
         }
 
+        /// Only our main-frame page (exact origin
+        /// https://api.qishui.com) may use the bridges;
+        /// an iframe (verify component / ad / injected
+        /// frame) must not post confirmed/proxy messages.
+        private func isTrustedFrame(_ message: WKScriptMessage) -> Bool {
+            let frame = message.frameInfo
+            guard frame.isMainFrame else { return false }
+            let origin = frame.securityOrigin
+            return origin.protocol == "https"
+                && origin.host == "api.qishui.com"
+                && (origin.port == 0 || origin.port == 443)
+        }
+
         // MARK: Page messages
 
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
-            guard !cancelled,
+            guard !cancelled, isTrustedFrame(message),
                   let body = message.body as? [String: Any],
                   let type = body["type"] as? String
             else { return }
@@ -1396,15 +1421,19 @@ private struct SodaPCLoginWebView: UIViewRepresentable {
                     replyHandler(text, nil)
                 }
             }
-            guard !cancelled,
+            guard !cancelled, isTrustedFrame(message),
                   let body = message.body as? [String: Any],
                   let method = (body["method"] as? String)?
                       .uppercased(),
-                  ["GET", "POST", "PUT"].contains(method),
+                  ["GET", "POST"].contains(method),
                   let rawURL = body["url"] as? String,
+                  rawURL.utf8.count <= 8192,
                   let url = URL(string: rawURL),
                   url.scheme?.lowercased() == "https",
                   url.user == nil, url.password == nil,
+                  url.port == nil || url.port == 443,
+                  url.fragment == nil,
+                  !url.path.contains(".."),
                   let host = url.host?.lowercased(),
                   SodaVerifyURLPolicy.verifyProxyHosts
                       .contains(host)
@@ -1457,10 +1486,10 @@ private struct SodaPCLoginWebView: UIViewRepresentable {
                 for (key, value) in headers where forwarded < 32 {
                     let lower = key.lowercased()
                     let allowed = ["content-type", "accept",
-                                   "accept-language", "x-ss-stub"]
+                                   "accept-language", "x-ss-stub",
+                                   "x-tt-passport-verify-portrait",
+                                   "x-tt-passport-csrf-token"]
                         .contains(lower)
-                        || lower.hasPrefix("x-tt-")
-                        || lower.hasPrefix("x-bd-")
                     guard allowed,
                           let text = value as? String,
                           text.count <= 4096,
@@ -1523,12 +1552,18 @@ private struct SodaPCLoginWebView: UIViewRepresentable {
         private static func cookieDomainMatches(
             host: String, cookieDomain: String
         ) -> Bool {
-            let domain = cookieDomain.lowercased()
-                .trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            return !domain.isEmpty
-                && (host == domain
-                    || host.hasSuffix("." + domain))
+            var domain = cookieDomain.lowercased()
+            if domain.hasPrefix(".") { domain.removeFirst() }
+            // Public-suffix guard: "com"/"com.cn" style
+            // domains must never scope cookies broadly.
+            let labels = domain.split(separator: ".")
+            guard labels.count >= 2,
+                  !["com.cn", "net.cn", "org.cn", "co.jp",
+                    "co.uk", "com.hk", "com.tw"]
+                    .contains(domain)
+            else { return false }
+            return host == domain
+                || host.hasSuffix("." + domain)
         }
 
         /// Ephemeral, cookie-less (cookies are attached

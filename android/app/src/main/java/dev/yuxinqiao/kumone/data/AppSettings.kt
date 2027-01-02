@@ -92,8 +92,25 @@ class AppSettings(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // 类型不一致安全读: 备份恢复/旧版本写错类型时 getString/
+    // getBoolean 等直接抛 ClassCastException, 设置一构造就崩
+    // 整个 App。按 prefs.all 的实际类型取, 对不上回默认值
+    // (下一次 update 会把该键写回正确类型)。
+    private fun safeString(key: String, default: String?): String? =
+        prefs.all[key] as? String ?: default
+
+    private fun safeBoolean(key: String, default: Boolean): Boolean =
+        prefs.all[key] as? Boolean ?: default
+
+    private fun safeFloat(key: String, default: Float): Float =
+        (prefs.all[key] as? Number)?.toFloat()
+            ?.takeIf { it.isFinite() } ?: default
+
+    private fun safeInt(key: String, default: Int): Int =
+        (prefs.all[key] as? Number)?.toInt() ?: default
+
     var audioQuality: AudioQuality by mutableStateOf(
-        AudioQuality.fromRaw(prefs.getString(KEY_QUALITY, null)),
+        AudioQuality.fromRaw(safeString(KEY_QUALITY, null)),
     )
         private set
 
@@ -103,7 +120,7 @@ class AppSettings(context: Context) {
     }
 
     var appearance: AppAppearance by mutableStateOf(
-        AppAppearance.fromRaw(prefs.getString(KEY_APPEARANCE, null)),
+        AppAppearance.fromRaw(safeString(KEY_APPEARANCE, null)),
     )
         private set
 
@@ -114,7 +131,7 @@ class AppSettings(context: Context) {
 
     /** Explicit in-app language, or null to follow the system (iOS semantics). */
     var appLanguage: AppLanguage? by mutableStateOf(
-        AppLanguage.fromCode(prefs.getString(KEY_LANGUAGE, null)),
+        AppLanguage.fromCode(safeString(KEY_LANGUAGE, null)),
     )
         private set
 
@@ -126,7 +143,7 @@ class AppSettings(context: Context) {
     }
 
     var nowPlayingMode: NowPlayingMode by mutableStateOf(
-        NowPlayingMode.fromRaw(prefs.getString(KEY_NOW_PLAYING_MODE, null)),
+        NowPlayingMode.fromRaw(safeString(KEY_NOW_PLAYING_MODE, null)),
     )
         private set
 
@@ -136,7 +153,7 @@ class AppSettings(context: Context) {
     }
 
     var lyricsAnnotation: LyricsAnnotation by mutableStateOf(
-        LyricsAnnotation.fromRaw(prefs.getString(KEY_ANNOTATION, null)),
+        LyricsAnnotation.fromRaw(safeString(KEY_ANNOTATION, null)),
     )
         private set
 
@@ -168,16 +185,16 @@ class AppSettings(context: Context) {
     // just the master switch; turning it back on re-enables the
     // cover-flow switch by default (still manually switchable after).
     var winterSnowfall: Boolean by mutableStateOf(
-        prefs.getBoolean(KEY_WINTER_SNOWFALL, true),
+        safeBoolean(KEY_WINTER_SNOWFALL, true),
     ); private set
     var winterSnowfallCoverFlow: Boolean by mutableStateOf(
-        prefs.getBoolean(KEY_WINTER_SNOWFALL, true) &&
-            prefs.getBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true),
+        safeBoolean(KEY_WINTER_SNOWFALL, true) &&
+            safeBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true),
     ); private set
     var winterSnowfallTilt: Boolean by boolState(KEY_WINTER_SNOWFALL_TILT, true); private set
     var winterSnowfallTiltIntensity: Float by mutableStateOf(
         normalizedSnowfallValue(
-            prefs.getFloat(KEY_WINTER_SNOWFALL_TILT_INTENSITY, 1f),
+            safeFloat(KEY_WINTER_SNOWFALL_TILT_INTENSITY, 1f),
         ),
     ); private set
     var winterSnowfallSize: Float by mutableStateOf(
@@ -187,21 +204,21 @@ class AppSettings(context: Context) {
         rebasedSnowfallValue(KEY_WINTER_SNOWFALL_COUNT),
     ); private set
     var winterSnowfallSpeed: Float by mutableStateOf(
-        normalizedSnowfallValue(prefs.getFloat(KEY_WINTER_SNOWFALL_SPEED, 1f)),
+        normalizedSnowfallValue(safeFloat(KEY_WINTER_SNOWFALL_SPEED, 1f)),
     ); private set
 
     init {
         // Master off must not leave cover-flow snow stored on (iOS
         // init correction, written back).
         if (!winterSnowfall &&
-            prefs.getBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true)
+            safeBoolean(KEY_WINTER_SNOWFALL_COVER_FLOW, true)
         ) {
             putBool(KEY_WINTER_SNOWFALL_COVER_FLOW, false)
         }
         // Size/count base rebased (old 50% effect = new 100%): one-time
         // x2 conversion of any stored value, then mark rebased (iOS
         // settings.winterSnowfallRebased20261227, same key/logic).
-        if (!prefs.getBoolean(KEY_WINTER_SNOWFALL_REBASED, false)) {
+        if (!safeBoolean(KEY_WINTER_SNOWFALL_REBASED, false)) {
             prefs.edit()
                 .putFloat(KEY_WINTER_SNOWFALL_SIZE, winterSnowfallSize)
                 .putFloat(KEY_WINTER_SNOWFALL_COUNT, winterSnowfallCount)
@@ -263,8 +280,8 @@ class AppSettings(context: Context) {
      *  (iOS rebasedSnowfallValue); no stored value = default 100%. */
     private fun rebasedSnowfallValue(key: String): Float {
         if (!prefs.contains(key)) return 1f
-        val stored = prefs.getFloat(key, 1f)
-        val rebased = prefs.getBoolean(KEY_WINTER_SNOWFALL_REBASED, false)
+        val stored = safeFloat(key, 1f)
+        val rebased = safeBoolean(KEY_WINTER_SNOWFALL_REBASED, false)
         return normalizedSnowfallValue(if (rebased) stored else stored * 2f)
     }
 
@@ -308,12 +325,12 @@ class AppSettings(context: Context) {
     }
 
     var mainWindowAmbientBackgroundIntensity: Float by mutableStateOf(
-        prefs.getFloat(KEY_AMBIENT_INTENSITY, 1f).coerceIn(0.5f, 1.5f),
+        normalizedAmbientIntensity(safeFloat(KEY_AMBIENT_INTENSITY, 1f)),
     )
         private set
 
     fun updateMainWindowAmbientBackgroundIntensity(value: Float) {
-        val bounded = value.coerceIn(0.5f, 1.5f)
+        val bounded = normalizedAmbientIntensity(value)
         mainWindowAmbientBackgroundIntensity = bounded
         prefs.edit().putFloat(KEY_AMBIENT_INTENSITY, bounded).apply()
     }
@@ -323,7 +340,7 @@ class AppSettings(context: Context) {
      * via LocalDensity in PinelyTheme. 0.5–2.0 in 5% steps, default 1.
      */
     var uiScale: Float by mutableStateOf(
-        normalizedUiScale(prefs.getFloat(KEY_UI_SCALE, 1f)),
+        normalizedUiScale(safeFloat(KEY_UI_SCALE, 1f)),
     )
         private set
 
@@ -339,7 +356,7 @@ class AppSettings(context: Context) {
      * steps, default 8dp.
      */
     var bottomBarLiftDp: Int by mutableStateOf(
-        prefs.getInt(KEY_BOTTOM_BAR_LIFT, DEFAULT_BOTTOM_BAR_LIFT_DP)
+        safeInt(KEY_BOTTOM_BAR_LIFT, DEFAULT_BOTTOM_BAR_LIFT_DP)
             .coerceIn(BOTTOM_BAR_LIFT_MIN_DP, BOTTOM_BAR_LIFT_MAX_DP),
     )
         private set
@@ -357,7 +374,7 @@ class AppSettings(context: Context) {
      * URI) is what persists, so revoking gallery access cannot break it.
      */
     var customBackgroundPath: String? by mutableStateOf(
-        prefs.getString(KEY_CUSTOM_BACKGROUND, null),
+        safeString(KEY_CUSTOM_BACKGROUND, null),
     )
         private set
 
@@ -373,7 +390,7 @@ class AppSettings(context: Context) {
     }
 
     var audioCacheSizeMB: Int by mutableStateOf(
-        normalizedAudioCacheSizeMB(prefs.getInt(KEY_AUDIO_CACHE_SIZE, DEFAULT_CACHE_MB)),
+        normalizedAudioCacheSizeMB(safeInt(KEY_AUDIO_CACHE_SIZE, DEFAULT_CACHE_MB)),
     )
         private set
 
@@ -390,8 +407,8 @@ class AppSettings(context: Context) {
      * manual off never bounces back.
      */
     private fun migratedShowMembershipBadge(): Boolean {
-        if (prefs.getBoolean(KEY_MEMBERSHIP_BADGE_DEFAULT_ON, false)) {
-            return prefs.getBoolean(KEY_MEMBERSHIP_BADGE, true)
+        if (safeBoolean(KEY_MEMBERSHIP_BADGE_DEFAULT_ON, false)) {
+            return safeBoolean(KEY_MEMBERSHIP_BADGE, true)
         }
         prefs.edit()
             .putBoolean(KEY_MEMBERSHIP_BADGE, true)
@@ -403,8 +420,8 @@ class AppSettings(context: Context) {
     /** 「启用插件音源」默认开启 (iOS v0.1.9): one-time force-on for
      *  upgraders who had it stored off; manual off afterwards stays off. */
     private fun migratedEnablePluginAudioSources(): Boolean {
-        if (prefs.getBoolean(KEY_PLUGIN_SOURCES_DEFAULT_ON, false)) {
-            return prefs.getBoolean(KEY_PLUGIN_SOURCES, true)
+        if (safeBoolean(KEY_PLUGIN_SOURCES_DEFAULT_ON, false)) {
+            return safeBoolean(KEY_PLUGIN_SOURCES, true)
         }
         prefs.edit()
             .putBoolean(KEY_PLUGIN_SOURCES, true)
@@ -414,7 +431,7 @@ class AppSettings(context: Context) {
     }
 
     private fun boolState(key: String, default: Boolean) =
-        mutableStateOf(prefs.getBoolean(key, default))
+        mutableStateOf(safeBoolean(key, default))
 
     private fun putBool(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).apply()
@@ -480,18 +497,28 @@ class AppSettings(context: Context) {
         const val SNOWFALL_MIN = 0.5f
         const val SNOWFALL_MAX = 2f
 
-        /** Clamp to 50%–200% and snap to the 1% ladder (iOS step 0.01). */
-        fun normalizedSnowfallValue(value: Float): Float =
-            (Math.round(value.coerceIn(SNOWFALL_MIN, SNOWFALL_MAX) * 100f) / 100f)
+        /** 背景强度 50%–150%; NaN/无穷回默认 100% (coerceIn
+         *  钳不住 NaN, NaN 进 alpha/滑杆直接崩)。 */
+        fun normalizedAmbientIntensity(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(0.5f, 1.5f) else 1f
+
+        /** Clamp to 50%–200% and snap to the 1% ladder (iOS step 0.01).
+         *  NaN/无穷回默认 100%, 不许把 NaN 存回去。 */
+        fun normalizedSnowfallValue(value: Float): Float {
+            if (!value.isFinite()) return 1f
+            return (Math.round(value.coerceIn(SNOWFALL_MIN, SNOWFALL_MAX) * 100f) / 100f)
                 .coerceIn(SNOWFALL_MIN, SNOWFALL_MAX)
+        }
 
         const val UI_SCALE_MIN = 0.5f
         const val UI_SCALE_MAX = 2f
 
-        /** Snap to the 5% ladder (0.50, 0.55, …, 2.00). */
-        fun normalizedUiScale(value: Float): Float =
-            (Math.round(value.coerceIn(UI_SCALE_MIN, UI_SCALE_MAX) * 20f) / 20f)
+        /** Snap to the 5% ladder (0.50, 0.55, …, 2.00). NaN 回 1。 */
+        fun normalizedUiScale(value: Float): Float {
+            if (!value.isFinite()) return 1f
+            return (Math.round(value.coerceIn(UI_SCALE_MIN, UI_SCALE_MAX) * 20f) / 20f)
                 .coerceIn(UI_SCALE_MIN, UI_SCALE_MAX)
+        }
 
         fun normalizedAudioCacheSizeMB(value: Int): Int {
             val bounded = value.coerceIn(CACHE_MIN_MB, CACHE_MAX_MB)

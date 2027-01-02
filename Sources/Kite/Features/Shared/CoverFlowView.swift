@@ -120,10 +120,17 @@ struct CoverFlowView: View {
             let clampedPosition = min(
                 max(position, 0), Double(max(items.count - 1, 0)))
             ZStack {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    let distance = CoverFlowMath.distance(
-                        index: index, centredPosition: clampedPosition)
-                    if abs(distance) <= 4.5 {
+                // Windowed rendering: only covers near the centre
+                // are built. Enumerating the whole list every frame
+                // made large playlists O(n) per drag frame.
+                let centre = Int(clampedPosition.rounded())
+                let lower = max(0, centre - 5)
+                let upper = min(items.count - 1, centre + 5)
+                if !items.isEmpty {
+                    ForEach(lower...upper, id: \.self) { index in
+                        let item = items[index]
+                        let distance = CoverFlowMath.distance(
+                            index: index, centredPosition: clampedPosition)
                         cover(item, index: index, size: coverSize, distance: distance)
                             .offset(x: CGFloat(distance * stride))
                             .zIndex(100 - abs(distance))
@@ -136,6 +143,13 @@ struct CoverFlowView: View {
             .gesture(dragGesture(coverSize: coverSize))
             .accessibilityElement(children: .contain)
             .accessibilityLabel("封面流")
+        }
+        .onChange(of: items.first?.id) { _ in
+            // A different list (not just appended items) resets
+            // scroll state instead of landing mid-list.
+            position = 0
+            dragStartPosition = nil
+            lastHapticIndex = 0
         }
         .onChange(of: items.count) { count in
             let clamped = min(max(position, 0),
@@ -161,8 +175,11 @@ struct CoverFlowView: View {
                     // 横屏封面流只让正中那张封面顶边接雪：
                     // 侧边封面是转过去的，顶边位置对不上，
                     // 雪积上去会悬空。滑走时积雪清掉，
-                    // 新的正中封面重新等雪落下来积。
-                    .snowLandingSurface(enabled: abs(distance) < 0.5)
+                    // 新的正中封面重新等雪落下来积。阈值收紧到
+                    // 0.1：登记 frame 是未变换的，scale/rotation3D
+                    // 在 distance 0.5 时已把视觉顶边挪开数 pt，
+                    // 积雪会对不上；0.1 内偏差 <1pt。
+                    .snowLandingSurface(enabled: abs(distance) < 0.1)
                 // Floor reflection: flipped copy fading out under the cover.
                 artwork(item, size: size)
                     .scaleEffect(x: 1, y: -1)
@@ -223,7 +240,7 @@ struct CoverFlowView: View {
     private func artwork(_ item: CoverFlowItem, size: CGFloat) -> some View {
         Group {
             if let platformID = item.likedCoverPlatformID,
-               let data = likedCovers.covers[platformID],
+               let data = likedCovers.cover(for: platformID),
                let image = UIImage(data: data) {
                 Image(uiImage: image)
                     .resizable()

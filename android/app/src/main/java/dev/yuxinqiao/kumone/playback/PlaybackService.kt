@@ -23,14 +23,21 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import dev.yuxinqiao.kumone.MainActivity
+import dev.yuxinqiao.kumone.data.plugins.PrivateHostGuard
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Background playback service. The media notification (with transport
@@ -70,14 +77,11 @@ class PlaybackService : MediaSessionService() {
         // which surfaced as 网易云的歌播不了 while resolve succeeded.
         // (Cleartext itself stays blocked by network_security_config;
         // resolvers https-upgrade stream URLs before handing them over.)
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(
-                "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
-            )
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(8_000)
+        // 自定义 HTTP DataSource 手动跟重定向: DefaultHttpDataSource
+        // 内部自动跟跳, 公网 CDN 302 到私有/回环地址时请求已经
+        // 发出去了才知道。手动逐跳校验 Location, 私有/回环
+        // 直接拒绝不发请求 (初始 URL 同样校验)。
+        val httpFactory = DataSource.Factory { GuardedHttpDataSource() }
         // DefaultDataSource dispatches by scheme: http(s) goes to
         // httpFactory, file/content/asset go to their own sources.
         // Passing httpFactory alone sent Soda's decrypted local
@@ -190,30 +194,22 @@ private class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
     private var lastNavState: Pair<Boolean, Boolean>? = null
 
     /**
-     * Whether manual next/previous would actually move, mirroring
-     * PlayerEngine.nextIndex()/previous() by queue position:
-     * - single-track (or empty) queue: neither direction, whatever
-     *   repeat/shuffle say — there is no other track to move to;
-     * - shuffle with 2+ tracks: both (next draws another track,
-     *   previous pops history or draws another);
-     * - repeat-all with 2+ tracks: both (wraps at either end);
-     * - ordinary queues: next always wraps at the tail and replays
-     *   the list, whatever the repeat mode (manual next ignores
-     *   repeat-one), so next stays lit; previous only past the head;
-     * - roaming batches: next only before the tail — at the tail the
-     *   roaming page refills, and the engine has nowhere to advance.
+     * Whether manual next/previous would actually do something,
+     * mirroring the in-app player buttons exactly: with a
+     * non-empty queue both directions always act — previous at
+     * the head restarts the track (wraps under loop-all and in
+     * shuffle order), next at the tail wraps and replays the
+     * whole list, a single track restarts itself, and at a
+     * roaming tail next refills the next batch. The old greying
+     * (head previous, single-track next, roaming-tail next
+     * disabled) contradicted the in-app UI, where the same taps
+     * worked.
      */
     private fun navState(): Pair<Boolean, Boolean> {
         val engine = PlayerEngine.activeInstance
             ?: return false to false
-        val size = engine.queue.size
-        if (size <= 1) return false to false
-        if (engine.shuffle || engine.repeatMode == RepeatMode.ALL) {
-            return true to true
-        }
-        val index = engine.currentIndex
-        val hasNext = !engine.isRoamingMode || index in 0 until size - 1
-        return (index > 0) to hasNext
+        val hasQueue = engine.queue.isNotEmpty()
+        return hasQueue to hasQueue
     }
 
     private val hasPrevious: Boolean get() = navState().first
@@ -426,5 +422,170 @@ private class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
     override fun removeListener(listener: Player.Listener) {
         val wrapper = listenerWrappers.remove(listener) ?: listener
         super.removeListener(wrapper)
+    }
+}
+
+/**
+ * HTTP data source with manual redirect handling: every hop
+ * (initial URL and each Location) is checked against
+ * [PrivateHostGuard] BEFORE the request is sent, so a public
+ * stream URL cannot bounce ExoPlayer into a private/loopback
+ * address. Cross-protocol http<->https redirects stay allowed
+ * (music CDNs do that; cleartext itself is blocked by the
+ * network security config for the initial load path).
+ *
+ * Residual: DNS rebinding — a public hostname resolving to a
+ * private address is not caught (same limit as the resolver-side
+ * guard); that needs resolve-then-pin, which HttpURLConnection
+ * cannot do.
+ */
+private class GuardedHttpDataSource : BaseDataSource(true) {
+
+    private var connection: HttpURLConnection? = null
+    private var input: InputStream? = null
+    private var currentUri: android.net.Uri? = null
+    private var remaining: Long = C.LENGTH_UNSET.toLong()
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        var url = dataSpec.uri.toString()
+        var method = when (dataSpec.httpMethod) {
+            DataSpec.HTTP_METHOD_POST -> "POST"
+            DataSpec.HTTP_METHOD_HEAD -> "HEAD"
+            else -> "GET"
+        }
+        var hops = 0
+        while (true) {
+            if (PrivateHostGuard.isPrivateUrl(url)) {
+                throw IOException("拒绝私有/回环播放地址")
+            }
+            val conn = (URL(url).openConnection() as HttpURLConnection)
+                .apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    requestMethod = method
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    // Length accounting below assumes identity
+                    // encoding; transparent gzip would break it.
+                    setRequestProperty("Accept-Encoding", "identity")
+                    dataSpec.httpRequestHeaders.forEach { (name, value) ->
+                        setRequestProperty(name, value)
+                    }
+                    if (dataSpec.position > 0 || dataSpec.length >= 0) {
+                        val end = if (dataSpec.length >= 0) {
+                            (dataSpec.position + dataSpec.length - 1)
+                                .toString()
+                        } else {
+                            ""
+                        }
+                        setRequestProperty(
+                            "Range",
+                            "bytes=${dataSpec.position}-$end",
+                        )
+                    }
+                    val body = dataSpec.httpBody
+                    if (body != null && method == "POST") {
+                        doOutput = true
+                        outputStream.use { it.write(body) }
+                    }
+                }
+            val code = conn.responseCode
+            if (code in REDIRECT_CODES) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank() || ++hops > MAX_REDIRECTS) {
+                    throw IOException("播放地址重定向异常（HTTP $code）")
+                }
+                // Resolve relative Locations against the current URL;
+                // the loop head re-checks the target for private
+                // hosts before any request goes out.
+                url = URL(URL(url), location).toString()
+                if (code == 303) method = "GET"
+                continue
+            }
+            if (code !in 200..299) {
+                conn.disconnect()
+                throw IOException("播放地址请求失败（HTTP $code）")
+            }
+            connection = conn
+            currentUri = android.net.Uri.parse(url)
+            val stream = conn.inputStream
+            input = stream
+            remaining = when {
+                dataSpec.length >= 0 -> dataSpec.length
+                conn.contentLengthLong >= 0 -> conn.contentLengthLong
+                else -> C.LENGTH_UNSET.toLong()
+            }
+            // Server ignored Range and sent the whole file: skip
+            // to the requested position instead of feeding the
+            // extractor bytes from the wrong offset.
+            if (code == 200 && dataSpec.position > 0) {
+                var toSkip = dataSpec.position
+                val buffer = ByteArray(16 * 1024)
+                while (toSkip > 0) {
+                    val read = stream.read(
+                        buffer, 0,
+                        minOf(buffer.size.toLong(), toSkip).toInt(),
+                    )
+                    if (read < 0) break
+                    toSkip -= read
+                }
+                if (remaining != C.LENGTH_UNSET.toLong()) {
+                    remaining = (remaining - dataSpec.position)
+                        .coerceAtLeast(0L)
+                }
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return remaining
+        }
+    }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        if (length == 0) return 0
+        if (remaining == 0L) return C.RESULT_END_OF_INPUT
+        val stream = input ?: return C.RESULT_END_OF_INPUT
+        val toRead = if (remaining == C.LENGTH_UNSET.toLong()) {
+            length
+        } else {
+            minOf(length.toLong(), remaining).toInt()
+        }
+        val read = stream.read(buffer, offset, toRead)
+        if (read < 0) return C.RESULT_END_OF_INPUT
+        if (remaining != C.LENGTH_UNSET.toLong()) remaining -= read
+        bytesTransferred(read)
+        return read
+    }
+
+    override fun getUri(): android.net.Uri? = currentUri
+
+    override fun close() {
+        try {
+            input?.close()
+        } catch (_: Exception) {
+            // Closing a dead stream must not mask playback errors.
+        }
+        input = null
+        connection?.disconnect()
+        connection = null
+        currentUri = null
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+
+    private companion object {
+        const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
+        const val MAX_REDIRECTS = 10
+        val REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
     }
 }

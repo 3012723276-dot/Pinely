@@ -16,23 +16,73 @@ final class LikedCoverStore: ObservableObject {
         KitePaths.applicationSupport
             .appendingPathComponent("LikedCovers", isDirectory: true)
     }
-    private static func fileURL(for platformID: String) -> URL {
-        directory.appendingPathComponent("\(platformID)-liked.jpg")
+
+    /// Per-account key: platform + active account id.
+    /// Legacy platform-only cover applies only while the
+    /// platform has a single account.
+    static func resolvedKey(for platformID: String) -> String {
+        let accountID: String?
+        switch platformID {
+        case "qqmusic":
+            accountID = PlatformAccountStore.activeQQAccountID
+        case "qishui", "douyin":
+            accountID = PlatformAccountStore
+                .activeQishuiAccountID
+        case "netease":
+            accountID = AccountStore.shared.profile
+                .map { String($0.userId) }
+        default:
+            accountID = nil
+        }
+        guard let accountID, !accountID.isEmpty else {
+            return platformID
+        }
+        return "\(platformID)-\(accountID)"
+    }
+
+    private static func singleAccount(_ platformID: String)
+        -> Bool {
+        switch platformID {
+        case "qqmusic":
+            return PlatformAccountStore.shared
+                .qqAccountIDs.count <= 1
+        case "qishui", "douyin":
+            return PlatformAccountStore.shared
+                .qishuiAccountIDs.count <= 1
+        case "netease":
+            return PlatformAccountStore.shared
+                .neteaseAccountIDs.count <= 1
+        default:
+            return true
+        }
+    }
+
+    func cover(for platformID: String) -> Data? {
+        if let data = covers[Self.resolvedKey(for: platformID)] {
+            return data
+        }
+        return Self.singleAccount(platformID)
+            ? covers[platformID] : nil
+    }
+
+    private static func fileURL(forKey key: String) -> URL {
+        directory.appendingPathComponent("\(key)-liked.jpg")
     }
 
     private init() {
-        for platformID in Self.platformIDs {
-            if let data = try? Data(contentsOf: Self.fileURL(for: platformID)) {
-                covers[platformID] = data
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: Self.directory,
+            includingPropertiesForKeys: nil)) ?? []
+        for url in files where url.lastPathComponent
+            .hasSuffix("-liked.jpg") {
+            let key = String(url.lastPathComponent
+                .dropLast("-liked.jpg".count))
+            if let data = try? Data(contentsOf: url) {
+                covers[key] = data
             }
         }
     }
 
-    /// 全软件统一识别「我喜欢的音乐」：不管从哪个入口进来
-    /// （我喜欢页/资料库/我的歌单/封面流），只要是 QQ/汽水
-    /// 账号自己的喜欢歌单，就用同一份本机封面。识别口径与
-    /// QQMusicClient/SodaMusicClient.likedPlaylist 一致（标题
-    /// 匹配）；汽水「抖音收藏」单独一份。返回 nil = 普通歌单。
     static func coverPlatformID(for ref: PlatformPlaylistRef,
                                 title: String? = nil) -> String? {
         let name = title ?? ref.title
@@ -41,6 +91,16 @@ final class LikedCoverStore: ObservableObject {
         }
         guard ref.platformID == "qqmusic"
                 || ref.platformID == "qishui" else { return nil }
+        // System markers win; title only for legacy refs
+        // carrying no extra at all.
+        if let extra = ref.extra, !extra.isEmpty {
+            if extra["dirId"] == "201"
+                || extra["isLiked"] == "true"
+                || extra["isSystem"] == "true" {
+                return ref.platformID
+            }
+            return nil
+        }
         return name.contains("我喜欢") || name.contains("喜欢的音乐")
             ? ref.platformID : nil
     }
@@ -53,15 +113,21 @@ final class LikedCoverStore: ObservableObject {
     }
 
     func setCover(_ data: Data?, for platformID: String) {
-        let url = Self.fileURL(for: platformID)
+        let key = Self.resolvedKey(for: platformID)
+        let url = Self.fileURL(forKey: key)
         if let data {
             try? FileManager.default.createDirectory(
                 at: Self.directory, withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
-            covers[platformID] = data
+            covers[key] = data
         } else {
             try? FileManager.default.removeItem(at: url)
-            covers[platformID] = nil
+            covers[key] = nil
+            if Self.singleAccount(platformID) {
+                try? FileManager.default.removeItem(
+                    at: Self.fileURL(forKey: platformID))
+                covers[platformID] = nil
+            }
         }
     }
 }
@@ -86,7 +152,7 @@ private struct LikedCoverEditorModifier: ViewModifier {
                     } label: {
                         Label("编辑封面", systemImage: "photo")
                     }
-                    if store.covers[platformID] != nil {
+                    if store.cover(for: platformID) != nil {
                         Button(role: .destructive) {
                             store.setCover(nil, for: platformID)
                         } label: {
@@ -142,7 +208,7 @@ struct LikedCoverArtwork: View {
     var body: some View {
         Group {
             #if os(iOS)
-            if enabled, let data = store.covers[platformID],
+            if enabled, let data = store.cover(for: platformID),
                let image = UIImage(data: data) {
                 Image(uiImage: image).resizable().scaledToFill()
             } else if fallbackURL == nil && likedPlaceholder {
@@ -204,7 +270,11 @@ struct PlaylistDetailView: View {
     }
 
     private var isOwnPlaylist: Bool {
-        model.detail?.creator?.userId == account.profile?.userId
+        guard let creatorID = model.detail?.creator?.userId,
+              let myID = account.profile?.userId else {
+            return false
+        }
+        return creatorID == myID
     }
 
     private var isCompact: Bool {
@@ -863,11 +933,29 @@ struct PlaylistDetailView: View {
         }
     }
 
+    @State private var subscribeBusy = false
+
     private func toggleSubscribe(_ detail: PlaylistDetail) {
+        guard !subscribeBusy else { return }
+        subscribeBusy = true
+        let target = !detail.subscribed
+        let accountID = account.authenticatedAccountID
         Task {
+            defer { subscribeBusy = false }
             do {
-                try await NeteaseAPI.subscribePlaylist(id: detail.id, subscribe: !detail.subscribed)
-                model.detail?.subscribed.toggle()
+                try await NeteaseAPI.subscribePlaylist(
+                    id: detail.id, subscribe: target)
+                let readback = try await NeteaseAPI
+                    .playlistDetail(id: detail.id)
+                guard account.authenticatedAccountID
+                        == accountID else { return }
+                model.detail?.subscribed =
+                    readback.playlist.subscribed
+                if readback.playlist.subscribed != target {
+                    ToastCenter.shared.show(
+                        AppLanguageBundle.localizedString(
+                            "收藏状态未生效，请重试"))
+                }
                 await account.refreshLibrary()
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)

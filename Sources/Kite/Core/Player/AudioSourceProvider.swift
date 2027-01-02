@@ -36,6 +36,10 @@ struct ResolvedAudioSource {
     let id: AudioSourceID
     let displayName: String
     let url: URL
+    /// Real serving identity for dual-leg reporting: QQ/汽水
+    /// matched ref, pyncmd's NetEase id, or unattributed for
+    /// 酷狗/酷我 (no platform account to credit).
+    var serving: PlaybackReporter.Serving? = nil
 }
 
 protocol AudioSourceProvider {
@@ -61,6 +65,24 @@ enum AudioSourceProviderError: LocalizedError {
     }
 }
 
+extension URL {
+    /// Upgrades only the scheme prefix. Replacing every
+    /// "http://" in the string also rewrites occurrences
+    /// inside a signed query, breaking the signature.
+    static func httpsUpgraded(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("http://") {
+            return URL(string: "https://" + trimmed.dropFirst("http://".count))
+        }
+        return URL(string: trimmed)
+    }
+
+    var httpsUpgraded: URL {
+        guard scheme?.lowercased() == "http" else { return self }
+        return URL.httpsUpgraded(from: absoluteString) ?? self
+    }
+}
+
 enum AudioSourceTrackMatcher {
     static func keyword(for track: Track) -> String {
         "\(track.name) \(track.artists.first?.name ?? "")"
@@ -73,39 +95,16 @@ enum AudioSourceTrackMatcher {
         artist: String,
         durationMS: Int
     ) -> Bool {
-        guard track.durationMS > 0,
-              durationMS > 0,
-              abs(durationMS - track.durationMS) <= 5_000,
-              normalized(title) == normalized(track.name),
-              !hasVersionConflict(original: track.name, candidate: title)
-        else { return false }
-
-        let expectedArtist = normalized(track.artists.first?.name ?? "")
-        guard !expectedArtist.isEmpty else { return false }
-        return artistNames(in: artist).contains(expectedArtist)
-    }
-
-    private static let versionMarkers = [
-        "live", "remix", "伴奏", "dj", "cover", "翻唱", "instrumental", "karaoke"
-    ]
-
-    private static func hasVersionConflict(original: String, candidate: String) -> Bool {
-        let originalMarkers = Set(versionMarkers.filter { normalized(original).contains($0) })
-        let candidateMarkers = Set(versionMarkers.filter { normalized(candidate).contains($0) })
-        return originalMarkers != candidateMarkers
-    }
-
-    private static func artistNames(in value: String) -> [String] {
-        value.split(whereSeparator: { "/&、,，;；".contains($0) })
-            .map { normalized(String($0)) }
-            .filter { !$0.isEmpty }
-    }
-
-    private static func normalized(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
-            .unicodeScalars
-            .filter(CharacterSet.alphanumerics.contains)
-            .map { String($0) }
-            .joined()
+        // One strict matcher everywhere (see
+        // PlaybackSourceMatcher): exact title (version
+        // markers must agree), non-empty artist on both
+        // sides, known durations within tolerance.
+        PlaybackSourceMatcher.score(
+            wanted: .init(title: track.name,
+                          artist: track.artistNames,
+                          durationMS: track.durationMS),
+            candidate: .init(title: title, artist: artist,
+                             durationMS: durationMS),
+            durationToleranceMS: 5_000) != nil
     }
 }

@@ -22,6 +22,7 @@ import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.Track
 import dev.yuxinqiao.kumone.data.plugins.AudioSourceScheduler
 import dev.yuxinqiao.kumone.data.plugins.PreviewDetector
+import dev.yuxinqiao.kumone.data.plugins.PrivateHostGuard
 import dev.yuxinqiao.kumone.data.plugins.StreamProbe
 import dev.yuxinqiao.kumone.data.soda.SodaAudioDecryptor
 import kotlinx.coroutines.CancellationException
@@ -66,13 +67,44 @@ class PlayerEngine(context: Context) {
     // Own scope for next/previous/auto-advance resolving; never GlobalScope.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** Engine-owned scope for UI callbacks (reporting, lyrics):
+     *  callbacks must not capture an Activity/composition scope,
+     *  which leaked the composition and died on recreation. */
+    fun launchCallback(block: suspend CoroutineScope.() -> Unit) {
+        scope.launch(block = block)
+    }
+
+    // Persisted playback mode (iOS player.repeat + shuffle):
+    // cycle/toggle write through; roaming overrides in memory
+    // only and must not overwrite the user's saved mode.
+    private val playerPrefs = appContext.getSharedPreferences(
+        "pinely-player", Context.MODE_PRIVATE,
+    )
+    private var persistedRepeatMode: RepeatMode =
+        runCatching {
+            RepeatMode.valueOf(
+                playerPrefs.getString(KEY_REPEAT_MODE, null) ?: "",
+            )
+        }.getOrDefault(RepeatMode.OFF)
+    private var persistedShuffle: Boolean =
+        playerPrefs.getBoolean(KEY_SHUFFLE, false)
+
+    private fun persistPlaybackMode() {
+        persistedRepeatMode = repeatModeState
+        persistedShuffle = shuffleState
+        playerPrefs.edit()
+            .putString(KEY_REPEAT_MODE, repeatModeState.name)
+            .putBoolean(KEY_SHUFFLE, shuffleState)
+            .apply()
+    }
+
     private var queueState by mutableStateOf<List<Track>>(emptyList())
     private var currentIndexState by mutableStateOf(-1)
     private var isPlayingState by mutableStateOf(false)
     private var positionMsState by mutableStateOf(0L)
     private var durationMsState by mutableStateOf(0L)
-    private var repeatModeState by mutableStateOf(RepeatMode.OFF)
-    private var shuffleState by mutableStateOf(false)
+    private var repeatModeState by mutableStateOf(persistedRepeatMode)
+    private var shuffleState by mutableStateOf(persistedShuffle)
 
     // 漫游队列标记 (iOS isFMMode): true only while the current queue came
     // from 开始漫游. The roaming page must key off this, never off "some
@@ -154,10 +186,30 @@ class PlayerEngine(context: Context) {
     private var sessionListenedMs = 0L
     private var sessionLastTickMs = 0L
 
+    // onTrackStarted fires only once the stream is actually
+    // READY (出声后), not when the URL is handed to the player:
+    // reporting/recents used to trigger for tracks that then
+    // failed to load, and start/finish ordering had no anchor.
+    private var loadId = 0
+    private var pendingStartedLoadId = -1
+    private var pendingStartedTrack: Track? = null
+    private var sessionStartedFired = false
+
     private fun beginSession(track: Track) {
         sessionTrack = track
         sessionListenedMs = 0L
         sessionLastTickMs = System.currentTimeMillis()
+        sessionStartedFired = false
+    }
+
+    private fun fireTrackStartedIfReady() {
+        val track = pendingStartedTrack ?: return
+        if (pendingStartedLoadId != loadId) return
+        if (currentTrack?.key != track.key) return
+        pendingStartedTrack = null
+        sessionStartedFired = true
+        sessionLastTickMs = System.currentTimeMillis()
+        onTrackStarted?.invoke(track)
     }
 
     /** [finished] is true only when the track played to its end;
@@ -165,17 +217,67 @@ class PlayerEngine(context: Context) {
      *  finish that did not happen (iOS v0.1.9 Soda reporting). */
     private fun settleSession(finished: Boolean = false) {
         val track = sessionTrack ?: return
+        val started = sessionStartedFired
         sessionTrack = null
+        sessionStartedFired = false
         val seconds = (sessionListenedMs / 1000L).toInt()
         sessionListenedMs = 0L
-        if (seconds > 0) onTrackFinished?.invoke(track, seconds, finished)
+        // Never report a finish for a track whose start never
+        // fired (resolve/load failure before READY).
+        if (started && seconds > 0) {
+            onTrackFinished?.invoke(track, seconds, finished)
+        }
     }
 
     // Shuffle history (iOS v0.1.8): indices actually played, oldest
     // first. Previous in shuffle pops this instead of drawing a
     // random track, so one tap returns to the song just heard.
-    private val playHistory = ArrayDeque<Int>()
-    private var lastPlayedIndex = -1
+
+    // Shuffle model (iOS shuffledQueue): a shuffled order of queue
+    // indices with the current track first when shuffle turns on,
+    // then walked in that order; wrapping replays the SAME order
+    // (整表重播同序), never a fresh random draw per next. That
+    // also makes prefetch-next identical to the actual next.
+    private var shuffledOrder: List<Int> = emptyList()
+
+    private fun rebuildShuffledOrder(keepingIndex: Int) {
+        if (queueState.isEmpty()) {
+            shuffledOrder = emptyList()
+            return
+        }
+        val rest = queueState.indices
+            .filter { it != keepingIndex }
+            .shuffled()
+        shuffledOrder = listOf(keepingIndex.coerceIn(queueState.indices)) + rest
+    }
+
+    private fun shufflePosition(): Int =
+        shuffledOrder.indexOf(currentIndexState)
+
+    // Sleep timer / pause-during-resolve / seek-during-resolve.
+    private var sleepAtEndTrackKey: String? = null
+    private var pauseOnLoadTrackKey: String? = null
+    private var pendingSeekMs: Long? = null
+
+    /** 当前歌曲结束时停止 (sleep timer end-of-track). */
+    fun setSleepAtEndOfCurrentTrack() {
+        sleepAtEndTrackKey = currentTrack?.key
+    }
+
+    fun clearSleepTimer() {
+        sleepAtEndTrackKey = null
+        pauseOnLoadTrackKey = null
+    }
+
+    /** Pause now, and if [trackKey] is still resolving, pause it
+     *  the moment it loads instead of letting it start playing
+     *  (sleep timer expiring mid-resolve used to be dropped
+     *  because isPlaying was still false). */
+    fun pausePlayback(trackKey: String? = currentTrack?.key) {
+        pauseOnLoadTrackKey = trackKey
+        controller?.pause()
+        isPlayingState = false
+    }
 
     /** Called on the main thread with a user-facing error message. */
     var onError: ((String) -> Unit)? = null
@@ -195,6 +297,15 @@ class PlayerEngine(context: Context) {
     )
     private var lyricsLines: List<LyricLine> = emptyList()
     private var lyricsTrackKey: String? = null
+    // Bounded multi-track lyrics cache: repeat/previous used to
+    // re-fetch because only the current track was retained.
+    private val lyricsCache =
+        object : LinkedHashMap<String, List<LyricLine>>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, List<LyricLine>>,
+            ): Boolean = size > 8
+        }
+    private val lyricsFetchInFlight = mutableSetOf<String>()
 
     // Signature of the metadata last pushed to the session, so the poll
     // only rewrites the media item when the visible line actually changes.
@@ -270,7 +381,10 @@ class PlayerEngine(context: Context) {
     private var bufferingSinceMs = 0L
     private var bufferingStallLogged = false
     private var bufferingRecovered = false
-    private var suppressHistoryPush = false
+    // Buffering-stall re-resolves have their own budget: sharing
+    // the bad-stream retry count meant one stall ate the retry
+    // a later real stream error needed (and vice versa).
+    private var bufferingRetryCount = 0
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -296,7 +410,9 @@ class PlayerEngine(context: Context) {
                     bufferingSinceMs = 0L
                     bufferingStallLogged = false
                     bufferingRecovered = false
+                    bufferingRetryCount = 0
                     syncPositionAndDuration()
+                    fireTrackStartedIfReady()
                 }
                 Player.STATE_BUFFERING -> {
                     if (bufferingSinceMs == 0L) {
@@ -407,15 +523,28 @@ class PlayerEngine(context: Context) {
             // isFMMode); only 开始漫游 passes isRoamingMode = true.
             isRoamingModeState = isRoamingMode
             if (isRoamingMode) {
-                // iOS startFM: roaming never shuffles or repeats.
+                // iOS startFM: roaming never shuffles or repeats
+                // (in-memory only; the saved mode is untouched).
                 shuffleState = false
                 repeatModeState = RepeatMode.OFF
+                shuffledOrder = emptyList()
+            } else {
+                // Restore the user's saved mode after roaming.
+                shuffleState = persistedShuffle
+                repeatModeState = persistedRepeatMode
             }
+            sleepAtEndTrackKey = null
+            pauseOnLoadTrackKey = null
+            pendingSeekMs = null
             queueState = tracks
-            playHistory.clear()
-            lastPlayedIndex = -1
             consecutiveFailures = 0
-            playAt(index.coerceIn(tracks.indices))
+            val startIndex = index.coerceIn(tracks.indices)
+            if (shuffleState) {
+                rebuildShuffledOrder(startIndex)
+            } else {
+                shuffledOrder = emptyList()
+            }
+            playAt(startIndex)
         }
     }
 
@@ -431,9 +560,8 @@ class PlayerEngine(context: Context) {
             isRoamingModeState = false
             consecutiveFailures = 0
             if (queueState.isEmpty() || currentIndexState !in queueState.indices) {
-                playHistory.clear()
-                lastPlayedIndex = -1
                 queueState = listOf(track)
+                shuffledOrder = if (shuffleState) listOf(0) else emptyList()
                 playAt(0)
                 return@withContext
             }
@@ -443,13 +571,50 @@ class PlayerEngine(context: Context) {
                 return@withContext
             }
             val insertAt = (currentIndexState + 1).coerceAtMost(queueState.size)
-            for (i in playHistory.indices) {
-                if (playHistory[i] >= insertAt) playHistory[i] = playHistory[i] + 1
-            }
-            if (lastPlayedIndex >= insertAt) lastPlayedIndex += 1
             queueState = queueState.toMutableList().apply { add(insertAt, track) }
+            if (shuffleState) {
+                // Shift existing order indices past the insertion,
+                // then slot the new track right after the current
+                // one in shuffle order (it plays now).
+                val shifted = shuffledOrder.map {
+                    if (it >= insertAt) it + 1 else it
+                }.toMutableList()
+                val currentPos = shifted.indexOf(
+                    if (currentIndexState >= insertAt) {
+                        currentIndexState + 1
+                    } else {
+                        currentIndexState
+                    },
+                )
+                shifted.add(
+                    (currentPos + 1).coerceIn(0, shifted.size), insertAt,
+                )
+                shuffledOrder = shifted
+            }
             playAt(insertAt)
         }
+    }
+
+    /** Restores a saved queue paused (process-death recovery):
+     *  queue + index only, nothing resolves or plays until the
+     *  user taps play. No-op when a queue is already live. */
+    fun restoreQueue(tracks: List<Track>, index: Int) {
+        if (tracks.isEmpty() || queueState.isNotEmpty()) return
+        queueState = tracks
+        currentIndexState = index.coerceIn(tracks.indices)
+        durationMsState = currentTrack?.durationMs ?: 0L
+        positionMsState = 0L
+        isPlayingState = false
+        if (shuffleState) rebuildShuffledOrder(currentIndexState)
+    }
+
+    /** Queue-panel tap: jump within the current queue, preserving
+     *  roaming mode and shuffle order (iOS jumpTo does not leave
+     *  FM; replacing the queue here used to exit roaming). */
+    fun jumpToQueueIndex(index: Int) {
+        if (index !in queueState.indices) return
+        consecutiveFailures = 0
+        scope.launch { playAt(index) }
     }
 
     fun toggle() {
@@ -480,7 +645,15 @@ class PlayerEngine(context: Context) {
             if (player.playbackState == Player.STATE_ENDED) {
                 player.seekTo(0L)
                 positionMsState = 0L
-                currentTrack?.let { beginSession(it); onTrackStarted?.invoke(it) }
+                // New session; onTrackStarted fires on READY, once
+                // per load — repeated toggle taps cannot re-report
+                // the same restart.
+                currentTrack?.let {
+                    beginSession(it)
+                    loadId++
+                    pendingStartedLoadId = loadId
+                    pendingStartedTrack = it
+                }
             }
             player.play()
             isPlayingState = true
@@ -489,7 +662,13 @@ class PlayerEngine(context: Context) {
 
     fun next() {
         if (queueState.isEmpty()) return
-        val target = nextIndex() ?: return
+        val target = nextIndex()
+        if (target == null) {
+            // Roaming batch tail: refill instead of doing nothing
+            // (the in-app next button stays lit there).
+            if (isRoamingModeState) onQueueExhausted?.invoke()
+            return
+        }
         consecutiveFailures = 0
         scope.launch { playAt(target) }
     }
@@ -500,38 +679,95 @@ class PlayerEngine(context: Context) {
         // the current one playback is — never restart-then-require-a-
         // second-tap (matches iOS).
         val target = when {
-            shuffleState && playHistory.isNotEmpty() ->
-                playHistory.removeLast().coerceIn(queueState.indices)
-            shuffleState && queueState.size > 1 -> randomIndexExcept(currentIndexState)
+            shuffleState && shuffledOrder.isNotEmpty() -> {
+                val pos = shufflePosition()
+                if (pos > 0) {
+                    shuffledOrder[pos - 1]
+                } else {
+                    // Head of the shuffled order: previous wraps to
+                    // its tail (the last track of the previous
+                    // pass), same order, no re-shuffle.
+                    shuffledOrder.last()
+                }
+            }
             currentIndexState > 0 -> currentIndexState - 1
             repeatModeState == RepeatMode.ALL && queueState.isNotEmpty() ->
                 queueState.lastIndex
-            else -> 0
+            else -> currentIndexState.coerceAtLeast(0)
         }
         consecutiveFailures = 0
-        // Going back must not push the track we leave, or repeated
-        // Previous ping-pongs instead of walking the history.
-        suppressHistoryPush = true
         scope.launch { playAt(target) }
     }
 
     fun seekTo(ms: Long) {
-        val target = ms.coerceAtLeast(0L)
+        val limit = when {
+            durationMsState > 0 -> durationMsState
+            (currentTrack?.durationMs ?: 0L) > 0 ->
+                currentTrack?.durationMs ?: 0L
+            else -> Long.MAX_VALUE
+        }
+        val target = ms.coerceIn(0L, limit)
+        if (foregroundResolveInFlight || controller == null) {
+            // Seek during resolve used to be swallowed (the new
+            // stream started at 0); apply it when the track loads.
+            pendingSeekMs = target
+            positionMsState = target
+            return
+        }
         controller?.seekTo(target)
         positionMsState = target
         refreshLockScreenLyrics()
     }
 
     fun cycleRepeatMode() {
+        if (isRoamingModeState) return
         repeatModeState = when (repeatModeState) {
             RepeatMode.OFF -> RepeatMode.ALL
             RepeatMode.ALL -> RepeatMode.ONE
             RepeatMode.ONE -> RepeatMode.OFF
         }
+        persistPlaybackMode()
     }
 
     fun toggleShuffle() {
+        if (isRoamingModeState) return
         shuffleState = !shuffleState
+        if (shuffleState) {
+            // Current track first, the rest shuffled once; the
+            // order is then walked as-is (iOS reshuffle).
+            rebuildShuffledOrder(currentIndexState.coerceAtLeast(0))
+        } else {
+            shuffledOrder = emptyList()
+        }
+        persistPlaybackMode()
+        if (currentIndexState in queueState.indices) {
+            prefetchNext(currentIndexState)
+        }
+    }
+
+    /** Single-button mode cycle (iOS cyclePlaybackMode):
+     *  sequential → loop all → loop one → shuffle → sequential. */
+    fun cyclePlaybackMode() {
+        if (isRoamingModeState) return
+        when {
+            shuffleState -> {
+                toggleShuffle()
+                repeatModeState = RepeatMode.OFF
+                persistPlaybackMode()
+            }
+            repeatModeState == RepeatMode.OFF -> {
+                repeatModeState = RepeatMode.ALL
+                persistPlaybackMode()
+            }
+            repeatModeState == RepeatMode.ALL -> {
+                repeatModeState = RepeatMode.ONE
+                persistPlaybackMode()
+            }
+            else -> {
+                repeatModeState = RepeatMode.OFF
+                toggleShuffle()
+            }
+        }
     }
 
     /**
@@ -547,12 +783,28 @@ class PlayerEngine(context: Context) {
         if (lines.isEmpty() && lyricsTrackKey == trackKey && lyricsLines.isNotEmpty()) return
         lyricsTrackKey = trackKey
         lyricsLines = lines
+        if (lines.isNotEmpty()) {
+            synchronized(lyricsCache) { lyricsCache[trackKey] = lines }
+        }
         refreshLockScreenLyrics()
+    }
+
+    /** Explicitly withdraws lyrics for [trackKey] (fetch came back
+     *  empty): the lock-screen line must clear instead of keeping
+     *  a stale line. Distinct from updateLyrics(empty), which the
+     *  UI also sends on rebuild and must not clear. */
+    fun clearLyrics(trackKey: String) {
+        synchronized(lyricsCache) { lyricsCache.remove(trackKey) }
+        if (lyricsTrackKey == trackKey) {
+            lyricsLines = emptyList()
+            refreshLockScreenLyrics()
+        }
     }
 
     /** Process-level lyrics cache: survives Activity recreation. */
     fun cachedLyrics(trackKey: String): List<LyricLine> =
-        if (lyricsTrackKey == trackKey) lyricsLines else emptyList()
+        synchronized(lyricsCache) { lyricsCache[trackKey] }
+            ?: if (lyricsTrackKey == trackKey) lyricsLines else emptyList()
 
     /**
      * Resolver-side progress report for the 音源匹配中 UI: call with the
@@ -592,16 +844,38 @@ class PlayerEngine(context: Context) {
      */
     fun replayCurrentWith(
         sourceName: String,
+        expectedTrackKey: String? = null,
         forcedResolver: suspend (Track) -> String,
     ) {
         val index = currentIndexState
-        if (index !in queueState.indices) {
-            RunLog.warn("player", "手动切换音源失败：当前没有正在播放的歌曲")
-            onError?.invoke("当前没有正在播放的歌曲")
+        val track = queueState.getOrNull(index)
+        if (track == null ||
+            (expectedTrackKey != null && track.key != expectedTrackKey)
+        ) {
+            RunLog.warn("player", "手动切换音源失败：当前歌曲已变化")
+            onError?.invoke("当前歌曲已变化，未切换音源")
             return
         }
+        // Preserve queue, index and playback position: a manual
+        // source switch is the same song from another source, not
+        // a new queue starting over.
+        val resumePositionMs = controller?.currentPosition
+            ?.coerceAtLeast(0L) ?: positionMsState
         scope.launch {
-            playAt(index, forcedSourceName = sourceName, forcedResolver = forcedResolver)
+            // The user may have skipped while the caller searched:
+            // never apply the switch to a different track.
+            if (currentIndexState != index ||
+                currentTrack?.key != track.key
+            ) {
+                RunLog.warn("player", "手动切换音源取消：当前歌曲已变化")
+                return@launch
+            }
+            playAt(
+                index,
+                forcedSourceName = sourceName,
+                forcedResolver = forcedResolver,
+                resumePositionMs = resumePositionMs,
+            )
         }
     }
 
@@ -632,6 +906,11 @@ class PlayerEngine(context: Context) {
      *  Not part of the UI contract; call from DisposableEffect if convenient. */
     fun release() {
         if (activeInstance === this) activeInstance = null
+        resolver = null
+        onTrackStarted = null
+        onTrackFinished = null
+        onQueueExhausted = null
+        onError = null
         protectedCachePath?.let { SodaAudioDecryptor.releasePath(it) }
         protectedCachePath = null
         playGeneration++
@@ -826,10 +1105,12 @@ class PlayerEngine(context: Context) {
         // this track excluding the preview, then skips.
         val isHttpUrl = url.startsWith("http://", ignoreCase = true) ||
             url.startsWith("https://", ignoreCase = true)
-        if (isHttpUrl && (PreviewDetector.isPreviewUrl(url) || url in badStreamUrls)) {
+        if (isHttpUrl && (PreviewDetector.isPreviewUrl(url) ||
+                url in badStreamUrls || PrivateHostGuard.isPrivateUrl(url))
+        ) {
             foregroundResolveInFlight = false
             clearMatching()
-            RunLog.warn("player", "解析结果为试听/坏流链接，拒绝播放：《${track.title}》")
+            RunLog.warn("player", "解析结果为试听/坏流/私有地址链接，拒绝播放：《${track.title}》")
             when {
                 forced -> onError?.invoke(
                     "${forcedSourceName ?: "这个音源"}返回了试听链接，还在用原来的音源",
@@ -840,7 +1121,7 @@ class PlayerEngine(context: Context) {
                     invalidateStreamCaches(track.key)
                     playAt(index, isStreamRetry = true, resumePositionMs = resumePositionMs)
                 }
-                else -> handleFailure(index, "《${track.title}》只有试听片段，已跳过")
+                else -> handleFailure(index, "《${track.title}》只有试听片段")
             }
             return
         }
@@ -896,16 +1177,30 @@ class PlayerEngine(context: Context) {
         protectStreamFile(url)
         player.setMediaItem(item)
         player.prepare()
-        // Bad-stream retry after a mid-song death resumes where the
-        // old stream died instead of restarting the song.
-        if (resumePositionMs > 5_000L &&
-            (track.durationMs <= 0L || resumePositionMs < track.durationMs - 3_000L)
-        ) {
-            player.seekTo(resumePositionMs)
+        // Resume position: bad-stream retry / manual source switch
+        // resume where the old stream was; a seek made during
+        // resolve wins over both. Clamped inside the track.
+        val seekTargetMs = pendingSeekMs ?: resumePositionMs
+        pendingSeekMs = null
+        val seekLimitMs = if (track.durationMs > 0L) {
+            (track.durationMs - 1_000L).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
         }
-        player.play()
-        isPlayingState = true
-        positionMsState = if (resumePositionMs > 5_000L) resumePositionMs else 0L
+        val clampedSeekMs = seekTargetMs.coerceIn(0L, seekLimitMs)
+        if (clampedSeekMs > 0L) {
+            player.seekTo(clampedSeekMs)
+        }
+        val pauseOnLoad = pauseOnLoadTrackKey == track.key
+        if (pauseOnLoad) pauseOnLoadTrackKey = null
+        if (pauseOnLoad) {
+            player.pause()
+            isPlayingState = false
+        } else {
+            player.play()
+            isPlayingState = true
+        }
+        positionMsState = clampedSeekMs
         durationMsState = track.durationMs
         pushedMetadataSignature = metadataSignature(track, lyricLine = null)
         if (forced) {
@@ -915,17 +1210,17 @@ class PlayerEngine(context: Context) {
             badStreamUrls = emptySet()
         }
         if (!forced && !isStreamRetry) {
-            if (!suppressHistoryPush &&
-                lastPlayedIndex in queueState.indices && lastPlayedIndex != index
-            ) {
-                playHistory.addLast(lastPlayedIndex)
-                while (playHistory.size > 200) playHistory.removeFirst()
-            }
-            suppressHistoryPush = false
-            lastPlayedIndex = index
             beginSession(track)
         }
-        if (!forced && !isStreamRetry) onTrackStarted?.invoke(track)
+        if (!forced && !isStreamRetry) {
+            // Fires from STATE_READY (see fireTrackStartedIfReady).
+            loadId++
+            pendingStartedLoadId = loadId
+            pendingStartedTrack = track
+            if (player.playbackState == Player.STATE_READY) {
+                fireTrackStartedIfReady()
+            }
+        }
         prefetchNext(index)
         scheduleLockScreenLyricsFetch(track)
         refreshLockScreenLyrics()
@@ -933,6 +1228,12 @@ class PlayerEngine(context: Context) {
 
     private fun prefetchNext(currentIndex: Int) {
         val resolve = resolver ?: return
+        // Repeat-one replays this track; prefetching the next one
+        // wasted a full resolve (and could light source matching
+        // for a song that is not coming).
+        if (repeatModeState == RepeatMode.ONE) return
+        // nextIndex() is deterministic now (sequential / shuffled
+        // order), so the prefetched track is the actual next.
         val next = nextIndex() ?: return
         if (next == currentIndex) return
         val track = queueState.getOrNull(next) ?: return
@@ -948,6 +1249,7 @@ class PlayerEngine(context: Context) {
                 // null generation = background prefetch: no matching UI.
                 val url = withContext(Dispatchers.IO) { resolve(track, null, emptySet()) }
                 prefetchedUrls[track.key] = System.currentTimeMillis() to url
+                prunePrefetchCaches()
                 prefetchFailedAtMs.remove(track.key)
                 url
             } catch (e: CancellationException) {
@@ -957,6 +1259,7 @@ class PlayerEngine(context: Context) {
                 throw e
             } catch (e: Exception) {
                 prefetchFailedAtMs[track.key] = System.currentTimeMillis()
+                prunePrefetchCaches()
                 // Prefetch failure stays off-screen (the real play
                 // retries and logs then), but it belongs in the log:
                 // it is often the first sign a source chain is dead.
@@ -975,6 +1278,25 @@ class PlayerEngine(context: Context) {
             }
         }
         prefetchJobs[track.key] = job
+    }
+
+    /** Bounds the prefetch caches (they grew without limit over
+     *  a long session): expired URLs out, oldest failures out. */
+    private fun prunePrefetchCaches() {
+        val now = System.currentTimeMillis()
+        prefetchedUrls.entries.removeAll {
+            now - it.value.first >= 10 * 60_000L
+        }
+        while (prefetchedUrls.size > 16) {
+            val oldest = prefetchedUrls.minByOrNull { it.value.first }
+                ?: break
+            prefetchedUrls.remove(oldest.key)
+        }
+        while (prefetchFailedAtMs.size > 64) {
+            val oldest = prefetchFailedAtMs.minByOrNull { it.value }
+                ?: break
+            prefetchFailedAtMs.remove(oldest.key)
+        }
     }
 
     // ---- 锁屏歌词 metadata ----
@@ -1037,21 +1359,20 @@ class PlayerEngine(context: Context) {
         }
         val signature = metadataSignature(track, lyricLine)
         if (signature == pushedMetadataSignature) return
+        // Replacing the item mid-buffering stuttered playback;
+        // the poll retries once READY (signature stays unpushed).
+        if (player.playbackState == Player.STATE_BUFFERING) return
         val currentItem = player.currentMediaItem ?: return
-        val positionBefore = player.currentPosition.coerceAtLeast(0L)
         val updated = currentItem.buildUpon()
             .setMediaMetadata(buildMetadata(track, lyricLine))
             .build()
+        // Same URI replace keeps position; the old seek-back
+        // correction itself caused an audible jump when the
+        // position read raced the replace.
         runCatching {
             player.replaceMediaItem(player.currentMediaItemIndex, updated)
         }.onSuccess {
             pushedMetadataSignature = signature
-            // Belt and braces: if the replace ever restarted the item,
-            // put the playhead back where it was.
-            val positionAfter = player.currentPosition.coerceAtLeast(0L)
-            if (positionBefore > 1_000L && positionAfter < positionBefore - 1_000L) {
-                player.seekTo(positionBefore)
-            }
         }
     }
 
@@ -1063,19 +1384,36 @@ class PlayerEngine(context: Context) {
      */
     private fun scheduleLockScreenLyricsFetch(track: Track) {
         if (!lockScreenLyricsEnabled()) return
-        if (lyricsTrackKey == track.key && lyricsLines.isNotEmpty()) return
+        if (cachedLyrics(track.key).isNotEmpty()) return
+        if (!lyricsFetchInFlight.add(track.key)) return
         scope.launch {
-            delay(LOCK_LYRICS_FETCH_GRACE_MS)
-            if (currentTrack?.key != track.key) return@launch
-            if (lyricsTrackKey == track.key && lyricsLines.isNotEmpty()) return@launch
-            if (!lockScreenLyricsEnabled()) return@launch
-            val client = lyricsClients[track.platform] ?: return@launch
-            val lines = runCatching { client.lyrics(track) }
-                .getOrDefault(emptyList())
-            if (lines.isNotEmpty() && currentTrack?.key == track.key) {
-                lyricsTrackKey = track.key
-                lyricsLines = lines
-                refreshLockScreenLyrics()
+            try {
+                delay(LOCK_LYRICS_FETCH_GRACE_MS)
+                if (currentTrack?.key != track.key) return@launch
+                // UI fetch may have landed meanwhile (updateLyrics):
+                // never fetch the same lyrics twice.
+                if (cachedLyrics(track.key).isNotEmpty()) return@launch
+                if (!lockScreenLyricsEnabled()) return@launch
+                val client = lyricsClients[track.platform] ?: return@launch
+                val lines = try {
+                    client.lyrics(track)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (lines.isNotEmpty()) {
+                    synchronized(lyricsCache) {
+                        lyricsCache[track.key] = lines
+                    }
+                    if (currentTrack?.key == track.key) {
+                        lyricsTrackKey = track.key
+                        lyricsLines = lines
+                        refreshLockScreenLyrics()
+                    }
+                }
+            } finally {
+                lyricsFetchInFlight.remove(track.key)
             }
         }
     }
@@ -1096,14 +1434,31 @@ class PlayerEngine(context: Context) {
             isPlayingState = false
             return
         }
+        if (sleepAtEndTrackKey != null &&
+            sleepAtEndTrackKey == currentTrack?.key
+        ) {
+            // Sleep timer: stop at the end of this track, whatever
+            // the repeat/roaming mode would otherwise do.
+            sleepAtEndTrackKey = null
+            settleSession(finished = true)
+            controller?.pause()
+            isPlayingState = false
+            positionMsState = durationMsState
+            return
+        }
         if (repeatModeState == RepeatMode.ONE) {
             val player = controller ?: return
+            settleSession(finished = true)
             player.seekTo(0L)
             player.play()
             positionMsState = 0L
             isPlayingState = true
-            settleSession(finished = true)
-            currentTrack?.let { beginSession(it); onTrackStarted?.invoke(it) }
+            currentTrack?.let {
+                beginSession(it)
+                loadId++
+                pendingStartedLoadId = loadId
+                pendingStartedTrack = it
+            }
             return
         }
         val target = nextIndex()
@@ -1122,17 +1477,20 @@ class PlayerEngine(context: Context) {
         scope.launch { playAt(target) }
     }
 
-    /** Next index honouring shuffle, or null only for a roaming batch
-     *  at its tail (which refills instead). Manual next ignores
-     *  repeat-one (it still moves on). An ordinary queue always wraps
-     *  at the tail — sequential playback replays the whole list from
-     *  the first track rather than pausing, whatever the repeat mode;
-     *  shuffle keeps drawing another track. A single-track ordinary
-     *  queue wraps to itself. */
+    /** Next index honouring the shuffled order, or null only for
+     *  a roaming batch at its tail (which refills instead).
+     *  Manual next ignores repeat-one. An ordinary queue always
+     *  wraps at the tail and replays the whole list — in shuffle
+     *  the SAME shuffled order, never a re-shuffle (user rule:
+     *  队列播完自动整表重播). Deterministic, so prefetch-next is
+     *  the actual next. */
     private fun nextIndex(): Int? {
         val size = queueState.size
         if (size == 0) return null
-        if (shuffleState && size > 1) return randomIndexExcept(currentIndexState)
+        if (shuffleState && shuffledOrder.isNotEmpty()) {
+            val pos = shufflePosition()
+            if (pos >= 0) return shuffledOrder[(pos + 1) % size]
+        }
         val next = currentIndexState + 1
         return when {
             next < size -> next
@@ -1141,54 +1499,40 @@ class PlayerEngine(context: Context) {
         }
     }
 
-    private fun randomIndexExcept(except: Int): Int {
-        val size = queueState.size
-        if (size <= 1) return 0
-        var candidate = except
-        while (candidate == except) {
-            candidate = (0 until size).random()
-        }
-        return candidate
-    }
-
     /** Resolver/player failure: report, then skip ahead (never repeat-one the
      *  failing track). Stops after [MAX_CONSECUTIVE_FAILURES] in a row so a
      *  dead queue cannot spin forever. */
     private suspend fun handleFailure(failedIndex: Int, message: String) {
-        onError?.invoke(message)
         consecutiveFailures++
-        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-            RunLog.error(
-                "player",
-                "连续 $consecutiveFailures 首歌曲播放失败，已停止播放。最后一首：$message",
-            )
-            isPlayingState = false
-            controller?.pause()
-            onError?.invoke("连续多首歌曲播放失败，已停止")
-            return
-        }
         val size = queueState.size
-        if (size == 0) {
-            isPlayingState = false
-            return
-        }
         val target = when {
-            shuffleState && size > 1 -> randomIndexExcept(failedIndex)
+            size <= 1 -> null
+            shuffleState && shuffledOrder.isNotEmpty() -> {
+                val pos = shuffledOrder.indexOf(failedIndex)
+                if (pos >= 0) shuffledOrder[(pos + 1) % size]
+                else (failedIndex + 1) % size
+            }
             failedIndex + 1 < size -> failedIndex + 1
-            // Ordinary queues wrap like nextIndex(); only a roaming
-            // batch exhausts so it can refill. The consecutive-failure
-            // cap above keeps a dead queue from wrapping forever.
             isRoamingModeState -> null
             else -> 0
         }
-        if (target == null) {
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || target == null) {
+            // Report what actually happened: stopped, not "skipped".
             RunLog.error(
                 "player",
-                "播放失败且队列已无下一首，停止播放：$message" +
-                    "（连续失败 $consecutiveFailures/$MAX_CONSECUTIVE_FAILURES）",
+                "播放失败，已停止（连续失败 $consecutiveFailures/" +
+                    "$MAX_CONSECUTIVE_FAILURES）：$message",
             )
             isPlayingState = false
-            onQueueExhausted?.invoke()
+            controller?.pause()
+            if (isRoamingModeState && target == null &&
+                consecutiveFailures < MAX_CONSECUTIVE_FAILURES
+            ) {
+                onError?.invoke("$message，正在续漫游下一批")
+                onQueueExhausted?.invoke()
+            } else {
+                onError?.invoke("$message，已停止播放")
+            }
             return
         }
         RunLog.error(
@@ -1196,6 +1540,7 @@ class PlayerEngine(context: Context) {
             "播放失败，跳到下一首《${queueState.getOrNull(target)?.title}》：$message" +
                 "（连续失败 $consecutiveFailures/$MAX_CONSECUTIVE_FAILURES）",
         )
+        onError?.invoke("$message，已为你跳过")
         playAt(target)
     }
 
@@ -1318,6 +1663,9 @@ class PlayerEngine(context: Context) {
         /** Same-track source retries after a bad stream / stall
          *  before the track is skipped. */
         private const val MAX_STREAM_RETRIES = 1
+        private const val MAX_BUFFERING_RETRIES = 2
+        private const val KEY_REPEAT_MODE = "player.repeat"
+        private const val KEY_SHUFFLE = "player.shuffle"
         private const val FORCED_PROBE_TIMEOUT_MS = 2_500L
         private const val BUFFERING_STALL_MS = 5_000L
 

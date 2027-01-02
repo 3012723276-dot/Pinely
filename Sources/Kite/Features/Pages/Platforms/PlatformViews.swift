@@ -47,6 +47,13 @@ struct PlatformTrackRow: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.openDestination) private var openDestination
     @State private var showAddToLocalPlaylist = false
+    @State private var heartOverride: Bool?
+
+    /// Platform state is the target: in a 我喜欢 list
+    /// the row starts liked even if local list lacks it.
+    private var effectiveLiked: Bool {
+        heartOverride ?? (likedHeart || favorites.contains(ref))
+    }
 
     /// Beta24: playlist/favorite rows mirror NetEase's
     /// playlist page (图2) — 48pt cover, callout title,
@@ -75,16 +82,18 @@ struct PlatformTrackRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
             Button {
-                favorites.toggle(ref)
+                let target = !effectiveLiked
+                heartOverride = target
+                favorites.setFavorite(ref, target)
             } label: {
-                Image(systemName: (likedHeart || favorites.contains(ref))
+                Image(systemName: effectiveLiked
                       ? "heart.fill" : "heart")
                     .font(.system(size: 12))
-                    .foregroundStyle((likedHeart || favorites.contains(ref))
+                    .foregroundStyle(effectiveLiked
                                      ? Theme.favoriteRed : .secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(favorites.contains(ref) ? "取消收藏" : "收藏")
+            .accessibilityLabel(effectiveLiked ? "取消收藏" : "收藏")
             if let durationMS = ref.durationMS, durationMS > 0 {
                 Text(Self.durationText(durationMS))
                     .font(.system(size: 11.5).monospacedDigit())
@@ -130,10 +139,12 @@ struct PlatformTrackRow: View {
             player.addToPlayNext(Track(platformRef: ref))
         }
         Divider()
-        Button(favorites.contains(ref)
+        Button(effectiveLiked
                ? String(localized: "从「我喜欢」中移除")
                : String(localized: "添加到「我喜欢」")) {
-            favorites.toggle(ref)
+            let target = !effectiveLiked
+            heartOverride = target
+            favorites.setFavorite(ref, target)
         }
         Button("收藏到歌单…") { showAddToLocalPlaylist = true }
         Button("添加到本地歌单…") { showAddToLocalPlaylist = true }
@@ -304,7 +315,15 @@ struct AggregateSearchView: View {
     @State private var category: PlatformSearchCategory = .all
 
     private var cacheKey: String {
-        "\(query)|\(includeNetease)|\(includeQQ)|\(includeSoda)|\(includePlugins)|\(categorizedPlatformID ?? "")|\(category.rawValue)"
+        let pluginIDs = pluginManager.enabledPlugins
+            .map(\.id).sorted().joined(separator: ",")
+        return "\(query)|\(includeNetease)|\(includeQQ)|\(includeSoda)"
+            + "|\(includePlugins)|\(categorizedPlatformID ?? "")"
+            + "|\(category.rawValue)"
+            + "|qq:\(PlatformAccountStore.activeQQAccountID ?? "-")"
+            + "|qs:\(PlatformAccountStore.activeQishuiAccountID ?? "-")"
+            + "|ne:\(AccountStore.shared.profile?.userId ?? 0)"
+            + "|plugins:\(pluginIDs)"
     }
 
     private var hasSearchPlugins: Bool {
@@ -644,10 +663,20 @@ struct PlatformPlaylistView: View {
     @State private var searchFocused = false
     #if os(iOS)
     /// 批量添加到歌单多选：目标只能是本地歌单。
+    @State private var loadGeneration = 0
     @State private var batchSelecting = false
     @State private var batchSelectedKeys: Set<String> = []
     @State private var showBatchPicker = false
     #endif
+
+    private var accountIdentity: String {
+        "\(playlist.platformID)|\(playlist.playlistID)|"
+            + (playlist.platformID == QQMusicClient.platformID
+                ? PlatformAccountStore.activeQQAccountID ?? "-"
+                : playlist.platformID == SodaMusicClient.platformID
+                    ? PlatformAccountStore.activeQishuiAccountID ?? "-"
+                    : "-")
+    }
 
     private var filteredTracks: [PlatformTrackRef] {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -851,7 +880,7 @@ struct PlatformPlaylistView: View {
                 onFinished: endBatchSelecting)
         }
         #endif
-        .task { await load() }
+        .task(id: accountIdentity) { await load() }
     }
 
     #if os(iOS)
@@ -1054,12 +1083,18 @@ struct PlatformPlaylistView: View {
     }
 
     private func load() async {
-        guard tracks.isEmpty else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let identity = accountIdentity
+        tracks = []
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         do {
             let result = try await AggregatePlatformService.playlistDetail(ref: playlist)
+            guard generation == loadGeneration,
+                  identity == accountIdentity,
+                  !Task.isCancelled else { return }
             tracks = result.tracks
             if let loadedTitle = result.playlist?.title, !loadedTitle.isEmpty {
                 title = loadedTitle
@@ -1068,6 +1103,8 @@ struct PlatformPlaylistView: View {
                 loadedCoverURL = cover
             }
         } catch {
+            guard generation == loadGeneration,
+                  identity == accountIdentity else { return }
             errorMessage = error.localizedDescription
             RunLogStore.shared.log(
                 "平台歌单加载失败（\(playlist.platformID)）：\(error.localizedDescription)",
@@ -1089,7 +1126,7 @@ struct CrossPlatformFavoritesView: View {
     private var showsCoverFlow: Bool {
         #if os(iOS)
         settings.coverFlowEnabled && verticalSizeClass == .compact
-            && !store.favorites.isEmpty
+            && !store.visibleFavorites.isEmpty
         #else
         false
         #endif
@@ -1100,15 +1137,15 @@ struct CrossPlatformFavoritesView: View {
             if showsCoverFlow {
                 #if os(iOS)
                 TrackCoverFlowView(
-                    tracks: store.favorites.map { Track(platformRef: $0) }
+                    tracks: store.visibleFavorites.map { Track(platformRef: $0) }
                 ) { index in
                     player.play(
-                        tracks: store.favorites.map { Track(platformRef: $0) },
+                        tracks: store.visibleFavorites.map { Track(platformRef: $0) },
                         source: .none,
-                        startAt: Track(platformRef: store.favorites[index]))
+                        startAt: Track(platformRef: store.visibleFavorites[index]))
                 }
                 #endif
-            } else if store.favorites.isEmpty {
+            } else if store.visibleFavorites.isEmpty {
                 VStack(spacing: 12) {
                     EmptyStateView(
                         icon: "heart.circle",
@@ -1122,7 +1159,7 @@ struct CrossPlatformFavoritesView: View {
                     Section {
                         Button {
                             player.play(
-                                tracks: store.favorites.map { Track(platformRef: $0) },
+                                tracks: store.visibleFavorites.map { Track(platformRef: $0) },
                                 source: .none)
                         } label: {
                             Label("播放全部", systemImage: "play.fill")
@@ -1130,10 +1167,10 @@ struct CrossPlatformFavoritesView: View {
                         }
                     }
                     Section {
-                        ForEach(store.favorites) { ref in
+                        ForEach(store.visibleFavorites) { ref in
                             Button {
                                 player.play(
-                                    tracks: store.favorites.map { Track(platformRef: $0) },
+                                    tracks: store.visibleFavorites.map { Track(platformRef: $0) },
                                     source: .none,
                                     startAt: Track(platformRef: ref))
                             } label: {
@@ -1188,6 +1225,16 @@ struct PlatformArtistView: View {
     @State private var tracks: [PlatformTrackRef] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var loadGeneration = 0
+
+    private var accountIdentity: String {
+        "\(artist.platformID)|\(artist.artistID)|"
+            + (artist.platformID == QQMusicClient.platformID
+                ? PlatformAccountStore.activeQQAccountID ?? "-"
+                : artist.platformID == SodaMusicClient.platformID
+                    ? PlatformAccountStore.activeQishuiAccountID ?? "-"
+                    : "-")
+    }
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -1291,7 +1338,7 @@ struct PlatformArtistView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task { await load() }
+        .task(id: accountIdentity) { await load() }
     }
 
     @ViewBuilder
@@ -1399,13 +1446,23 @@ struct PlatformArtistView: View {
     }
 
     private func load() async {
-        guard tracks.isEmpty else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let identity = accountIdentity
+        tracks = []
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if generation == loadGeneration { isLoading = false } }
         do {
-            tracks = try await AggregatePlatformService.artistTracks(artist)
+            let result = try await AggregatePlatformService
+                .artistTracks(artist)
+            guard generation == loadGeneration,
+                  identity == accountIdentity,
+                  !Task.isCancelled else { return }
+            tracks = result
         } catch {
+            guard generation == loadGeneration,
+                  identity == accountIdentity else { return }
             errorMessage = error.localizedDescription
         }
     }

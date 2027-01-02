@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 
 /// Local listening statistics behind the 听歌报告 page: one event per
@@ -29,12 +30,16 @@ final class ListeningStatsStore: ObservableObject {
         let platformRef: PlatformTrackRef?
         let localFileName: String?
         let durationMS: Int?
+        /// Owning account for platform plays (QQ uin /
+        /// 汽水 uid / 网易云 uid). Nil = legacy unknown.
+        let accountID: String?
 
         init(id: UUID = UUID(), date: Date = Date(), trackID: Int,
              trackName: String, artistNames: String, albumName: String,
              artworkURL: String?, seconds: Int,
              platform: String? = nil, platformRef: PlatformTrackRef? = nil,
-             localFileName: String? = nil, durationMS: Int? = nil) {
+             localFileName: String? = nil, durationMS: Int? = nil,
+             accountID: String? = nil) {
             self.id = id
             self.date = date
             self.trackID = trackID
@@ -47,6 +52,7 @@ final class ListeningStatsStore: ObservableObject {
             self.platformRef = platformRef
             self.localFileName = localFileName
             self.durationMS = durationMS
+            self.accountID = accountID
         }
 
         /// Canonical platform bucket. Legacy events (no platform field)
@@ -176,6 +182,7 @@ final class ListeningStatsStore: ObservableObject {
             ?? KitePaths.applicationSupport.appendingPathComponent("ListeningStats", isDirectory: true)
         self.scope = scope
         self.capacity = max(1, capacity)
+        Self.migrateLegacyFile(scope: scope, directory: self.directory)
         let loaded = Self.load(from: fileURL(for: scope))
         if !loaded.safeToPersist { blockedScopes.insert(scope) }
         self.events = Self.trimmed(loaded.elements, capacity: self.capacity)
@@ -185,7 +192,12 @@ final class ListeningStatsStore: ObservableObject {
     func activate(scope: String?) {
         let next = scope ?? Self.guestScope
         guard next != self.scope else { return }
+        // Land pending background writes before reading the
+        // next scope (and before a later switch back reads
+        // this scope from disk).
+        flushPendingPersistence()
         self.scope = next
+        Self.migrateLegacyFile(scope: next, directory: directory)
         let loaded = Self.load(from: fileURL(for: next))
         if loaded.safeToPersist { blockedScopes.remove(next) }
         else { blockedScopes.insert(next) }
@@ -206,7 +218,9 @@ final class ListeningStatsStore: ObservableObject {
             platform: Self.platformKey(for: track),
             platformRef: track.platformRef,
             localFileName: track.localFileName,
-            durationMS: track.durationMS
+            durationMS: track.durationMS,
+            accountID: Self.currentAccountID(
+                for: Self.platformKey(for: track))
         ))
         events = Self.trimmed(events, capacity: capacity)
         persist()
@@ -224,7 +238,8 @@ final class ListeningStatsStore: ObservableObject {
     /// many events were newly added.
     @discardableResult
     func importBackup(_ data: Data) throws -> Int {
-        let incoming = try ListeningStatsBackup.decode(data)
+        let incoming = try ListeningStatsBackup.decode(
+            data, expectedScope: scope)
         let merged = Self.merged(existing: events, incoming: incoming,
                                  capacity: capacity)
         let added = merged.count - events.count
@@ -245,16 +260,59 @@ final class ListeningStatsStore: ObservableObject {
         return trimmed(sorted, capacity: capacity)
     }
 
+    @MainActor
+    static func currentAccountID(for platform: String) -> String? {
+        switch platform {
+        case "qqmusic":
+            return PlatformAccountStore.activeQQAccountID
+        case "qishui":
+            return PlatformAccountStore.activeQishuiAccountID
+        case "netease":
+            return AccountStore.shared.profile.map {
+                String($0.userId)
+            }
+        default:
+            return nil
+        }
+    }
+
+    /// Events belonging to the CURRENT account of each
+    /// platform. QQ/汽水 legacy events with no account
+    /// stamp are excluded (unknown owner =串号 risk);
+    /// netease bucket is already scope-isolated.
+    var visibleEvents: [Event] {
+        events.filter { event in
+            switch event.platformKey {
+            case "qqmusic", "qishui":
+                guard let owner = event.accountID else {
+                    return false
+                }
+                return owner == Self.currentAccountID(
+                    for: event.platformKey)
+            case "netease":
+                if let owner = event.accountID,
+                   let current = Self.currentAccountID(
+                       for: "netease") {
+                    return owner == current
+                }
+                return true
+            default:
+                return true
+            }
+        }
+    }
+
     func report(period: Period, now: Date = Date(),
                 calendar: Calendar = .current, limit: Int = 10) -> Report {
-        Self.aggregate(events: events, period: period, now: now,
-                       calendar: calendar, limit: limit)
+        Self.aggregate(events: visibleEvents, period: period,
+                       now: now, calendar: calendar, limit: limit)
     }
 
     func platformReports(period: Period, now: Date = Date(),
                          calendar: Calendar = .current,
                          limit: Int = 50) -> [PlatformReport] {
-        Self.aggregateByPlatform(events: events, period: period, now: now,
+        Self.aggregateByPlatform(events: visibleEvents,
+                                 period: period, now: now,
                                  calendar: calendar, limit: limit)
     }
 
@@ -357,14 +415,47 @@ final class ListeningStatsStore: ObservableObject {
         return Array(events.suffix(capacity))
     }
 
-    /// Scope strings contain `:` (`netease:<uid>`); map anything outside a
-    /// conservative filename alphabet to `_` so scopes stay isolated files.
+    /// Strong-hash filename: the old sanitized name collided
+    /// (`netease:1` vs `netease_1` both became
+    /// `netease_1`), merging two scopes into one file.
+    /// SHA-256 of the exact scope string cannot collide
+    /// that way; legacy files migrate on first access.
     nonisolated static func fileName(forScope scope: String) -> String {
+        let digest = SHA256.hash(data: Data(scope.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return "listening-stats-\(digest).json"
+    }
+
+    nonisolated static func legacyFileName(
+        forScope scope: String
+    ) -> String {
         let safe = scope.map { character -> Character in
             character.isLetter || character.isNumber || character == "-" || character == "_"
                 ? character : "_"
         }
         return "listening-stats-\(String(safe)).json"
+    }
+
+    /// Copies (never moves: a collided legacy file may be
+    /// shared by another scope that still needs its copy)
+    /// the legacy file to the hash name when that does not
+    /// exist yet.
+    nonisolated static func migrateLegacyFile(
+        scope: String, directory: URL
+    ) {
+        let target = directory.appendingPathComponent(
+            fileName(forScope: scope))
+        let legacy = directory.appendingPathComponent(
+            legacyFileName(forScope: scope))
+        guard target != legacy,
+              !FileManager.default.fileExists(
+                atPath: target.path),
+              FileManager.default.fileExists(
+                atPath: legacy.path)
+        else { return }
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: legacy, to: target)
     }
 
     private func fileURL(for scope: String) -> URL {
@@ -384,7 +475,8 @@ final class ListeningStatsStore: ObservableObject {
               localFileName: event.localFileName,
               durationMS: event.durationMS.map {
                   min(max($0, 0), maxEventSeconds * 1000)
-              })
+              },
+              accountID: event.accountID)
     }
 
     private static func load(
@@ -395,17 +487,42 @@ final class ListeningStatsStore: ObservableObject {
         return loaded
     }
 
+    /// Background encode/write queue: record() used to
+    /// JSON-encode up to 20,000 events on the MainActor on
+    /// every finished track. Writes coalesce — only the
+    /// newest snapshot per scope is encoded.
+    private let persistQueue = DispatchQueue(
+        label: "im.missuo.Kite.listening-stats-persist",
+        qos: .utility)
+    private var pendingPersist: DispatchWorkItem?
+
     private func persist() {
         guard !blockedScopes.contains(scope) else { return }
-        do {
-            try FileManager.default.createDirectory(at: directory,
-                                                    withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(events)
-            try data.write(to: fileURL(for: scope), options: .atomic)
-        } catch {
-            // Statistics must never break playback; a failed write keeps
-            // this session's events in memory only.
+        let snapshot = events
+        let url = fileURL(for: scope)
+        let directory = directory
+        pendingPersist?.cancel()
+        let work = DispatchWorkItem {
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                // Statistics must never break playback; a
+                // failed write keeps this session's events
+                // in memory only.
+            }
         }
+        pendingPersist = work
+        persistQueue.async(execute: work)
+    }
+
+    /// Waits for queued background writes (scope switches,
+    /// tests, termination paths).
+    func flushPendingPersistence() {
+        persistQueue.sync {}
     }
 }
 
@@ -453,7 +570,14 @@ struct ListeningStatsBackup: Codable {
         return try encoder.encode(backup)
     }
 
-    static func decode(_ data: Data) throws -> [ListeningStatsStore.Event] {
+    static let maxBackupBytes = 32 * 1024 * 1024
+
+    static func decode(
+        _ data: Data, expectedScope: String? = nil
+    ) throws -> [ListeningStatsStore.Event] {
+        guard data.count <= maxBackupBytes else {
+            throw BackupError.notABackup
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let backup = try? decoder.decode(ListeningStatsBackup.self,
@@ -465,6 +589,11 @@ struct ListeningStatsBackup: Codable {
         }
         guard backup.version <= currentVersion else {
             throw BackupError.unsupportedVersion(backup.version)
+        }
+        // Scope must match: another account's backup
+        // must not merge into this account's bucket.
+        if let expectedScope, backup.scope != expectedScope {
+            throw BackupError.notABackup
         }
         guard !backup.events.isEmpty else { throw BackupError.empty }
         return Array(backup.events.prefix(maxEvents))

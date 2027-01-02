@@ -44,7 +44,16 @@ class QQMusicApi(private val store: QQSessionStore) {
 
     fun meta(mid: String): QQTrackMeta? = metaCache[mid]
 
+    /** dirId-201 （我喜欢） dissid per uin, learned from
+     *  GetPlaylistByUin — the stable identifier, not the title. */
+    private val likedPlaylistIds = ConcurrentHashMap<String, String>()
+
+    fun likedPlaylistId(uin: String): String? = likedPlaylistIds[uin]
+
     private fun remember(meta: QQTrackMeta) {
+        if (metaCache.size > 2_000 && !metaCache.containsKey(meta.mid)) {
+            metaCache.keys.take(500).forEach { metaCache.remove(it) }
+        }
         val old = metaCache[meta.mid]
         metaCache[meta.mid] = if (old == null) meta else QQTrackMeta(
             mid = meta.mid,
@@ -541,9 +550,47 @@ class QQMusicApi(private val store: QQSessionStore) {
             ),
         )
         return try {
-            val detail = parsePlaylistDetail(
+            var detail = parsePlaylistDetail(
                 fetchGet(url, explicitCookie = explicitCookie), id,
             )
+            // Page until songnum is reached: a single response used
+            // to truncate large playlists （我喜欢回读 included) and
+            // the missing tail looked like "not collected".
+            var pages = 0
+            while (detail.tracks.size < detail.playlist.trackCount &&
+                pages < 20
+            ) {
+                pages++
+                val pageUrl = QQHttp.queryUrl(
+                    "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg",
+                    listOf(
+                        "type" to "1", "json" to "1", "utf8" to "1",
+                        "onlysong" to "1", "new_format" to "1",
+                        "disstid" to id, "format" to "json",
+                        "song_begin" to detail.tracks.size.toString(),
+                        "song_num" to "500",
+                        "g_tk" to gTK(explicitCookie).toString(),
+                        "loginUin" to "0", "hostUin" to "0",
+                        "inCharset" to "utf8", "outCharset" to "utf-8",
+                        "notice" to "0", "platform" to "yqq.json",
+                        "needNewCode" to "0",
+                    ),
+                )
+                val more = parsePlaylistDetail(
+                    fetchGet(pageUrl, explicitCookie = explicitCookie), id,
+                ).tracks.filter { track ->
+                    detail.tracks.none { it.id == track.id }
+                }
+                if (more.isEmpty()) break
+                detail = detail.copy(tracks = detail.tracks + more)
+            }
+            if (detail.tracks.size < detail.playlist.trackCount) {
+                RunLog.warn(
+                    "qqmusic",
+                    "QQ歌单详情未读全：id=$id " +
+                        "${detail.tracks.size}/${detail.playlist.trackCount}首",
+                )
+            }
             RunLog.info(
                 "qqmusic",
                 "QQ歌单详情加载成功：id=$id「${detail.playlist.name}」" +
@@ -562,6 +609,20 @@ class QQMusicApi(private val store: QQSessionStore) {
         }
     }
 
+    /**
+     * 我喜欢 track mids via the stable dirId-201 dissid, paged to
+     * completion by [playlistDetail]. Returns null when the stable
+     * id is unknown (caller falls back to title matching).
+     */
+    suspend fun likedTrackMids(
+        uin: String,
+        explicitCookie: String? = null,
+    ): Set<String>? {
+        val likedId = likedPlaylistIds[uin] ?: return null
+        return playlistDetail(likedId, explicitCookie)
+            .tracks.map { it.id }.toSet()
+    }
+
     suspend fun toplists(): List<QQToplist> {
         val url = QQHttp.queryUrl(
             "https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg",
@@ -575,17 +636,44 @@ class QQMusicApi(private val store: QQSessionStore) {
     }
 
     suspend fun toplistDetail(id: String): QQPlaylistDetail {
-        val url = QQHttp.queryUrl(
-            "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg",
-            listOf(
-                "tpl" to "3", "page" to "detail", "topid" to id, "type" to "top",
-                "song_begin" to "0", "song_num" to "100", "g_tk" to gTK().toString(),
-                "loginUin" to "0", "hostUin" to "0", "format" to "json",
-                "inCharset" to "utf8", "outCharset" to "utf-8", "notice" to "0",
-                "platform" to "yqq.json", "needNewCode" to "0",
-            ),
-        )
-        return parseToplistDetail(fetchGet(url), id)
+        var detail: QQPlaylistDetail? = null
+        var begin = 0
+        // Page past the first 100 instead of silently truncating.
+        while (begin < 1_000) {
+            val url = QQHttp.queryUrl(
+                "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg",
+                listOf(
+                    "tpl" to "3", "page" to "detail", "topid" to id,
+                    "type" to "top",
+                    "song_begin" to begin.toString(), "song_num" to "100",
+                    "g_tk" to gTK().toString(),
+                    "loginUin" to "0", "hostUin" to "0", "format" to "json",
+                    "inCharset" to "utf8", "outCharset" to "utf-8",
+                    "notice" to "0",
+                    "platform" to "yqq.json", "needNewCode" to "0",
+                ),
+            )
+            val page = parseToplistDetail(fetchGet(url), id)
+            val fresh = page.tracks.filter { track ->
+                detail?.tracks?.none { it.id == track.id } ?: true
+            }
+            detail = if (detail == null) {
+                page
+            } else {
+                detail.copy(tracks = detail.tracks + fresh)
+            }
+            if (page.tracks.size < 100 || fresh.isEmpty()) break
+            begin += 100
+        }
+        val result = detail ?: parseToplistDetail(ByteArray(0), id)
+        if (result.tracks.size < result.playlist.trackCount) {
+            RunLog.warn(
+                "qqmusic",
+                "QQ排行榜未读全：id=$id " +
+                    "${result.tracks.size}/${result.playlist.trackCount}首",
+            )
+        }
+        return result
     }
 
     suspend fun albumDetail(mid: String): QQPlaylistDetail {
@@ -645,12 +733,17 @@ class QQMusicApi(private val store: QQSessionStore) {
             var added = 0
             for (track in result.tracks) {
                 val ids = metaCache[track.id]?.artistMids ?: emptyList()
+                // Exact artist-token match: substring matching
+                // collected other artists whose name merely
+                // contains this one (or vice versa).
+                val exactArtist = track.artists
+                    .split('/', '、', ',', '&')
+                    .map { it.trim() }
+                    .any { it.equals(artist.name, ignoreCase = true) }
                 val mine = if (useIdMatch == true) {
-                    artist.mid in ids ||
-                        (ids.isEmpty() &&
-                            track.artists.contains(artist.name, ignoreCase = true))
+                    artist.mid in ids || (ids.isEmpty() && exactArtist)
                 } else {
-                    track.artists.contains(artist.name, ignoreCase = true)
+                    exactArtist
                 }
                 if (mine && seen.add(track.id)) {
                     tracks += track
@@ -728,8 +821,21 @@ class QQMusicApi(private val store: QQSessionStore) {
                 if (dissEntries.isNotEmpty()) byUinEntries = dissEntries
             }
 
+            byUinEntries.firstOrNull { it.dirId == 201 }?.let { entry ->
+                likedPlaylistIds[uin] = entry.playlist.id
+            }
             var merged = mergeUserPlaylists(profilePlaylists, byUinEntries)
             merged = mergeCollectedPlaylists(merged, collectedPlaylists)
+            // Stable liked identity first: dirId 201 row leads created.
+            likedPlaylistIds[uin]?.let { likedId ->
+                val likedRow = merged.created.firstOrNull { it.id == likedId }
+                if (likedRow != null) {
+                    merged = merged.copy(
+                        created = listOf(likedRow) +
+                            merged.created.filter { it.id != likedId },
+                    )
+                }
+            }
             val summary = "QQ歌单分类：$profileNote；$byUinNote；$collectedNote；" +
                 "合并后创建${merged.created.size}/收藏${merged.subscribed.size}"
             if (merged.isEmpty) {
@@ -826,7 +932,38 @@ class QQMusicApi(private val store: QQSessionStore) {
                 "sin" to "0", "ein" to "200",
             ),
         )
-        return parseCollectedPlaylists(fetchGet(url, explicitCookie = explicitCookie))
+        val first = parseCollectedPlaylists(
+            fetchGet(url, explicitCookie = explicitCookie),
+        )
+        if (first.size < 200) return first
+        val all = first.toMutableList()
+        var sin = 200
+        while (sin < 2_000) {
+            val pageUrl = QQHttp.queryUrl(
+                "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg",
+                listOf(
+                    "g_tk" to gTK(explicitCookie).toString(),
+                    "inCharset" to "utf-8", "outCharset" to "utf-8",
+                    "notice" to "0", "format" to "json",
+                    "platform" to "h5", "needNewCode" to "1",
+                    "cid" to "205360956", "ct" to "20",
+                    "userid" to uin, "reqtype" to "3",
+                    "sin" to sin.toString(),
+                    "ein" to (sin + 200).toString(),
+                ),
+            )
+            val page = parseCollectedPlaylists(
+                fetchGet(pageUrl, explicitCookie = explicitCookie),
+            ).filter { row -> all.none { it.id == row.id } }
+            if (page.isEmpty()) break
+            all += page
+            if (page.size < 200) break
+            sin += 200
+        }
+        if (all.size >= 2_000) {
+            RunLog.warn("qqmusic", "QQ收藏歌单超过2000个，未读全")
+        }
+        return all
     }
 
     internal fun parseCollectedPlaylists(data: ByteArray): List<Playlist> {
@@ -890,7 +1027,38 @@ class QQMusicApi(private val store: QQSessionStore) {
                 "platform" to "yqq.json", "needNewCode" to "0",
             ),
         )
-        return parseCreatedDissPlaylists(fetchGet(url, explicitCookie = explicitCookie))
+        val first = parseCreatedDissPlaylists(
+            fetchGet(url, explicitCookie = explicitCookie),
+        )
+        if (first.size < 200) return first
+        val all = first.toMutableList()
+        var sin = 200
+        while (sin < 2_000) {
+            val pageUrl = QQHttp.queryUrl(
+                "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss",
+                listOf(
+                    "hostUin" to "0", "hostuin" to uin,
+                    "sin" to sin.toString(), "size" to "200",
+                    "g_tk" to "5381", "loginUin" to "0",
+                    "format" to "json", "inCharset" to "utf8",
+                    "outCharset" to "utf-8", "notice" to "0",
+                    "platform" to "yqq.json", "needNewCode" to "0",
+                ),
+            )
+            val page = parseCreatedDissPlaylists(
+                fetchGet(pageUrl, explicitCookie = explicitCookie),
+            ).filter { row ->
+                all.none { it.playlist.id == row.playlist.id }
+            }
+            if (page.isEmpty()) break
+            all += page
+            if (page.size < 200) break
+            sin += 200
+        }
+        if (all.size >= 2_000) {
+            RunLog.warn("qqmusic", "QQ创建歌单超过2000个，未读全")
+        }
+        return all
     }
 
     internal fun parseCreatedDissPlaylists(
@@ -998,7 +1166,7 @@ class QQMusicApi(private val store: QQSessionStore) {
             // The music credential rides in comm too, like the generic
             // musicu() path; iOS omitted it here and relied on the
             // Cookie header alone.
-            authst()?.let { comm.put("authst", it) }
+            authst(explicitCookie)?.let { comm.put("authst", it) }
             try {
                 val body = JSONObject()
                     .put(
@@ -1119,13 +1287,17 @@ class QQMusicApi(private val store: QQSessionStore) {
                     avatarUrl = "https://q.qlogo.cn/headimg_dl?dst_uin=$uin&spec=100",
                 )
         }
+        var membershipDefinitive = false
         val membership = tryOrNull {
-            parseQQVipMembership(
-                musicu(
-                    "VipLogin.VipLoginInter", "vip_login_base",
-                    JSONObject(), uin, snapshotCookie,
-                ),
+            val data = musicu(
+                "VipLogin.VipLoginInter", "vip_login_base",
+                JSONObject(), uin, snapshotCookie,
             )
+            // Only a payload that actually carries the identity
+            // block may clear a cached badge; a failed/empty vip
+            // answer keeps the previous membership.
+            membershipDefinitive = vipPayloadDefinitive(data)
+            parseQQVipMembership(data)
         }
         val base = profile ?: QQAccountProfile(
             uin = uin, nickname = "QQ音乐账号",
@@ -1137,7 +1309,7 @@ class QQMusicApi(private val store: QQSessionStore) {
             nickname = result.nickname,
             avatarUrl = result.avatarUrl,
             membership = membership,
-            clearMembership = membership == null,
+            clearMembership = membership == null && membershipDefinitive,
         )
         return result
     }
@@ -1149,13 +1321,13 @@ class QQMusicApi(private val store: QQSessionStore) {
         val url = QQHttp.queryUrl(
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
             listOf(
-                "g_tk" to gTK().toString(), "inCharset" to "utf-8",
+                "g_tk" to gTK(explicitCookie).toString(), "inCharset" to "utf-8",
                 "outCharset" to "utf-8", "notice" to "0", "format" to "json",
                 "platform" to "h5", "needNewCode" to "1", "cid" to "205360838",
                 "ct" to "20", "userid" to uin, "reqfrom" to "1", "reqtype" to "0",
             ),
         )
-        return fetchGet(url)
+        return fetchGet(url, explicitCookie = explicitCookie)
     }
 
     // ---- Playback: vkey sequential downgrade ----
@@ -1202,6 +1374,13 @@ class QQMusicApi(private val store: QQSessionStore) {
         track: Track,
         quality: QQQuality = QQQuality.ATMOS,
     ): QQVkeyResolution {
+        // Settings → 音质 wins over the platform client's hard-coded
+        // ATMOS default; an explicit ATMOS setting reads back ATMOS.
+        val effectiveQuality = if (quality == QQQuality.ATMOS) {
+            store.preferredQuality()
+        } else {
+            quality
+        }
         var meta = metaCache[track.id]
         if (meta?.mediaMid == null) {
             songDetail(track.id)?.let { meta = metaCache[track.id] }
@@ -1209,7 +1388,8 @@ class QQMusicApi(private val store: QQSessionStore) {
         val mediaMid = meta?.mediaMid ?: track.id
         val failed = mutableListOf<String>()
         val reasons = mutableListOf<String>()
-        for (attempt in vkeyAttempts(mediaMid, quality)) {
+        var firstTransient: Exception? = null
+        for (attempt in vkeyAttempts(mediaMid, effectiveQuality)) {
             try {
                 val url = vkeyUrl(track.id, attempt.filename)
                 return QQVkeyResolution(url, attempt.qualityToken, attempt.filename, failed)
@@ -1218,8 +1398,20 @@ class QQMusicApi(private val store: QQSessionStore) {
             } catch (e: Exception) {
                 failed.add(attempt.qualityToken)
                 reasons.add("${attempt.qualityToken}（${attempt.filename ?: "默认"}）: ${e.message}")
+                // Confirmed no-full at this rung: dead CDN file, or
+                // result 104003 (no permission/VIP for this tier).
+                // Everything else (network, HTTP, login code 1000,
+                // risk/unknown codes) is transient: keep walking the
+                // ladder, but if no rung succeeds rethrow it as-is
+                // instead of misreporting 无整曲 and乱切音源.
+                val confirmedNoFull = e is QQException.NoPlayableUrl ||
+                    (e is QQException.ApiCode && e.code == 104003)
+                if (!confirmedNoFull && firstTransient == null) {
+                    firstTransient = e
+                }
             }
         }
+        firstTransient?.let { throw it }
         throw QQException.NoPlayableUrl(reasons)
     }
 
@@ -1269,6 +1461,9 @@ class QQMusicApi(private val store: QQSessionStore) {
                     "GET", url,
                     headers = mapOf("Range" to "bytes=0-0"),
                     timeoutMs = 8_000,
+                    // Status only: never buffer the whole song when
+                    // the CDN ignores Range. Oversize = not dead.
+                    maxBytes = 64 * 1024,
                 )
                 resp.status == 404 || resp.status == 410
             }.getOrDefault(false)
@@ -1315,8 +1510,14 @@ class QQMusicApi(private val store: QQSessionStore) {
         val mids = JSONArray()
         val types = JSONArray()
         needy.forEach { mids.put(it.id); types.put(0) }
+        val snapshotCookie = cookie()
         val body = JSONObject()
-            .put("comm", musicuComm())
+            .put(
+                "comm",
+                musicuComm(
+                    QQHttp.parseUin(snapshotCookie), snapshotCookie,
+                ),
+            )
             .put(
                 "req_1",
                 JSONObject().put("module", "music.trackInfo.UniformRuleCtrl")
@@ -1332,7 +1533,7 @@ class QQMusicApi(private val store: QQSessionStore) {
             )
         val data = tryOrNull {
             withContext(Dispatchers.IO) {
-                QQHttp.postJson(MUSICU_URL, body, explicitCookie = cookie())
+                QQHttp.postJson(MUSICU_URL, body, explicitCookie = snapshotCookie)
             }
         } ?: return tracks
         val full = parseJsonObject(data).obj("req_1").obj("data").arr("tracks")
@@ -1947,8 +2148,13 @@ class QQMusicApi(private val store: QQSessionStore) {
                     created.add(playlist)
                     basis.add("「${playlist.name}」(id=${playlist.id})→创建：主页误判收藏，GetPlaylistByUin确认自建（$dirNote）")
                 }
-                entry.dirId == 201 && created.any { it.name.contains("我喜欢") } ->
-                    basis.add("「${playlist.name}」(id=${playlist.id})→创建：GetPlaylistByUin的我喜欢（$dirNote），与主页我喜欢合并")
+                entry.dirId == 201 && created.any { it.name.contains("我喜欢") } -> {
+                    // dirId 201 is the stable identity; a title-matched
+                    // homepage row with a different id must not shadow it.
+                    created.removeAll { it.name.contains("我喜欢") }
+                    created.add(0, playlist)
+                    basis.add("「${playlist.name}」(id=${playlist.id})→创建：GetPlaylistByUin的我喜欢（$dirNote），以dirId201为准替换主页标题行")
+                }
                 else -> {
                     created.add(playlist)
                     basis.add("「${playlist.name}」(id=${playlist.id})→创建：仅GetPlaylistByUin返回（$dirNote)，主页未返回，可能是私密歌单）")
@@ -1975,11 +2181,19 @@ class QQMusicApi(private val store: QQSessionStore) {
         var nickname: String? = null
         var avatar: String? = null
         for (dict in dicts) {
-            if (nickname == null) nickname = dict.str("nick", "nickname", "name", "user_name")
+            // Only user-shaped dicts: generic "name"/"picurl" used
+            // to grab a song/artist row from the homepage payload.
+            val userShaped = dict.has("nick") || dict.has("nickname") ||
+                dict.has("user_name") ||
+                dict.str("uin", "userid", "user_id") == uin
+            if (!userShaped) continue
+            if (nickname == null) {
+                nickname = dict.str("nick", "nickname", "user_name")
+            }
             if (avatar == null) {
                 avatar = dict.str(
                     "headpic", "headurl", "head_url", "avatar",
-                    "avatarurl", "avatar_url", "picurl",
+                    "avatarurl", "avatar_url",
                 )
             }
             if (nickname != null && avatar != null) break
@@ -1999,6 +2213,21 @@ class QQMusicApi(private val store: QQSessionStore) {
      * flags zero/missing means no membership. 未真机验证 (same status
      * as iOS: 会员标识仍待真机验证）.
      */
+    /** True when vip_login_base answered with an identity block. */
+    private fun vipPayloadDefinitive(data: ByteArray): Boolean {
+        val root = runCatching { parseJsonObject(data) }.getOrNull()
+            ?: return false
+        var payload = root.obj("req_1").obj("data")
+        if (payload == null || payload.length() == 0) {
+            payload = root.obj("req_0").obj("data")
+        }
+        if (payload == null || payload.length() == 0) {
+            payload = root.obj("data")
+        }
+        if (payload == null || payload.length() == 0) return false
+        return payload.has("identity") || payload.has("svip")
+    }
+
     internal fun parseQQVipMembership(data: ByteArray): QQMembershipInfo? {
         val root = runCatching { parseJsonObject(data) }.getOrNull() ?: return null
         var payload = root.obj("req_1").obj("data")

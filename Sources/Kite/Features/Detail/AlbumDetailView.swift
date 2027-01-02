@@ -65,7 +65,7 @@ struct AlbumDetailView: View {
                 DownloadedMusicView(collectionID: savedCollectionID)
             } else { onlineContent }
         }
-        .task(id: "\(albumID):\(downloads.network.connected)") {
+        .task(id: "\(albumID):\(account.authenticatedAccountID ?? 0):\(downloads.network.connected)") {
             if downloads.network.connected || savedCollectionID == nil { await load() }
         }
         .toolbar {
@@ -510,12 +510,30 @@ struct AlbumDetailView: View {
         return Formatters.longDuration(TimeInterval(totalMS) / 1000)
     }
 
+    @State private var subscribeBusy = false
+
     private func toggleSubscribe() {
+        guard !subscribeBusy else { return }
+        subscribeBusy = true
+        let target = !isSubscribed
+        let accountID = account.authenticatedAccountID
         Task {
+            defer { subscribeBusy = false }
             do {
-                try await NeteaseAPI.subscribeAlbum(id: albumID, subscribe: !isSubscribed)
-                isSubscribed.toggle()
-                ToastCenter.shared.show(isSubscribed ? AppLanguageBundle.localizedString("已收藏专辑") : AppLanguageBundle.localizedString("已取消收藏"))
+                try await NeteaseAPI.subscribeAlbum(
+                    id: albumID, subscribe: target)
+                let dynamic = try await NeteaseAPI
+                    .albumDynamic(id: albumID)
+                guard account.authenticatedAccountID
+                        == accountID else { return }
+                isSubscribed = dynamic.isSub ?? isSubscribed
+                ToastCenter.shared.show(
+                    isSubscribed == target
+                        ? (target
+                            ? AppLanguageBundle.localizedString("已收藏专辑")
+                            : AppLanguageBundle.localizedString("已取消收藏"))
+                        : AppLanguageBundle.localizedString(
+                            "收藏状态未生效，请重试"))
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
             }

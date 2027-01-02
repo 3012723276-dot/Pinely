@@ -314,6 +314,12 @@ final class SyncService: ObservableObject {
         try PlayerService.shared.resume(session)
     }
 
+    /// Imports a synced login. Signed out: it becomes the
+    /// live login. Already signed in (possibly as another
+    /// account): it is imported as a second saved account
+    /// for the switcher, live login untouched — previously
+    /// the authorization required signed-out, so a second
+    /// account could never be imported at all.
     @discardableResult
     func importLogin(_ record: SyncRecord<SyncedLogin>) async throws -> Bool {
         guard !importingLogin else { return false }
@@ -325,12 +331,31 @@ final class SyncService: ObservableObject {
         guard enabled, connected, connectionID == connection,
               logins.contains(where: { $0.revision == record.revision }) else { throw CancellationError() }
         let cookies = try loginSync.open(login)
+        let stillOffered = {
+            self.enabled && self.connected
+                && self.connectionID == connection
+                && AccountStore.shared.isBootstrapped
+                && self.logins.contains {
+                    $0.revision == record.revision
+                }
+        }
+        if AccountStore.shared.authenticatedAccountID != nil {
+            try await AccountStore.shared.importLoginAsSavedSlot(
+                accountID: login.accountID, cookies: cookies,
+                authorization: stillOffered)
+            try Task.checkCancellation()
+            guard stillOffered() else {
+                throw CancellationError()
+            }
+            return PlatformAccountStore.shared
+                .neteaseAccountIDs.contains(String(login.accountID))
+        }
         try await AccountStore.shared.importLogin(
             accountID: login.accountID, cookies: cookies,
             authorization: {
-                self.enabled && self.connected && self.connectionID == connection
-                    && AccountStore.shared.isBootstrapped && AccountStore.shared.authenticatedAccountID == nil
-                    && self.logins.contains { $0.revision == record.revision }
+                stillOffered()
+                    && AccountStore.shared
+                        .authenticatedAccountID == nil
             })
         try Task.checkCancellation()
         guard enabled, connected, connection == connectionID,

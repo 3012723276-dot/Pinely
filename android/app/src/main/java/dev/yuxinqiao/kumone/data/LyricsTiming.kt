@@ -22,17 +22,28 @@ import org.json.JSONObject
 object LyricsTiming {
 
     private val yrcLineTag = Regex("""^\[(\d+),(\d+)]""")
+    private val offsetTag = Regex("""\[offset:\s*([+-]?\d+(?:\.\d+)?)]""", RegexOption.IGNORE_CASE)
+
+    /** `[offset:+500]` shifts every timestamp by +500 ms (iOS
+     *  LyricsParser.offsetSeconds: the tag value is added, clamped
+     *  at zero). It used to be ignored, so offset-tagged lyrics ran
+     *  permanently early/late. */
+    private fun offsetMs(body: String): Long =
+        offsetTag.find(body)?.groupValues?.get(1)?.toDoubleOrNull()
+            ?.let { (it).toLong() } ?: 0L
     private val yrcWordTag = Regex("""\((\d+),(\d+),\d+\)([^(]*)""")
 
     /** Parses NetEase verbatim `yrc` (also the shape Soda/plugin verbatim
      *  strings use). JSON credit lines at the top don't match the
      *  `[num,num]` head and are skipped, same as iOS. */
     fun parseYrc(yrc: String): List<LyricLine> {
+        val offset = offsetMs(yrc)
         val lines = mutableListOf<LyricLine>()
         for (raw in yrc.lineSequence()) {
             val line = raw.trim()
             val head = yrcLineTag.find(line) ?: continue
-            val lineStartMs = head.groupValues[1].toLongOrNull() ?: continue
+            val lineStartMs = ((head.groupValues[1].toLongOrNull() ?: continue) + offset)
+                .coerceAtLeast(0L)
             val lineDurationMs = head.groupValues[2].toLongOrNull() ?: 0L
             val words = mutableListOf<LyricWord>()
             for (match in yrcWordTag.findAll(line)) {
@@ -44,7 +55,8 @@ object LyricsTiming {
                     words[words.lastIndex] = last.copy(text = last.text + piece)
                     continue
                 }
-                val startMs = match.groupValues[1].toLongOrNull() ?: continue
+                val startMs = ((match.groupValues[1].toLongOrNull() ?: continue) + offset)
+                    .coerceAtLeast(0L)
                 val durationMs = match.groupValues[2].toLongOrNull() ?: 0L
                 words += LyricWord(text = piece, startMs = startMs, durationMs = durationMs)
             }
@@ -103,6 +115,7 @@ object LyricsTiming {
 
     /** Plain LRC → lines (multiple timestamps per line, `.`/`:` fractions). */
     fun parseLrcLines(lrc: String): List<LyricLine> {
+        val offset = offsetMs(lrc)
         val stamp = Regex("""\[(\d+):(\d+)(?:[.:](\d+))?]""")
         val out = mutableListOf<LyricLine>()
         for (raw in lrc.lineSequence()) {
@@ -112,7 +125,8 @@ object LyricsTiming {
             if (matches.isEmpty()) continue
             val content = line.substring(matches.last().range.last + 1).trim()
             for (match in matches) {
-                val timeMs = stampToMs(match) ?: continue
+                val timeMs = ((stampToMs(match) ?: continue) + offset)
+                    .coerceAtLeast(0L)
                 out += LyricLine(timeMs = timeMs, text = content)
             }
         }

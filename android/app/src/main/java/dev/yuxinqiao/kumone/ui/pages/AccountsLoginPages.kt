@@ -173,6 +173,8 @@ fun AccountsPage(
                 slot.copy(
                     customNickname = slot.customNickname ?: existing?.customNickname,
                     customAvatarUri = slot.customAvatarUri ?: existing?.customAvatarUri,
+                    accountHandle = slot.accountHandle ?: existing?.accountHandle,
+                    membership = slot.membership ?: existing?.membership,
                 ),
             )
         }
@@ -699,12 +701,26 @@ private fun AccountRow(
     }
 }
 
-private fun accountSubtitle(slot: AccountSlot): String =
-    if (slot.platform == MusicPlatform.QQ && slot.id.all { it.isDigit() }) {
-        "QQ号 ${slot.id}"
-    } else {
-        "已登录"
+/**
+ * 账号行副标题照 iOS PlatformAccountsView.subtitle:
+ * accountHandle (QQ号/抖音号) 优先; QQ 无 handle 时数字 id
+ * 拼 QQ号 (非数字 id 不是微信号, 不编); 网易云有会员显示
+ * 「已登录 · VIP」; 其余「已登录」。
+ */
+private fun accountSubtitle(slot: AccountSlot): String {
+    slot.accountHandle?.takeIf { it.isNotBlank() }?.let { return it }
+    return when (slot.platform) {
+        MusicPlatform.QQ ->
+            if (slot.id.isNotEmpty() && slot.id.all { it.isDigit() }) {
+                "QQ号 ${slot.id}"
+            } else {
+                "已登录"
+            }
+        MusicPlatform.NETEASE ->
+            if (slot.membership != null) "已登录 · VIP" else "已登录"
+        MusicPlatform.SODA -> "已登录"
     }
+}
 
 /** Custom avatar is a local file; AvatarImage only loads http covers. */
 @Composable
@@ -735,10 +751,31 @@ private fun rememberLocalAvatar(path: String?): ImageBitmap? {
             withContext(Dispatchers.IO) {
                 runCatching {
                     val file = File(path.removePrefix("file://"))
-                    if (file.exists()) {
-                        BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
-                    } else {
+                    if (!file.exists() || file.length() > 20L * 1024 * 1024) {
                         null
+                    } else {
+                        // 采样解码：头像只显示几十 dp，原图全尺寸解码
+                        // 能把内存打爆。先读 bounds 再按 512px 采样。
+                        val bounds = BitmapFactory.Options().apply {
+                            inJustDecodeBounds = true
+                        }
+                        BitmapFactory.decodeFile(file.absolutePath, bounds)
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                            null
+                        } else {
+                            var sample = 1
+                            while (bounds.outWidth / (sample * 2) >= 512 ||
+                                bounds.outHeight / (sample * 2) >= 512
+                            ) {
+                                sample *= 2
+                            }
+                            BitmapFactory.decodeFile(
+                                file.absolutePath,
+                                BitmapFactory.Options().apply {
+                                    inSampleSize = sample
+                                },
+                            )?.asImageBitmap()
+                        }
                     }
                 }.getOrNull()
             }
@@ -777,16 +814,61 @@ private fun AccountProfileEditDialog(
                 runCatching {
                     val dir = File(context.filesDir, "account-avatars")
                         .apply { mkdirs() }
+                    // slot id 来自平台数据，可能带 / 等路径字符：
+                    // 净化后拼文件名，并核对落点仍在头像目录内。
+                    val safeSlotId = slot.id
+                        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        .take(80)
+                        .ifBlank { "account" }
                     val target = File(
                         dir,
-                        "${slot.platform.name}-${slot.id}-" +
+                        "${slot.platform.name}-$safeSlotId-" +
                             "${System.currentTimeMillis()}.img",
                     )
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { output -> input.copyTo(output) }
-                    } ?: error("unreadable")
-                    // Validate it decodes before keeping it.
-                    if (BitmapFactory.decodeFile(target.absolutePath) == null) {
+                    if (target.canonicalFile.parentFile != dir.canonicalFile) {
+                        error("bad_path")
+                    }
+                    // 大小上限 10MB，流式限读不整包进内存。
+                    val copied = context.contentResolver.openInputStream(uri)
+                        ?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buffer = ByteArray(16 * 1024)
+                            var total = 0
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > 10 * 1024 * 1024) {
+                                    error("too_large")
+                                }
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        } ?: error("unreadable")
+                    target.writeBytes(copied)
+                    // Validate by bounds + sampled decode, never a
+                    // full-size decode of an arbitrary picked image.
+                    val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeFile(target.absolutePath, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 512 ||
+                        bounds.outHeight / (sample * 2) >= 512
+                    ) {
+                        sample *= 2
+                    }
+                    val decodable = bounds.outWidth > 0 &&
+                        bounds.outHeight > 0 &&
+                        bounds.outWidth <= 12_000 &&
+                        bounds.outHeight <= 12_000 &&
+                        BitmapFactory.decodeFile(
+                            target.absolutePath,
+                            BitmapFactory.Options().apply {
+                                inSampleSize = sample
+                            },
+                        ) != null
+                    if (!decodable) {
                         target.delete()
                         error("undecodable")
                     }
