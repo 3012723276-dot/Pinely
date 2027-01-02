@@ -41,7 +41,21 @@ private fun fixed(vararg items: String) =
 private fun improved(vararg items: String) =
     ChangelogSection("改进", items.map { "· $it" })
 
-private val androidChangelog: List<ChangelogRelease> = emptyList()
+private val androidChangelog: List<ChangelogRelease> = listOf(
+    ChangelogRelease(
+        title = "v0.1.0 → v0.1.1",
+        sections = listOf(
+            added(),
+            fixed(
+                "修复使用自定义背景时，歌单页与我的页、推荐页重叠穿透。",
+                "修复底栏与搜索按钮之间有一坨黑影、底下文字透上来的问题。",
+            ),
+            improved(
+                "改进歌单页，下载全部和导入到本地歌单移到右上角三个点菜单里。",
+            ),
+        ),
+    ),
+)
 
 @Composable
 fun ChangelogPage(onBack: () -> Unit) {

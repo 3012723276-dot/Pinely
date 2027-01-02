@@ -121,11 +121,16 @@ struct ChangelogView: View {
                 keepSection = false
                 reachedAndroid = false
             } else if version != nil, line == "---" {
-                flushSection(); reachedAndroid = false; keepSection = false
+                // 分隔线只分中英文，不切换平台段（平台由 iOS/Android 标题决定）
+                flushSection(); keepSection = false
             } else if version != nil, line.hasPrefix("### ") {
-                // GitHub 日志同页含安卓段，iOS 应用内只显示 iOS 段
+                // GitHub 日志同页含安卓段，iOS 应用内只显示 iOS 段：
+                // 「### iOS / iOS版」切回 iOS 段，「### Android / 安卓版」切到安卓段，
+                // 安卓段内的新增/修复/改进一律不收。
                 if line.contains("Android") || line.contains("安卓") {
                     flushSection(); reachedAndroid = true; keepSection = false
+                } else if line.contains("iOS") {
+                    flushSection(); reachedAndroid = false; keepSection = false
                 } else if !reachedAndroid {
                 flushSection()
                 // 「### **新增**」/「### Added / 新增」→ 新增

@@ -7,6 +7,64 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.2.1 - 2027-01-02
+
+### iOS
+
+### **Added**
+
+·Added many unknown bugs.
+·Added favorite syncing: favoriting a NetEase, QQ Music, or Qishui Music song in Pinely now also adds it to that platform's liked songs, and unfavoriting removes it there too.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### iOS版
+
+### **新增**
+
+·新增许多未知Bug。
+·新增收藏同步：在 Pinely 收藏网易云、QQ音乐或汽水音乐的歌曲时，会同步收藏到对应软件的我喜欢，取消收藏也会同步取消。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
+### Android 0.1.1
+
+### **Added**
+
+·Added many unknown bugs.
+
+### **Fixed**
+
+·Fixed playlist pages overlapping the My and Recommend pages when a custom background was used.
+·Fixed the dark blob and see-through text between the bottom bar and the search button.
+
+### **Improved**
+
+·Improved the playlist page by moving Download All and Import to Local Playlist into the three-dot menu at the top right.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.1
+
+### **新增**
+
+·新增许多未知Bug。
+
+### **修复**
+
+·修复使用自定义背景时，歌单页与我的页、推荐页重叠穿透。
+·修复底栏与搜索按钮之间有一坨黑影、底下文字透上来的问题。
+
+### **改进**
+
+·改进歌单页，下载全部和导入到本地歌单移到右上角三个点菜单里。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ## iOS 0.2.0 - 2027-01-02
 
 ### iOS
