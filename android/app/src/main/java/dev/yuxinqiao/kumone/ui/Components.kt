@@ -193,8 +193,19 @@ fun PinelyIcon(
     color: Color,
     modifier: Modifier = Modifier,
     size: Dp = 24.dp,
-    cutout: Color = Color.White,
+    cutout: Color? = null,
 ) {
+    // Default knock-out follows the theme card colour (opaque): a fixed
+    // white cutout disappears inside white glyphs in dark mode, turning
+    // Calendar/Clock/HeartCircle/DownloadCircle into solid white blobs.
+    // Coloured glyphs (blue download circle etc.) keep white knock-outs
+    // like iOS; only near-white monochrome glyphs need the card colour.
+    val luminance = 0.299f * color.red + 0.587f * color.green + 0.114f * color.blue
+    val cutout = cutout ?: if (luminance > 0.8f) {
+        MaterialTheme.colorScheme.surface.copy(alpha = 1f)
+    } else {
+        Color.White
+    }
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension / 24f
         fun p(x: Float, y: Float) = Offset(x * s, y * s)

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -346,7 +347,7 @@ fun AccountsPage(
                         delete(slot)
                     },
                 ) {
-                    Text(t("删除账号"), color = PinelyColors.FavoriteRed)
+                    Text(t("删除"), color = PinelyColors.FavoriteRed)
                 }
             },
             dismissButton = {
@@ -606,33 +607,45 @@ private fun AccountRow(
 
     Column {
         Box(modifier = Modifier.fillMaxWidth()) {
-            // Red delete action revealed behind the row.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(88.dp)
-                    .height(72.dp)
-                    .background(PinelyColors.FavoriteRed)
-                    .clickable {
-                        offsetX = 0f
-                        onDelete()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    PinelyIcon(
-                        glyph = PinelyGlyph.Trash,
-                        color = Color.White,
-                        size = 18.dp,
-                    )
-                    Text(text = t("删除"), color = Color.White, fontSize = 11.5.sp)
+            // Red delete action, exactly as wide as the swipe has
+            // revealed. It must not sit full-width behind the row:
+            // with a custom background the card/row are translucent,
+            // so a常驻 red layer showed through as a pink block over
+            // the「当前」label even when the row was closed.
+            val revealDp = with(density) { (-offsetX).toDp() }
+            if (offsetX < 0f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(revealDp)
+                        .fillMaxHeight()
+                        .background(PinelyColors.FavoriteRed)
+                        .clickable(enabled = offsetX <= -deleteWidthPx / 2) {
+                            offsetX = 0f
+                            onDelete()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (revealDp > 44.dp) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.Trash,
+                                color = Color.White,
+                                size = 18.dp,
+                            )
+                            Text(
+                                text = t("删除"),
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
                 }
             }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .offset { IntOffset(offsetX.roundToInt(), 0) }
-                    .background(MaterialTheme.colorScheme.surface)
                     .combinedClickable(
                         onClick = {
                             if (offsetX != 0f) offsetX = 0f else onClick()

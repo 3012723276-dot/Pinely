@@ -147,6 +147,9 @@ import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
 import dev.yuxinqiao.kumone.data.toPlaylist
 import dev.yuxinqiao.kumone.data.toTrack
 import dev.yuxinqiao.kumone.ui.AvatarImage
+import dev.yuxinqiao.kumone.ui.CustomBackgroundBackdrop
+import dev.yuxinqiao.kumone.ui.LocalCustomBackground
+import dev.yuxinqiao.kumone.ui.LocalOpaquePageBackground
 import dev.yuxinqiao.kumone.ui.LocalBottomBarSpace
 import dev.yuxinqiao.kumone.ui.PinelyBackHandler
 import dev.yuxinqiao.kumone.ui.occurrenceRows
@@ -2472,10 +2475,20 @@ fun LibCoverFlowPage(
     header: (@Composable () -> Unit)? = null,
 ) {
     HideStatusBarImmersive()
+    // 封面流是覆盖层：自定义背景时 colorScheme.background 是
+    // Transparent，直接用它底下页面（歌单名/列表文字）会透
+    // 出来跟封面流标题叠影。自己画背景图+遮罩盖住底下页面，
+    // 没自定义背景用不透明页底；顶部标题与底部居中标题各一处。
+    val hasCustomBackground = LocalCustomBackground.current != null
+    Box(modifier = Modifier.fillMaxSize()) {
+    CustomBackgroundBackdrop(modifier = Modifier.fillMaxSize())
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(
+                if (hasCustomBackground) Color.Transparent
+                else LocalOpaquePageBackground.current,
+            ),
     ) {
         // 我的页横屏封面流照 iOS：只有「我的」标题+设置齿轮的
         // 导航栏，没有返回（转回竖屏即回列表）；资料库保留返回。
@@ -2498,6 +2511,7 @@ fun LibCoverFlowPage(
                 .weight(1f)
                 .fillMaxWidth(),
         )
+    }
     }
 }
 

@@ -7,6 +7,64 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.2.2 - 2027-01-02
+
+### iOS
+
+### **Added**
+
+·Added many unknown bugs.
+
+### **Fixed**
+
+·Fixed update checks wrongly reporting the app was up to date when the newest shared release page was tagged with the Android version; update checks now scan release pages and read the iOS version from the IPA file name.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### iOS版
+
+### **新增**
+
+·新增许多未知Bug。
+
+### **修复**
+
+·修复最新共享发布页使用安卓版本号时，检查更新误报已是最新版本；现在会扫描发布页并从 IPA 文件名识别 iOS 版本。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
+### Android 0.1.4
+
+### **Added**
+
+·Added many unknown bugs.
+
+### **Fixed**
+
+·Fixed landscape Cover Flow titles overlapping text from the page underneath.
+·Fixed the platform accounts page showing a pink delete block over the current account label; swipe left to reveal delete, with a final confirmation before deleting.
+·Fixed Daily Recommendations, Recently Played, Cross-Platform Favorites, and Music Cloud icons turning into solid white blobs in dark mode.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.4
+
+### **新增**
+
+·新增许多未知Bug。
+
+### **修复**
+
+·修复横屏封面流标题与底下页面文字重叠。
+·修复平台账号页粉色删除块盖住当前标识；现在左滑出现删除，删除前有最终确认。
+·修复深色模式下每日推荐、最近播放、跨平台收藏和音乐云盘图标变成白色方块圆坨。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ## iOS 0.2.1 - 2027-01-02
 
 ### iOS

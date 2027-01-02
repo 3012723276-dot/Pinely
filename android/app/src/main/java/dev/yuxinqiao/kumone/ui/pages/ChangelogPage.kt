@@ -58,6 +58,18 @@ private fun improved(vararg items: String) =
 /** 内嵌快照：离线兜底，联网拉到更新的安卓段后整表替换。 */
 private val androidChangelog: List<ChangelogRelease> = listOf(
     ChangelogRelease(
+        version = "0.1.4",
+        title = "v0.1.3 → v0.1.4",
+        sections = listOf(
+            added(),
+            fixed(
+                "修复横屏封面流标题与底下页面文字重叠。",
+                "修复平台账号页粉色删除块盖住当前标识；现在左滑出现删除，删除前有最终确认。",
+                "修复深色模式下每日推荐、最近播放、跨平台收藏和音乐云盘图标变成白色方块圆坨。",
+            ),
+        ),
+    ),
+    ChangelogRelease(
         version = "0.1.3",
         title = "v0.1.2 → v0.1.3",
         sections = listOf(
