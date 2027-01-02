@@ -209,7 +209,7 @@ private val PinelyTypography = Typography(
  * [uiScale] （设置 → 外观 → 界面大小， Android-only) scales the whole UI
  * through LocalDensity. [customBackgroundPath] （设置 → 外观 → 自定义背景图，
  * Android-only) paints the picked image behind the whole app; page
- * backgrounds go transparent so it shows through, cards stay opaque.
+ * backgrounds go transparent and cards semi-transparent so it shows through.
  */
 @Composable
 fun PinelyTheme(
@@ -250,17 +250,24 @@ fun PinelyTheme(
     ) {
         MaterialTheme(
             // With a custom image the page background must be transparent
-            // or every page's opaque background box would hide the image;
-            // surface cards keep their colour for readability. Without an
-            // image (or if the file is gone/undecodable) the ambient /
-            // default background is exactly as before.
-            colorScheme = baseColors.copy(
-                background = if (customBackground != null) {
-                    Color.Transparent
-                } else {
-                    ambientBackground
-                },
-            ),
+            // or every page's opaque background box would hide the image.
+            // Cards （浅色白卡 / 深色黑卡） go semi-transparent too so the
+            // image shows through them; alpha stays high enough (plus the
+            // readability scrim below) that card text stays readable.
+            // Without an image (or if the file is gone/undecodable) every
+            // colour is exactly as before.
+            colorScheme = if (customBackground != null) {
+                baseColors.copy(
+                    background = Color.Transparent,
+                    surface = baseColors.surface.copy(alpha = 0.70f),
+                    surfaceVariant = baseColors.surfaceVariant.copy(alpha = 0.62f),
+                    primaryContainer = baseColors.primaryContainer.copy(alpha = 0.62f),
+                    secondaryContainer = baseColors.secondaryContainer.copy(alpha = 0.62f),
+                    tertiaryContainer = baseColors.tertiaryContainer.copy(alpha = 0.62f),
+                )
+            } else {
+                baseColors.copy(background = ambientBackground)
+            },
             typography = PinelyTypography,
         ) {
             Box(modifier = Modifier.fillMaxSize()) {

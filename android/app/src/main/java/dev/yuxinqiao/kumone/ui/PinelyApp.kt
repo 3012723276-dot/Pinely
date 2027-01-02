@@ -1358,15 +1358,20 @@ fun PinelyApp(settings: AppSettings) {
             // latestRelease() 认共享正式版 v* 页（与 iOS IPA/TIPA
             // 同页、带安卓 APK 资产才算）和旧 android-v* 页；iOS-only
             // 的 v* 页没有 APK 资产，已在 latestRelease() 里滤掉。
-            // 这里再用 URL 的 /tag/ 段兜底挡一层。版本做语义比较而
-            // 不是 !=：内部 Beta 包比已发布标签新时不许报"更新"
-            // 降级，正式版同基线仍大于 Beta 照常报。
+            // 共享页的 tag 是 iOS 版本号（如 v0.2.1），安卓版本在
+            // APK 资产名里（Pinely-Android-0.1.1.apk），两者本来就
+            // 不相等——这里只验 tag 形状是共享正式版 vX.Y.Z 或旧
+            // android-v<安卓版本>，绝不能拿 tag 跟安卓版本比相等，
+            // 否则 0.1.0 查 0.1.1 会被误挡成「已是最新版本」。
+            // 版本做语义比较而不是 !=：内部 Beta 包比已发布标签新
+            // 时不许报"更新"降级，正式版同基线仍大于 Beta 照常报。
             val version = latest?.version.orEmpty()
                 .removePrefix("android-v").removePrefix("v")
             val releaseTag = latest?.url.orEmpty()
                 .substringAfter("/releases/tag/", "")
-            val isAndroidRelease = releaseTag == "v$version" ||
-                releaseTag == "android-v$version"
+            val isAndroidRelease =
+                releaseTag.matches(Regex("""v\d+\.\d+\.\d+""")) ||
+                    releaseTag == "android-v$version"
             if (version.isNotBlank() && isAndroidRelease &&
                 compareAppVersions(version, appVersionName) > 0
             ) {

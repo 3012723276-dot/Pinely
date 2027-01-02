@@ -29,6 +29,42 @@ The above is only an introduction to the general content of this update. Please 
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 
+### Android 0.1.2
+
+### **Added**
+
+·Added many unknown bugs.
+·Added online changelog syncing: opening the changelog now fetches the latest Android changelog automatically.
+
+### **Fixed**
+
+·Fixed update checks wrongly reporting the app was up to date and missing a new Android release published on the shared release page.
+
+### **Improved**
+
+·Improved cards with a custom background image: cards are now semi-transparent so the background shows through while text stays readable.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.2
+
+### **新增**
+
+·新增许多未知Bug。
+·新增更新日志联网同步，打开更新日志自动拉取最新安卓日志。
+
+### **修复**
+
+·修复检查更新误报已是最新版本，识别不到同页发布的新安卓版。
+
+### **改进**
+
+·改进自定义背景图时的卡片，改成半透明让背景透出，文字保持可读。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ### Android 0.1.1
 
 ### **Added**

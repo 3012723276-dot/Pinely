@@ -27,6 +27,11 @@ on:
         description: "Release notes (only used if this run creates the shared v<version> page)"
         required: false
         default: ""
+      join_existing_page:
+        description: "Android-only update: attach to the existing shared page (latest iOS assets stay) even though this build commit is newer than the page tag"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -251,6 +256,7 @@ jobs:
       - name: Publish APK onto the shared v<version> release page
         env:
           RELEASE_NOTES: ${{ inputs.notes }}
+          JOIN_EXISTING_PAGE: ${{ inputs.join_existing_page }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -267,8 +273,8 @@ jobs:
             if [ "$tag_type" = "tag" ]; then
               tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.object.sha')"
             fi
-            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
-              echo "::error::tag $TAG points at $tag_sha, but this APK was built from $GITHUB_SHA. Re-run this workflow from the $TAG ref so iOS and Android ship the same commit."
+            if [ "$tag_sha" != "$GITHUB_SHA" ] && [ "$JOIN_EXISTING_PAGE" != "true" ]; then
+              echo "::error::tag $TAG points at $tag_sha, but this APK was built from $GITHUB_SHA. Re-run this workflow from the $TAG ref so iOS and Android ship the same commit, or set join_existing_page for an Android-only update onto the existing page."
               exit 1
             fi
           fi
@@ -285,6 +291,9 @@ jobs:
               exit 1
             fi
             gh release upload "$TAG" "$APK"
+          elif [ "$JOIN_EXISTING_PAGE" = "true" ]; then
+            echo "::error::join_existing_page is set but release $TAG does not exist; refusing to create an Android-only page without the iOS assets."
+            exit 1
           else
             # First platform here creates the shared page, pinned to
             # this build commit. No upload --clobber fallback: if
