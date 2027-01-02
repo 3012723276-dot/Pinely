@@ -170,19 +170,23 @@ class QQPlatformClientImpl(context: Context) : PlatformClient {
     }
 
     // ---- Favorite write ----
-    // iOS QQMusicClient has NO add/remove-to-playlist write endpoint
-    // (收藏 is local cross-platform state there), so there is no
-    // verified protocol shape to port. These throw instead of faking
-    // success; wire them once a shape is verified on device.
+
+    /** Sync a heart to QQ「我喜欢」(dirId 201). */
+    suspend fun setLiked(track: Track, favorite: Boolean) =
+        api.setLiked(track, favorite)
+
+    // Generic playlist writes stay unsupported: the shared Playlist
+    // id is a dissid, while PlaylistDetailWrite addresses playlists
+    // by account-local dirId, which only「我喜欢」(201) is known for.
 
     suspend fun addToPlaylist(playlistId: String, track: Track): Nothing =
         throw QQException.Unsupported(
-            "QQ收藏写入未接通：iOS 版无此接口形状，待真机验证协议后再实现",
+            "QQ普通歌单收藏写入未接通：缺少该歌单的 dirId",
         )
 
     suspend fun removeFromPlaylist(playlistId: String, track: Track): Nothing =
         throw QQException.Unsupported(
-            "QQ取消收藏写入未接通：iOS 版无此接口形状，待真机验证协议后再实现",
+            "QQ普通歌单取消收藏写入未接通：缺少该歌单的 dirId",
         )
 }
 

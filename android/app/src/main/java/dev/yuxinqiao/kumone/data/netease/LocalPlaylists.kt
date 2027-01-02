@@ -412,8 +412,36 @@ class LocalAggregatePlaylistStore(context: Context) {
         return added
     }
 
-    fun addAll(tracks: List<Track>, playlistId: String): Int =
-        tracks.count { add(it, playlistId) }
+    /**
+     * Batch append (批量添加到歌单): one mutate + one persist for the
+     * whole selection instead of add() per track re-writing the index
+     * every time. Duplicates — already in the playlist or repeated
+     * inside [tracks] itself — and unrestorable tracks are skipped;
+     * order follows [tracks]. Returns how many were actually added,
+     * so callers report added vs skipped honestly. Target is always a
+     * local aggregate playlist; platform playlists are never written.
+     */
+    fun addAll(tracks: List<Track>, playlistId: String): Int {
+        var added = 0
+        mutate(playlistId) { playlist ->
+            val seen = playlist.entries
+                .map { it.identityKey }
+                .toMutableSet()
+            val fresh = tracks.filter {
+                LocalPlaylistBackup.isRestorable(it) && seen.add(it.key)
+            }
+            added = fresh.size
+            if (fresh.isEmpty()) {
+                playlist
+            } else {
+                playlist.copy(
+                    entries = playlist.entries +
+                        fresh.map { LocalPlaylistEntry(track = it) },
+                )
+            }
+        }
+        return added
+    }
 
     fun removeEntry(entryId: String, playlistId: String) {
         mutate(playlistId) { playlist ->

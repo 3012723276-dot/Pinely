@@ -1403,6 +1403,40 @@ class QQMusicApi(private val store: QQSessionStore) {
         return parseComments(fetchGet(url), pageSize)
     }
 
+    /**
+     * Add/remove a song in QQ「我喜欢」(dirId 201) via
+     * PlaylistDetailWrite. The write needs QQ's numeric song id, not
+     * the shared Track mid; complete it through song detail when the
+     * parse cache does not carry it yet. Code 0 alone is not treated
+     * as proof by the caller, which reads the liked list back.
+     */
+    suspend fun setLiked(track: Track, favorite: Boolean) {
+        if (store.activeUin() == null || store.activeCookie() == null) {
+            throw QQException.NotLoggedIn()
+        }
+        var songId = metaCache[track.id]?.songId?.toLongOrNull()
+        if (songId == null || songId <= 0L) {
+            songDetail(track.id)
+            songId = metaCache[track.id]?.songId?.toLongOrNull()
+        }
+        val id = songId?.takeIf { it > 0L }
+            ?: throw QQException.BadResponse("QQ收藏同步失败：未拿到歌曲数字 ID")
+        val data = musicu(
+            "music.musicasset.PlaylistDetailWrite",
+            if (favorite) "AddSonglist" else "DelSonglist",
+            JSONObject()
+                .put("dirId", 201)
+                .put(
+                    "v_songInfo",
+                    JSONArray().put(
+                        JSONObject().put("songType", 0).put("songId", id),
+                    ),
+                ),
+        )
+        val code = musicuCode(data)
+        if (code != 0) throw QQException.ApiCode(code ?: -1)
+    }
+
     // ---- Recent plays / listening-report counts ----
 
     data class RecentPlay(val track: Track, val plays: Int, val playedAtMs: Long? = null)

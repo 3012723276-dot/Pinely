@@ -149,6 +149,9 @@ import dev.yuxinqiao.kumone.ui.PinelyGlyph
 import dev.yuxinqiao.kumone.ui.PinelyIcon
 import dev.yuxinqiao.kumone.ui.RemoteCover
 import dev.yuxinqiao.kumone.ui.SnowfallAlertDialog
+import dev.yuxinqiao.kumone.ui.BatchAddSelectionBar
+import dev.yuxinqiao.kumone.ui.LocalPlaylistPickerDialog
+import dev.yuxinqiao.kumone.ui.TrackSelectionCircle
 import dev.yuxinqiao.kumone.ui.SnowfallDropdownMenu
 import dev.yuxinqiao.kumone.ui.snowLandingSurface
 import dev.yuxinqiao.kumone.ui.SourceBadge
@@ -162,6 +165,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -640,8 +646,14 @@ private fun LibLikedCoverArtworkContent(
 @Composable
 private fun LibSwipeToDeleteRow(
     onDelete: () -> Unit,
+    enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
+    // 多选时左滑删除关掉, 免得选歌时误滑删歌。
+    if (!enabled) {
+        content()
+        return
+    }
     val density = LocalDensity.current
     val deleteWidthPx = with(density) { 88.dp.toPx() }
     var offsetX by remember { mutableFloatStateOf(0f) }
@@ -960,6 +972,10 @@ private fun LibTrackRow(
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
+    // 批量添加到歌单多选: leading selection circle while selecting;
+    // the caller routes onClick to toggling instead of playing.
+    selecting: Boolean = false,
+    selected: Boolean = false,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -978,6 +994,10 @@ private fun LibTrackRow(
                 .padding(horizontal = 16.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selecting) {
+                TrackSelectionCircle(selected = selected)
+                Spacer(Modifier.width(12.dp))
+            }
             RemoteCover(
                 url = track.coverUrl,
                 modifier = Modifier.size(46.dp),
@@ -2963,44 +2983,47 @@ private fun LibFavoritesPage(
         }
     }
 
+    val unlikeInFlight = remember { mutableSetOf<String>() }
+
     fun onHeart(track: Track) {
+        // A platform row stays visible while its unlike syncs; a
+        // second tap must not launch a duplicate sync.
+        if (!unlikeInFlight.add(track.key)) return
+        // Every row here is liked (platform list merged with local
+        // hearts), so a tap always unlikes: local stores first, then
+        // the same unlike syncs to the track's own platform「我喜欢」
+        // and is read back there. A platform row stays visible until
+        // the sync lands; on failure it remains, because the platform
+        // still has the song.
         val isPlatformTrack = result?.tracks?.any { it.key == track.key } == true
-        when {
-            // Local-only heart: removing it removes the row.
-            !isPlatformTrack -> {
-                cross.remove(track)
-                if (store.isFavorite(track)) store.toggleFavorite(track)
-                message(t("已取消收藏"))
-            }
-            // 网易云： unlike syncs to the platform (iOS likeTrack).
-            platform == MusicPlatform.NETEASE -> {
-                cross.remove(track)
-                if (store.isFavorite(track)) store.toggleFavorite(track)
+        cross.remove(track)
+        if (store.isFavorite(track)) store.toggleFavorite(track)
+        if (!isPlatformTrack) removeShown(track)
+        message(t("已取消收藏，正在同步到") + track.platform.displayName)
+        scope.launch {
+            try {
+            runCatching {
+                LikedPlaylists.setFavorite(context, clients, track, favorite = false)
+            }.onSuccess {
                 removeShown(track)
-                message(t("已取消收藏"))
-                scope.launch {
-                    runCatching { LikedPlaylists.neteaseUnlike(context, track) }
-                        .onFailure { error ->
-                            message(
-                                userFacingMessage(
-                                    error,
-                                    t("网易云取消喜欢失败，刷新后可能恢复"),
-                                ),
-                            )
-                        }
-                }
+                message(track.platform.displayName + t("已取消喜欢并同步"))
+            }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                RunLog.warn(
+                    "liked",
+                    "${track.platform.displayName}取消喜欢同步失败：《${track.title}》",
+                    error,
+                )
+                message(
+                    userFacingMessage(
+                        error,
+                        t("本机已取消，但同步到") +
+                            track.platform.displayName + t("我喜欢失败，刷新后可能恢复"),
+                    ),
+                )
             }
-            // QQ/汽水 have no verified unlike write (iOS keeps the heart
-            // as cross-platform favorite state); never fake a sync.
-            else -> {
-                if (cross.contains(track) || store.isFavorite(track)) {
-                    cross.remove(track)
-                    if (store.isFavorite(track)) store.toggleFavorite(track)
-                    message(t("已取消收藏"))
-                } else {
-                    cross.add(track)
-                    message(t("已添加到我喜欢的音乐"))
-                }
+            } finally {
+                unlikeInFlight.remove(track.key)
             }
         }
     }
@@ -3559,6 +3582,8 @@ private fun LibCrossFavoritesPage(
     val context = LocalContext.current
     val cross = remember { LibraryData.favorites(context) }
     val crossList = rememberFlowValue(cross.favorites)
+    val clients = remember { LibraryData.clients(context) }
+    val scope = rememberCoroutineScope()
     var reloadKey by remember { mutableIntStateOf(0) }
     val shown = remember(crossList, reloadKey) {
         libMergedFavorites(store, cross)
@@ -3611,7 +3636,43 @@ private fun LibCrossFavoritesPage(
                                         store.toggleFavorite(track)
                                     }
                                     reloadKey += 1
-                                    message(t("已取消收藏"))
+                                    message(
+                                        t("已取消收藏，正在同步到") +
+                                            track.platform.displayName,
+                                    )
+                                    scope.launch {
+                                        runCatching {
+                                            LikedPlaylists.setFavorite(
+                                                context, clients, track,
+                                                favorite = false,
+                                            )
+                                        }.onSuccess {
+                                            message(
+                                                track.platform.displayName +
+                                                    t("已取消喜欢并同步"),
+                                            )
+                                        }.onFailure { error ->
+                                            if (error is
+                                                kotlinx.coroutines.CancellationException
+                                            ) {
+                                                throw error
+                                            }
+                                            RunLog.warn(
+                                                "liked",
+                                                "${track.platform.displayName}" +
+                                                    "取消喜欢同步失败：《${track.title}》",
+                                                error,
+                                            )
+                                            message(
+                                                userFacingMessage(
+                                                    error,
+                                                    t("本机已取消，但同步到") +
+                                                        track.platform.displayName +
+                                                        t("我喜欢失败"),
+                                                ),
+                                            )
+                                        }
+                                    }
                                 }
                             },
                         )
@@ -5783,10 +5844,97 @@ private fun LibSyncedPlaylistDetail(
         }
     }
 
-    if (LandscapeTrackCoverFlow(playlist.name.ifBlank { t("未命名歌单") }, tracks.orEmpty(), play, onBack, onCoverFlowActiveChanged)) return
+    // iOS PlatformViews: plus circle in the header and 导入到本地歌单
+    // in the ellipsis menu both copy this playlist into a new local
+    // playlist; the platform playlist itself is never touched.
+    fun importToLocal() {
+        val loaded = tracks.orEmpty()
+        if (loaded.isEmpty()) {
+            message?.invoke(t("歌单里没有可导入的歌曲"))
+            return
+        }
+        val (imported, count) = LibraryData.localPlaylists(context)
+            .importAsLocalPlaylist(
+                name = playlist.name.ifBlank {
+                    playlist.platform.displayName
+                },
+                intro = "从${playlist.platform.displayName}同步导入",
+                tracks = loaded,
+            )
+        message?.invoke(
+            "已导入到本地歌单「${imported.name}」（$count 首）",
+        )
+    }
+    var moreOpen by remember { mutableStateOf(false) }
+    // 批量添加到歌单多选: target is always a local playlist.
+    var selecting by remember(playlist.platform, playlist.id) {
+        mutableStateOf(false)
+    }
+    var selectedKeys by remember(playlist.platform, playlist.id) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    var pickerOpen by remember(playlist.platform, playlist.id) {
+        mutableStateOf(false)
+    }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedKeys = emptySet()
+    }
+    fun toggleSelected(track: Track) {
+        selectedKeys = if (track.key in selectedKeys) {
+            selectedKeys - track.key
+        } else {
+            selectedKeys + track.key
+        }
+    }
+    fun finishBatchAdd(targetName: String, added: Int, picked: Int) {
+        val skipped = picked - added
+        message?.invoke(
+            if (skipped > 0) {
+                "已添加 $added 首到本地歌单「$targetName」" +
+                    "（$skipped 首已在歌单里或无法添加）"
+            } else {
+                "已添加 $added 首到本地歌单「$targetName」"
+            },
+        )
+        pickerOpen = false
+        selecting = false
+        selectedKeys = emptySet()
+    }
+
+    if (!selecting && LandscapeTrackCoverFlow(playlist.name.ifBlank { t("未命名歌单") }, tracks.orEmpty(), play, onBack, onCoverFlowActiveChanged)) return
+    Box(modifier = Modifier.fillMaxSize()) {
     PageScaffold(
         title = playlist.name.ifBlank { t("未命名歌单") },
         onBack = onBack,
+        trailing = {
+            if (!tracks.isNullOrEmpty()) {
+                Box {
+                    LibIconButton(glyph = PinelyGlyph.More) {
+                        moreOpen = true
+                    }
+                    SnowfallDropdownMenu(
+                        expanded = moreOpen,
+                        onDismissRequest = { moreOpen = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(t("导入到本地歌单")) },
+                            onClick = {
+                                moreOpen = false
+                                importToLocal()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(t("批量添加")) },
+                            onClick = {
+                                moreOpen = false
+                                selecting = true
+                            },
+                        )
+                    }
+                }
+            }
+        },
     ) {
         item {
             Row(
@@ -5843,6 +5991,27 @@ private fun LibSyncedPlaylistDetail(
                 ) {
                     tracks?.let { play(it, 0) }
                 }
+                Spacer(Modifier.width(10.dp))
+                // iOS header plus circle （收藏 = 导入到本地歌单）.
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.onSurface
+                                .copy(alpha = 0.06f),
+                        )
+                        .clickable(enabled = !tracks.isNullOrEmpty()) {
+                            importToLocal()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PinelyIcon(
+                        glyph = PinelyGlyph.Plus,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        size = 16.dp,
+                    )
+                }
             }
         }
         when {
@@ -5876,12 +6045,73 @@ private fun LibSyncedPlaylistDetail(
                         LibTrackRow(
                             track = track,
                             showDivider = index != loaded.lastIndex,
-                            onClick = { play(loaded, index) },
+                            selecting = selecting,
+                            selected = track.key in selectedKeys,
+                            onClick = {
+                                if (selecting) {
+                                    toggleSelected(track)
+                                } else {
+                                    play(loaded, index)
+                                }
+                            },
+                            onLongClick = {
+                                if (!selecting) {
+                                    selecting = true
+                                    selectedKeys = setOf(track.key)
+                                }
+                            },
                         )
                     }
                 }
             }
         }
+    }
+    if (selecting) {
+        val loadedKeys = tracks.orEmpty().map { it.key }.toSet()
+        BatchAddSelectionBar(
+            selectedCount = selectedKeys.size,
+            allSelected = loadedKeys.isNotEmpty() &&
+                loadedKeys.all { it in selectedKeys },
+            onToggleSelectAll = {
+                selectedKeys = if (
+                    loadedKeys.isNotEmpty() &&
+                    loadedKeys.all { it in selectedKeys }
+                ) {
+                    selectedKeys - loadedKeys
+                } else {
+                    selectedKeys + loadedKeys
+                }
+            },
+            onAdd = { pickerOpen = true },
+            onDone = {
+                selecting = false
+                selectedKeys = emptySet()
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 132.dp),
+        )
+    }
+    }
+    if (pickerOpen) {
+        val playlistStore = LibraryData.localPlaylists(context)
+        val localPlaylists = rememberFlowValue(playlistStore.playlists)
+        val picked = tracks.orEmpty()
+            .filter { it.key in selectedKeys }
+        LocalPlaylistPickerDialog(
+            playlists = localPlaylists,
+            selectedCount = picked.size,
+            onPick = { target ->
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onCreateAndPick = { name ->
+                val target = playlistStore.create(name)
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onDismiss = { pickerOpen = false },
+        )
     }
 }
 
@@ -6237,6 +6467,39 @@ private fun LibLocalPlaylistDetail(
     val playlistStore = remember { LibraryData.localPlaylists(context) }
     var adding by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    // 批量添加到歌单多选: selection by entry id (search-filter
+    // safe), target is another local playlist — never this one,
+    // never a platform playlist.
+    var selecting by remember(playlist.id) { mutableStateOf(false) }
+    var selectedEntryIds by remember(playlist.id) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    var pickerOpen by remember(playlist.id) { mutableStateOf(false) }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedEntryIds = emptySet()
+    }
+    fun toggleSelected(entryId: String) {
+        selectedEntryIds = if (entryId in selectedEntryIds) {
+            selectedEntryIds - entryId
+        } else {
+            selectedEntryIds + entryId
+        }
+    }
+    fun finishBatchAdd(targetName: String, added: Int, picked: Int) {
+        val skipped = picked - added
+        message(
+            if (skipped > 0) {
+                "已添加 $added 首到本地歌单「$targetName」" +
+                    "（$skipped 首已在歌单里或无法添加）"
+            } else {
+                "已添加 $added 首到本地歌单「$targetName」"
+            },
+        )
+        pickerOpen = false
+        selecting = false
+        selectedEntryIds = emptySet()
+    }
     // 歌单内搜索 (iOS 2026-12-27): 原文 + 拼音首字母/全拼
     // (孤独患者 gdhz / g / guduhuanzhe), 见 TrackSearchMatcher。
     var showSearch by remember { mutableStateOf(false) }
@@ -6280,12 +6543,13 @@ private fun LibLocalPlaylistDetail(
     // 让它不接管, 调用点保持无条件。
     if (LandscapeTrackCoverFlow(
             playlist.name.ifBlank { t("本地歌单") },
-            if (showSearch) emptyList() else tracks,
+            if (showSearch || selecting) emptyList() else tracks,
             play,
             onBack,
             onCoverFlowActiveChanged,
         )
     ) return
+    Box(modifier = Modifier.fillMaxSize()) {
     PageScaffold(
         title = playlist.name.ifBlank { t("本地歌单") },
         onBack = onBack,
@@ -6303,6 +6567,15 @@ private fun LibLocalPlaylistDetail(
                             showSearch = true
                         },
                     )
+                    if (playlist.entries.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text(t("批量添加")) },
+                            onClick = {
+                                menuOpen = false
+                                selecting = true
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(t("编辑歌单")) },
                         onClick = {
@@ -6430,6 +6703,7 @@ private fun LibLocalPlaylistDetail(
                         // 删错歌 (iOS 2026-12-28 同款修复)。
                         key(entry.id) {
                             LibSwipeToDeleteRow(
+                                enabled = !selecting,
                                 onDelete = {
                                     playlistStore.removeEntry(
                                         entry.id,
@@ -6447,10 +6721,30 @@ private fun LibLocalPlaylistDetail(
                                         .joinToString(" · "),
                                     showDivider =
                                         index != shownEntries.lastIndex,
+                                    selecting = selecting,
+                                    selected = entry.id in
+                                        selectedEntryIds,
                                     // 搜索结果点播: 队列是过滤后列表
                                     // (iOS 同款), 不是整张歌单。
-                                    onClick = { play(shownTracks, index) },
-                                    trailing = {
+                                    // 多选时点行只切换选中。
+                                    onClick = {
+                                        if (selecting) {
+                                            toggleSelected(entry.id)
+                                        } else {
+                                            play(shownTracks, index)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (!selecting) {
+                                            selecting = true
+                                            selectedEntryIds =
+                                                setOf(entry.id)
+                                        }
+                                    },
+                                    trailing = if (selecting) {
+                                        null
+                                    } else {
+                                        {
                                         // 搜索时排序禁用 (iOS
                                         // moveDisabled): 过滤后下标
                                         // 对不上原顺序, 上/下移按钮
@@ -6501,6 +6795,7 @@ private fun LibLocalPlaylistDetail(
                                             )
                                             message(t("已从歌单移除"))
                                         }
+                                        }
                                     },
                                 )
                             }
@@ -6509,6 +6804,54 @@ private fun LibLocalPlaylistDetail(
                 }
             }
         }
+    }
+    if (selecting) {
+        val shownIds = shownEntries.map { it.id }.toSet()
+        BatchAddSelectionBar(
+            selectedCount = selectedEntryIds.size,
+            allSelected = shownIds.isNotEmpty() &&
+                shownIds.all { it in selectedEntryIds },
+            onToggleSelectAll = {
+                selectedEntryIds = if (
+                    shownIds.isNotEmpty() &&
+                    shownIds.all { it in selectedEntryIds }
+                ) {
+                    selectedEntryIds - shownIds
+                } else {
+                    selectedEntryIds + shownIds
+                }
+            },
+            onAdd = { pickerOpen = true },
+            onDone = {
+                selecting = false
+                selectedEntryIds = emptySet()
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 132.dp),
+        )
+    }
+    }
+    if (pickerOpen) {
+        val localPlaylists = rememberFlowValue(playlistStore.playlists)
+        val picked = playlist.entries
+            .filter { it.id in selectedEntryIds }
+            .map { it.track }
+        LocalPlaylistPickerDialog(
+            // 目标只能本地歌单, 且不含当前这张 (加给自己全是重复)。
+            playlists = localPlaylists.filter { it.id != playlist.id },
+            selectedCount = picked.size,
+            onPick = { target ->
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onCreateAndPick = { name ->
+                val target = playlistStore.create(name)
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onDismiss = { pickerOpen = false },
+        )
     }
 }
 
@@ -6521,15 +6864,24 @@ private fun LibAddTracksPage(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val clients = remember { LibraryData.clients(context) }
     val playlistStore = remember { LibraryData.localPlaylists(context) }
     val playlists = rememberFlowValue(playlistStore.playlists)
     val current = playlists.firstOrNull { it.id == playlist.id } ?: playlist
     val existingKeys = current.entries.map { it.identityKey }.toSet()
+
     var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var sourceTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var sourceTitle by remember { mutableStateOf<String?>(null) }
+    var isPlaylistSource by remember { mutableStateOf(false) }
+    var playlistFilter by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
     var searchErrors by remember { mutableStateOf<List<String>>(emptyList()) }
-    var searching by remember { mutableStateOf(false) }
-    var searched by remember { mutableStateOf(false) }
+    var platformPlaylists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
+    var playlistErrors by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loadingPlaylists by remember { mutableStateOf(true) }
+    var loadGeneration by remember { mutableIntStateOf(0) }
 
     fun add(track: Track) {
         if (playlistStore.add(track, playlist.id)) {
@@ -6539,68 +6891,292 @@ private fun LibAddTracksPage(
         }
     }
 
-    val favorites = remember {
-        libMergedFavorites(store, LibraryData.favorites(context))
+    // 批量添加多选: target is this local playlist; already-added
+    // tracks are not selectable and select-all skips them.
+    var selecting by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedKeys = emptySet()
+    }
+    fun toggleSelected(track: Track) {
+        selectedKeys = if (track.key in selectedKeys) {
+            selectedKeys - track.key
+        } else {
+            selectedKeys + track.key
+        }
     }
 
+    fun show(tracks: List<Track>, title: String, playlistSource: Boolean) {
+        selecting = false
+        selectedKeys = emptySet()
+        val seen = HashSet<String>()
+        sourceTracks = tracks.filter { seen.add(it.key) }
+        sourceTitle = title
+        isPlaylistSource = playlistSource
+        playlistFilter = ""
+        errorMessage = if (sourceTracks.isEmpty()) t("这里还没有歌曲") else null
+    }
+
+    fun loadSource(title: String, loader: suspend () -> List<Track>) {
+        val generation = ++loadGeneration
+        loading = true
+        errorMessage = null
+        searchErrors = emptyList()
+        scope.launch {
+            try {
+                val tracks = loader()
+                if (generation != loadGeneration) return@launch
+                show(tracks, title, playlistSource = true)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != loadGeneration) return@launch
+                RunLog.warn("library", "添加歌曲来源加载失败：$title", error)
+                sourceTracks = emptyList()
+                sourceTitle = title
+                isPlaylistSource = true
+                errorMessage = userFacingMessage(
+                    error,
+                    t("加载失败，请稍后重试"),
+                )
+            } finally {
+                if (generation == loadGeneration) loading = false
+            }
+        }
+    }
+
+    // 已有歌单 (iOS loadPlatformPlaylists): every platform's created +
+    // subscribed playlists, loaded on appear. Signed-out platforms
+    // simply contribute no rows; failures are named, not hidden.
+    LaunchedEffect(Unit) {
+        val results = coroutineScope {
+            MusicPlatform.entries.map { platform ->
+                async { MyPlaylists.load(context, platform, clients) }
+            }.map { it.await() }
+        }
+        val seen = HashSet<String>()
+        platformPlaylists = results.flatMap { it.created + it.subscribed }
+            .filter { seen.add("${it.platform.name}:${it.id}") }
+        playlistErrors = results
+            .filter { it.state == MyPlaylistsLoadState.FAILED }
+            .map {
+                it.errorMessage
+                    ?: "${it.platform.displayName}歌单同步失败，请稍后重试"
+            }
+        loadingPlaylists = false
+    }
+
+    // Global search across the three platforms (iOS searchable,
+    // 350ms debounce). A generation guard keeps a slow earlier
+    // search from overwriting a newer one or a picked source.
+    LaunchedEffect(query) {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) {
+            // Clearing the query cancels the in-flight search effect;
+            // without this the spinner would stick forever.
+            loading = false
+            return@LaunchedEffect
+        }
+        delay(350L)
+        val generation = ++loadGeneration
+        loading = true
+        errorMessage = null
+        // Three platforms in parallel (iOS aggregate search); one
+        // platform failing keeps the other platforms' hits.
+        val perPlatform = coroutineScope {
+            MusicPlatform.entries.map { platform ->
+                async {
+                    val client = clients[platform]
+                        ?: return@async platform to
+                            Result.success(emptyList<Track>())
+                    platform to try {
+                        Result.success(client.search(keyword))
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Result.failure(error)
+                    }
+                }
+            }.map { it.await() }
+        }
+        val collected = mutableListOf<Track>()
+        val failures = mutableListOf<String>()
+        for ((platform, outcome) in perPlatform) {
+            outcome.onSuccess { collected.addAll(it) }
+                .onFailure { error ->
+                    RunLog.error(
+                        "library",
+                        "添加歌曲页${platform.displayName}搜索失败",
+                        error,
+                    )
+                    failures.add(
+                        userFacingMessage(
+                            error,
+                            "${platform.displayName}搜索失败，请稍后重试",
+                        ),
+                    )
+                }
+        }
+        if (generation != loadGeneration) return@LaunchedEffect
+        searchErrors = failures
+        show(collected, t("搜索结果"), playlistSource = false)
+        if (collected.isEmpty() && failures.isNotEmpty()) {
+            errorMessage = failures.first()
+        }
+        loading = false
+    }
+
+    val filteredTracks = remember(sourceTracks, isPlaylistSource, playlistFilter) {
+        if (!isPlaylistSource || playlistFilter.isBlank()) {
+            sourceTracks
+        } else {
+            sourceTracks.filter { track ->
+                TrackSearchMatcher.matches(
+                    playlistFilter,
+                    track.title,
+                    track.artists,
+                    track.album,
+                )
+            }
+        }
+    }
+    val localSources = playlists.filter { it.id != playlist.id }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     PageScaffold(title = t("添加歌曲"), onBack = onBack) {
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                 Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = { Text(t("搜索歌曲、歌手")) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    LibPillButton(text = t("搜索"), filled = true, enabled = !searching) {
-                        val keyword = query.trim()
-                        if (keyword.isEmpty()) return@LibPillButton
-                        searching = true
-                        searched = true
-                        searchErrors = emptyList()
-                        scope.launch {
-                            val clients = LibraryData.clients(context)
-                            val collected = mutableListOf<Track>()
-                            val failures = mutableListOf<String>()
-                            for (platform in MusicPlatform.entries) {
-                                val client = clients[platform] ?: continue
-                                try {
-                                    collected.addAll(client.search(keyword))
-                                } catch (
-                                    e: kotlin.coroutines.cancellation.CancellationException
-                                ) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    // A failed platform is not "no results":
-                                    // log the raw error, show the plain
-                                    // message, keep other platforms' hits.
-                                    RunLog.error(
-                                        "library",
-                                        "添加歌曲页${platform.displayName}搜索失败",
-                                        e,
-                                    )
-                                    failures.add(
-                                        userFacingMessage(
-                                            e,
-                                            "${platform.displayName}搜索失败，请稍后重试",
-                                        ),
-                                    )
-                                }
-                            }
-                            results = collected
-                            searchErrors = failures
-                            searching = false
-                        }
-                    }
-                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(t("搜索歌曲、歌手")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Spacer(Modifier.height(8.dp))
             }
         }
-        if (searching) {
+        if (query.isBlank()) {
+            item { PageSectionHeader(t("我喜欢的音乐")) }
+            item {
+                PageCard {
+                    MusicPlatform.entries.forEachIndexed { index, platform ->
+                        LibAddSourceRow(
+                            title = platform.displayName,
+                            badge = t("我喜欢的音乐"),
+                            coverUrl = null,
+                            heart = true,
+                            showDivider = index != MusicPlatform.entries.lastIndex,
+                        ) {
+                            loadSource(t("我喜欢的音乐")) {
+                                val result = LikedPlaylists.load(
+                                    context, platform, clients,
+                                )
+                                when (result.state) {
+                                    LikedLoadState.OK -> LikedPlaylists.merge(
+                                        result.tracks,
+                                        libMergedFavorites(
+                                            store,
+                                            LibraryData.favorites(context),
+                                        ).filter { it.platform == platform },
+                                    )
+                                    LikedLoadState.SIGNED_OUT ->
+                                        throw IllegalStateException(
+                                            "未登录${platform.displayName}",
+                                        )
+                                    LikedLoadState.NOT_FOUND ->
+                                        throw IllegalStateException(
+                                            t("未找到我喜欢的音乐歌单"),
+                                        )
+                                    LikedLoadState.FAILED ->
+                                        throw IllegalStateException(
+                                            result.errorMessage
+                                                ?: "${platform.displayName}" +
+                                                "我喜欢的音乐加载失败，请稍后重试",
+                                        )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item { PageSectionHeader(t("已有歌单")) }
+            if (loadingPlaylists) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+            playlistErrors.forEach { error ->
+                item { PageCaption(error) }
+            }
+            if (localSources.isEmpty() && platformPlaylists.isEmpty() &&
+                !loadingPlaylists
+            ) {
+                item { PageCaption(t("还没有已有歌单")) }
+            }
+            if (localSources.isNotEmpty() || platformPlaylists.isNotEmpty()) {
+                item {
+                    PageCard {
+                        val rows = localSources.size + platformPlaylists.size
+                        var rowIndex = 0
+                        localSources.forEach { source ->
+                            val index = rowIndex++
+                            LibAddSourceRow(
+                                title = source.name,
+                                badge = t("本地歌单"),
+                                subtitle = "${source.entries.size} 首",
+                                coverUrl = source.entries.firstOrNull()
+                                    ?.track?.coverUrl,
+                                heart = false,
+                                showDivider = index != rows - 1,
+                            ) {
+                                loadGeneration += 1
+                                loading = false
+                                searchErrors = emptyList()
+                                show(
+                                    source.entries.map { it.track },
+                                    source.name,
+                                    playlistSource = true,
+                                )
+                            }
+                        }
+                        platformPlaylists.forEach { source ->
+                            val index = rowIndex++
+                            LibAddSourceRow(
+                                title = source.name,
+                                badge = source.platform.badge,
+                                subtitle = if (source.trackCount > 0) {
+                                    "${source.trackCount} 首"
+                                } else {
+                                    null
+                                },
+                                coverUrl = source.coverUrl,
+                                heart = false,
+                                showDivider = index != rows - 1,
+                            ) {
+                                loadSource(source.name) {
+                                    MyPlaylists.loadTracks(
+                                        context, source, clients,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (loading) {
             item {
                 Box(
                     modifier = Modifier
@@ -6613,44 +7189,88 @@ private fun LibAddTracksPage(
                     )
                 }
             }
-        } else if (searched) {
-            item { PageSectionHeader(t("搜索结果")) }
-            if (results.isEmpty() && searchErrors.isNotEmpty()) {
-                // Every hit is missing because platforms failed, not
-                // because nothing matched: say so instead of 没有找到.
-                item {
-                    LibEmpty(
-                        title = searchErrors.first(),
-                        subtitle = searchErrors.drop(1)
-                            .joinToString("\n")
-                            .ifEmpty { null },
-                    )
+        } else if (sourceTitle != null) {
+            item { PageSectionHeader(sourceTitle ?: "") }
+            if (!selecting && filteredTracks.any {
+                    it.key !in existingKeys
                 }
-            } else if (results.isEmpty()) {
+            ) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        LibPillButton(text = t("批量添加")) {
+                            selecting = true
+                        }
+                    }
+                }
+            }
+            searchErrors.drop(
+                if (sourceTracks.isEmpty() && searchErrors.isNotEmpty()) 1 else 0,
+            ).forEach { error ->
+                item { PageCaption(error) }
+            }
+            if (isPlaylistSource && sourceTracks.isNotEmpty()) {
+                item {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        OutlinedTextField(
+                            value = playlistFilter,
+                            onValueChange = { playlistFilter = it },
+                            placeholder = { Text(t("搜索歌单内歌曲")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+            }
+            val shownError = errorMessage
+            if (shownError != null) {
+                item { LibEmpty(title = shownError) }
+            } else if (filteredTracks.isEmpty()) {
                 item { LibEmpty(title = t("没有找到相关结果")) }
             } else {
-                // Partial failure: keep the hits, still surface which
-                // platform dropped out above them.
-                searchErrors.forEach { error ->
-                    item { PageCaption(error) }
-                }
                 item {
                     PageCard {
-                        results.forEachIndexed { index, track ->
+                        filteredTracks.forEachIndexed { index, track ->
                             val added = track.key in existingKeys
                             LibTrackRow(
                                 track = track,
                                 subtitle = listOf(
                                     track.artists,
                                     track.platform.displayName,
-                                ).filter { it.isNotBlank() }.joinToString(" · "),
+                                ).filter { it.isNotBlank() }
+                                    .joinToString(" · "),
                                 trailingText = if (added) t("已添加") else null,
-                                showDivider = index != results.lastIndex,
-                                onClick = { if (!added) add(track) },
-                                trailing = {
-                                    if (!added) {
-                                        LibIconButton(glyph = PinelyGlyph.Plus) {
-                                            add(track)
+                                showDivider = index != filteredTracks.lastIndex,
+                                selecting = selecting && !added,
+                                selected = track.key in selectedKeys,
+                                onClick = {
+                                    when {
+                                        added -> Unit
+                                        selecting -> toggleSelected(track)
+                                        else -> add(track)
+                                    }
+                                },
+                                onLongClick = {
+                                    if (!added && !selecting) {
+                                        selecting = true
+                                        selectedKeys = setOf(track.key)
+                                    }
+                                },
+                                trailing = if (selecting) {
+                                    null
+                                } else {
+                                    {
+                                        if (!added) {
+                                            LibIconButton(
+                                                glyph = PinelyGlyph.Plus,
+                                            ) {
+                                                add(track)
+                                            }
                                         }
                                     }
                                 },
@@ -6660,32 +7280,130 @@ private fun LibAddTracksPage(
                 }
             }
         }
-        if (favorites.isNotEmpty()) {
-            item { PageSectionHeader(t("我喜欢的音乐")) }
-            item {
-                PageCard {
-                    favorites.forEachIndexed { index, track ->
-                        val added = track.key in existingKeys
-                        LibTrackRow(
-                            track = track,
-                            subtitle = listOf(
-                                track.artists,
-                                track.platform.displayName,
-                            ).filter { it.isNotBlank() }.joinToString(" · "),
-                            trailingText = if (added) t("已添加") else null,
-                            showDivider = index != favorites.lastIndex,
-                            onClick = { if (!added) add(track) },
-                            trailing = {
-                                if (!added) {
-                                    LibIconButton(glyph = PinelyGlyph.Plus) {
-                                        add(track)
-                                    }
-                                }
-                            },
-                        )
-                    }
+    }
+    if (selecting) {
+        val selectableKeys = filteredTracks
+            .filter { it.key !in existingKeys }
+            .map { it.key }
+            .toSet()
+        BatchAddSelectionBar(
+            selectedCount = selectedKeys.size,
+            allSelected = selectableKeys.isNotEmpty() &&
+                selectableKeys.all { it in selectedKeys },
+            onToggleSelectAll = {
+                selectedKeys = if (
+                    selectableKeys.isNotEmpty() &&
+                    selectableKeys.all { it in selectedKeys }
+                ) {
+                    selectedKeys - selectableKeys
+                } else {
+                    selectedKeys + selectableKeys
+                }
+            },
+            onAdd = {
+                val picked = sourceTracks
+                    .filter { it.key in selectedKeys }
+                val added = playlistStore.addAll(picked, playlist.id)
+                val skipped = picked.size - added
+                message(
+                    if (skipped > 0) {
+                        "已添加 $added 首到「${current.name}」" +
+                            "（$skipped 首已在歌单里或无法添加）"
+                    } else {
+                        "已添加 $added 首到「${current.name}」"
+                    },
+                )
+                selecting = false
+                selectedKeys = emptySet()
+            },
+            onDone = {
+                selecting = false
+                selectedKeys = emptySet()
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 132.dp),
+        )
+    }
+    }
+}
+
+@Composable
+private fun LibAddSourceRow(
+    title: String,
+    badge: String,
+    subtitle: String? = null,
+    coverUrl: String?,
+    heart: Boolean,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (heart) {
+                Box(
+                    modifier = Modifier.size(40.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PinelyIcon(
+                        glyph = PinelyGlyph.Heart,
+                        color = PinelyColors.FavoriteRed,
+                        size = 22.dp,
+                    )
+                }
+            } else {
+                RemoteCover(
+                    url = coverUrl,
+                    modifier = Modifier.size(40.dp),
+                    cornerRadius = 8.dp,
+                    shadowElevation = 2.dp,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
                 }
             }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(4.dp))
+            PinelyIcon(
+                glyph = PinelyGlyph.ChevronRight,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                size = 16.dp,
+            )
+        }
+        if (showDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 68.dp, end = 20.dp),
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
         }
     }
 }

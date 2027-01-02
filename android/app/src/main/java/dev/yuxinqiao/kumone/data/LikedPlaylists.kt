@@ -8,6 +8,7 @@ import dev.yuxinqiao.kumone.data.netease.NeteaseWebClient
 import dev.yuxinqiao.kumone.data.qq.QQPlatformClientImpl
 import dev.yuxinqiao.kumone.data.soda.SodaPlatformClientImpl
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 /**
@@ -350,7 +351,112 @@ object LikedPlaylists {
 
     /** 网易云 unlike sync for a heart tap on the liked page. */
     suspend fun neteaseUnlike(context: Context, track: Track) {
-        val id = track.id.toLongOrNull() ?: return
-        NeteaseExtras(NeteaseWebClient(context)).likeTrack(id, like = false)
+        setFavorite(context, emptyMap(), track, favorite = false)
+    }
+
+    /**
+     * Sync one heart to the track's own platform「我喜欢」.
+     *
+     * The write is read back from the platform liked list before it
+     * counts as synced: QQ in particular can answer code 0 while
+     * silently dropping a write it dislikes, and a bare HTTP 200
+     * from Soda proves nothing either. One delayed re-read absorbs
+     * ordinary eventual consistency; still mismatched after that is
+     * reported as a failure instead of fake success. Callers keep
+     * the local heart either way and surface the failure.
+     */
+    suspend fun setFavorite(
+        context: Context,
+        clients: Map<MusicPlatform, PlatformClient>,
+        track: Track,
+        favorite: Boolean,
+    ) {
+        when (track.platform) {
+            MusicPlatform.NETEASE -> {
+                val web = NeteaseWebClient(context)
+                if (!web.isLoggedIn) {
+                    throw IllegalStateException(
+                        "未登录网易云音乐，本机状态已改但未同步到网易云我喜欢",
+                    )
+                }
+                val id = track.id.toLongOrNull()?.takeIf { it > 0L }
+                    ?: throw IllegalStateException("网易云收藏同步失败：歌曲 ID 无效")
+                NeteaseExtras(web).likeTrack(id, like = favorite)
+            }
+            MusicPlatform.QQ -> {
+                val qq = clients[MusicPlatform.QQ] as? QQPlatformClientImpl
+                    ?: throw IllegalStateException("QQ音乐暂未接通，本机状态已改但未同步")
+                if (!qq.isLoggedIn()) {
+                    throw IllegalStateException(
+                        "未登录QQ音乐，本机状态已改但未同步到QQ我喜欢",
+                    )
+                }
+                qq.setLiked(track, favorite)
+            }
+            MusicPlatform.SODA -> {
+                val soda = clients[MusicPlatform.SODA] as? SodaPlatformClientImpl
+                    ?: throw IllegalStateException("汽水音乐暂未接通，本机状态已改但未同步")
+                if (!soda.isLoggedIn()) {
+                    throw IllegalStateException(
+                        "未登录汽水音乐，本机状态已改但未同步到汽水我喜欢",
+                    )
+                }
+                soda.setLiked(track, favorite)
+            }
+        }
+        verifyFavorite(context, clients, track, favorite)
+        RunLog.info(
+            "liked",
+            "${track.platform.displayName}收藏已同步到我喜欢：" +
+                "《${track.title}》favorite=$favorite",
+        )
+    }
+
+    private suspend fun verifyFavorite(
+        context: Context,
+        clients: Map<MusicPlatform, PlatformClient>,
+        track: Track,
+        favorite: Boolean,
+    ) {
+        var lastError: Exception? = null
+        for (attempt in 1..2) {
+            if (attempt > 1) delay(1_200L)
+            try {
+                val present = when (track.platform) {
+                    MusicPlatform.NETEASE -> {
+                        val uid = NeteaseRepository(context).account()?.userId
+                        if (uid == null || uid <= 0L) {
+                            throw IllegalStateException(
+                                "网易云收藏同步后未拿到账号，无法回读确认",
+                            )
+                        }
+                        val id = track.id.toLongOrNull() ?: -1L
+                        id in NeteaseExtras(NeteaseWebClient(context))
+                            .likedTrackIds(uid)
+                    }
+                    MusicPlatform.QQ, MusicPlatform.SODA -> {
+                        val result = load(context, track.platform, clients)
+                        if (result.state != LikedLoadState.OK) {
+                            throw IllegalStateException(
+                                result.errorMessage
+                                    ?: "${track.platform.displayName}我喜欢回读失败",
+                            )
+                        }
+                        result.tracks.any { it.key == track.key }
+                    }
+                }
+                if (present == favorite) return
+                lastError = IllegalStateException(
+                    "${track.platform.displayName}收藏同步未生效：" +
+                        "回读我喜欢${if (favorite) "没有这首歌" else "仍有这首歌"}",
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastError = error
+            }
+        }
+        throw lastError
+            ?: IllegalStateException("${track.platform.displayName}收藏同步确认失败")
     }
 }

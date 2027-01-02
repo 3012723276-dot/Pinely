@@ -101,7 +101,7 @@ object MyPlaylists {
             .map { it.toPlaylist().copy(ownPlaylist = false) }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.NETEASE,
-            created = dedupe(created),
+            created = likedFirst(dedupe(created)),
             subscribed = dedupe(subscribed, exclude = created),
         )
     }
@@ -127,7 +127,7 @@ object MyPlaylists {
         val created = playlists.created.map { it.copy(ownPlaylist = true) }
         return PlatformPlaylistsResult(
             platform = MusicPlatform.QQ,
-            created = dedupe(created),
+            created = likedFirst(dedupe(created)),
             subscribed = dedupe(
                 playlists.subscribed.map { it.copy(ownPlaylist = false) },
                 exclude = created,
@@ -156,11 +156,29 @@ object MyPlaylists {
         return PlatformPlaylistsResult(
             platform = MusicPlatform.SODA,
             // 汽水同步到的都是自有歌单 (含抖音收藏)。
-            created = dedupe(
-                soda.userPlaylists().map { it.copy(ownPlaylist = true) },
+            created = likedFirst(
+                dedupe(
+                    soda.userPlaylists().map { it.copy(ownPlaylist = true) },
+                ),
             ),
         )
     }
+
+    /**
+     * 「我喜欢」first in every platform section of 我的歌单: the three
+     * platforms' liked playlists must be visible at the top of their
+     * section, never buried under created/subscribed lists (or lost
+     * to dedupe). Title match only — a same-named subscribed list is
+     * not promoted, ownPlaylist must already be true.
+     */
+    fun isLikedPlaylist(playlist: Playlist): Boolean =
+        playlist.ownPlaylist && (
+            playlist.name.contains("我喜欢") ||
+                playlist.name.contains("喜欢的音乐")
+            )
+
+    fun likedFirst(playlists: List<Playlist>): List<Playlist> =
+        playlists.sortedByDescending { isLikedPlaylist(it) }
 
     /** One row per playlist id; created wins over subscribed. */
     private fun dedupe(
@@ -240,7 +258,8 @@ object MyPlaylists {
             }
         }
         val seen = HashSet<String>()
-        (netease.await() + qq.await() + soda.await())
+        (likedFirst(netease.await()) + likedFirst(qq.await()) +
+            likedFirst(soda.await()))
             .filter { it.id.isNotBlank() && seen.add("${it.platform.name}:${it.id}") }
     }
 

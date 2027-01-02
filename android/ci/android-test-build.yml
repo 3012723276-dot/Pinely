@@ -8,7 +8,7 @@ on:
       version:
         description: "Android version, e.g. 0.1.0 (without android-v prefix)"
         required: true
-        default: "0.1.1-Beta12"
+        default: "0.1.1-Beta13"
 
 permissions:
   contents: read

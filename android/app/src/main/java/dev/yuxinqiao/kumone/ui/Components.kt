@@ -6,7 +6,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +26,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +63,7 @@ import dev.yuxinqiao.kumone.data.MembershipKind
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.Playlist
 import dev.yuxinqiao.kumone.data.Track
+import dev.yuxinqiao.kumone.data.netease.LocalAggregatePlaylist
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -827,6 +832,7 @@ fun AvatarImage(url: String?, size: Dp, modifier: Modifier = Modifier) {
 // Rows / cards
 // ---------------------------------------------------------------------------
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRow(
     track: Track,
@@ -836,15 +842,34 @@ fun TrackRow(
     showDivider: Boolean = true,
     onClick: () -> Unit,
     onFavorite: (() -> Unit)? = null,
+    // 批量添加到歌单多选: while [selecting] the row leads with a
+    // selection circle and the caller routes onClick to toggling;
+    // long-press enters selection where the page offers it.
+    selecting: Boolean = false,
+    selected: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onClick)
+                .then(
+                    if (onLongClick != null) {
+                        Modifier.combinedClickable(
+                            onClick = onClick,
+                            onLongClick = onLongClick,
+                        )
+                    } else {
+                        Modifier.clickable(onClick = onClick)
+                    },
+                )
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selecting) {
+                TrackSelectionCircle(selected = selected)
+                Spacer(Modifier.width(12.dp))
+            }
             RemoteCover(
                 url = track.coverUrl,
                 modifier = Modifier.size(44.dp),
@@ -936,12 +961,252 @@ fun TrackRow(
         }
         if (showDivider) {
             HorizontalDivider(
-                modifier = Modifier.padding(start = 70.dp, end = 16.dp),
+                modifier = Modifier.padding(start = if (selecting) 106.dp else 70.dp, end = 16.dp),
                 thickness = 0.5.dp,
                 color = MaterialTheme.colorScheme.outlineVariant,
             )
         }
     }
+}
+
+
+/** iOS selection checkmark circle, monochrome (多选）. */
+@Composable
+fun TrackSelectionCircle(selected: Boolean) {
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(
+                if (selected) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) {
+            PinelyIcon(
+                glyph = PinelyGlyph.Check,
+                color = MaterialTheme.colorScheme.surface,
+                size = 14.dp,
+            )
+        }
+    }
+}
+
+/**
+ * Bottom bar while batch-selecting tracks for 批量添加到歌单：
+ * 已选 N 首 + 全选/取消全选 + 添加到歌单 (disabled at zero) + 完成.
+ * Callers overlay it above the tab bar; the target is always a local
+ * playlist (see [LocalPlaylistPickerDialog]).
+ */
+@Composable
+fun BatchAddSelectionBar(
+    selectedCount: Int,
+    allSelected: Boolean,
+    onToggleSelectAll: () -> Unit,
+    onAdd: () -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .shadow(10.dp, RoundedCornerShape(50))
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                0.5.dp,
+                MaterialTheme.colorScheme.outlineVariant,
+                RoundedCornerShape(50),
+            )
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "已选 $selectedCount 首",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.width(4.dp))
+        TextButton(onClick = onToggleSelectAll) {
+            Text(
+                text = t(if (allSelected) "取消全选" else "全选"),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(
+                    if (selectedCount > 0) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                )
+                .then(
+                    if (selectedCount > 0) {
+                        Modifier.clickable(onClick = onAdd)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = t("添加到歌单"),
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (selectedCount > 0) {
+                    MaterialTheme.colorScheme.surface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                        .copy(alpha = 0.5f)
+                },
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        TextButton(onClick = onDone) {
+            Text(
+                text = t("完成"),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
+/**
+ * Pick the target for 批量添加到歌单. Targets are local aggregate
+ * playlists only — platform （网易云/QQ/汽水） playlists are never
+ * offered or written. With no local playlist yet (or on demand) a
+ * new local playlist can be created and used as the target.
+ */
+@Composable
+fun LocalPlaylistPickerDialog(
+    playlists: List<LocalAggregatePlaylist>,
+    selectedCount: Int,
+    onPick: (LocalAggregatePlaylist) -> Unit,
+    onCreateAndPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var creating by remember { mutableStateOf(playlists.isEmpty()) }
+    var newName by remember { mutableStateOf("") }
+    SnowfallAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(t("添加到本地歌单")) },
+        text = {
+            Column {
+                Text("已选 $selectedCount 首，只能添加到本地歌单")
+                Spacer(Modifier.height(12.dp))
+                if (playlists.isEmpty() && !creating) {
+                    Text(t("还没有本地歌单，在下面新建一个"))
+                    Spacer(Modifier.height(8.dp))
+                }
+                playlists.forEachIndexed { index, playlist ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPick(playlist) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = playlist.name
+                                    .ifBlank { t("未命名歌单") },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${playlist.trackCount} 首 · 本地歌单",
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        PinelyIcon(
+                            glyph = PinelyGlyph.ChevronRight,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            size = 16.dp,
+                        )
+                    }
+                    if (index != playlists.lastIndex) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                if (creating) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        placeholder = { Text(t("歌单名称")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { creating = true }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PinelyIcon(
+                            glyph = PinelyGlyph.Plus,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            size = 16.dp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = t("新建本地歌单"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (creating) {
+                TextButton(
+                    onClick = { onCreateAndPick(newName.trim()) },
+                    enabled = newName.isNotBlank(),
+                ) {
+                    Text(
+                        text = t("创建并添加"),
+                        color = if (newName.isNotBlank()) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                                .copy(alpha = 0.5f)
+                        },
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = t("取消"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        },
+    )
 }
 
 /**

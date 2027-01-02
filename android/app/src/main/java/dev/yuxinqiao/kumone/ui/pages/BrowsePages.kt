@@ -39,7 +39,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.yuxinqiao.kumone.data.LikedPlaylists
 import dev.yuxinqiao.kumone.data.LocalStore
+import dev.yuxinqiao.kumone.data.RunLog
+import dev.yuxinqiao.kumone.data.userFacingMessage
 import dev.yuxinqiao.kumone.data.MusicPlatform
 import dev.yuxinqiao.kumone.data.NeteaseRepository
 import dev.yuxinqiao.kumone.data.PlatformClient
@@ -561,6 +564,8 @@ fun CrossPlatformPage(
     // CrossPlatformFavoritesStore 需 Context 构造、签名未给，且与
     // LocalStore 双写会分叉，此处不用。clients/openPlaylist 本页无入口：
     // iOS 跨平台收藏页也只有曲目列表，没有歌单跳转。
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var favorites by remember { mutableStateOf(store.favorites()) }
     val grouped = MusicPlatform.entries
         .map { platform -> platform to favorites.filter { it.platform == platform } }
@@ -594,6 +599,38 @@ fun CrossPlatformPage(
                     onFavorite = {
                         store.toggleFavorite(track)
                         favorites = store.favorites()
+                        message(
+                            t("已取消收藏，正在同步到") +
+                                track.platform.displayName,
+                        )
+                        scope.launch {
+                            runCatching {
+                                LikedPlaylists.setFavorite(
+                                    context, clients, track, favorite = false,
+                                )
+                            }.onSuccess {
+                                message(
+                                    track.platform.displayName +
+                                        t("已取消喜欢并同步"),
+                                )
+                            }.onFailure { error ->
+                                if (error is CancellationException) throw error
+                                RunLog.warn(
+                                    "liked",
+                                    "${track.platform.displayName}" +
+                                        "取消喜欢同步失败：《${track.title}》",
+                                    error,
+                                )
+                                message(
+                                    userFacingMessage(
+                                        error,
+                                        t("本机已取消，但同步到") +
+                                            track.platform.displayName +
+                                            t("我喜欢失败"),
+                                    ),
+                                )
+                            }
+                        }
                     },
                 )
             }

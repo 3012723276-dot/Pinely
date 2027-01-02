@@ -102,6 +102,7 @@ import dev.yuxinqiao.kumone.data.AppSettings
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.AudioSourceItem
 import dev.yuxinqiao.kumone.data.LocalStore
+import dev.yuxinqiao.kumone.data.LikedPlaylists
 import dev.yuxinqiao.kumone.data.LyricLine
 import dev.yuxinqiao.kumone.data.MembershipBadgeInfo
 import dev.yuxinqiao.kumone.data.MembershipKind
@@ -581,6 +582,9 @@ fun PinelyApp(settings: AppSettings) {
     var loggedIn by remember { mutableStateOf(repository.isLoggedIn()) }
     var refreshVersion by remember { mutableIntStateOf(0) }
     var favoritesVersion by remember { mutableIntStateOf(0) }
+    // One in-flight platform sync per song: a rapid second heart tap
+    // must not race two writes to the platform「我喜欢」.
+    val favoriteSyncInFlight = remember { mutableSetOf<String>() }
     var accountsVersion by remember { mutableIntStateOf(0) }
     var commonVersion by remember { mutableIntStateOf(0) }
     var profile by remember { mutableStateOf<FfiUserProfile?>(null) }
@@ -1348,9 +1352,47 @@ fun PinelyApp(settings: AppSettings) {
             }
         },
         toggleFavorite = { track ->
+            if (!favoriteSyncInFlight.add(track.key)) {
+                showMessage(t("正在同步收藏状态，请稍候"))
+            } else {
             val nowFavorite = store.toggleFavorite(track)
             favoritesVersion += 1
-            showMessage(if (nowFavorite) t("已加入我喜欢的音乐") else t("已取消收藏"))
+            showMessage(
+                if (nowFavorite) {
+                    t("已加入我喜欢的音乐，正在同步到") + track.platform.displayName
+                } else {
+                    t("已取消收藏，正在同步到") + track.platform.displayName
+                },
+            )
+            scope.launch {
+                try {
+                runCatching {
+                    LikedPlaylists.setFavorite(context, clients, track, nowFavorite)
+                }.onSuccess {
+                    showMessage(
+                        track.platform.displayName +
+                            if (nowFavorite) t("我喜欢已同步") else t("已取消喜欢并同步"),
+                    )
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    RunLog.warn(
+                        "liked",
+                        "${track.platform.displayName}收藏同步失败：《${track.title}》",
+                        error,
+                    )
+                    showMessage(
+                        userFacingMessage(
+                            error,
+                            t("本机状态已改，但同步到") +
+                                track.platform.displayName + t("我喜欢失败"),
+                        ),
+                    )
+                }
+                } finally {
+                    favoriteSyncInFlight.remove(track.key)
+                }
+            }
+            }
         },
         openPlaylist = { playlist -> detailPlaylist = playlist },
         openTrackList = { route -> trackListRoute = route },
@@ -5345,6 +5387,42 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
     var loading by remember(playlist.id) { mutableStateOf(false) }
     var error by remember(playlist.id) { mutableStateOf<String?>(null) }
     var playlistQuery by remember(playlist.id) { mutableStateOf("") }
+    // 批量添加到歌单多选: long-press a track or tap 多选 to enter;
+    // the target is always a local playlist, never a platform one.
+    var selecting by remember(playlist.id, playlist.platform) {
+        mutableStateOf(false)
+    }
+    var selectedKeys by remember(playlist.id, playlist.platform) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
+    var pickerOpen by remember(playlist.id, playlist.platform) {
+        mutableStateOf(false)
+    }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selectedKeys = emptySet()
+    }
+    fun toggleSelected(track: Track) {
+        selectedKeys = if (track.key in selectedKeys) {
+            selectedKeys - track.key
+        } else {
+            selectedKeys + track.key
+        }
+    }
+    fun finishBatchAdd(targetName: String, added: Int, picked: Int) {
+        val skipped = picked - added
+        env.message(
+            if (skipped > 0) {
+                "已添加 $added 首到本地歌单「$targetName」" +
+                    "（$skipped 首已在歌单里或无法添加）"
+            } else {
+                "已添加 $added 首到本地歌单「$targetName」"
+            },
+        )
+        pickerOpen = false
+        selecting = false
+        selectedKeys = emptySet()
+    }
     // 歌单/专辑内搜索：原文 + 拼音首字母/全拼（iOS
     // TrackSearchMatcher，「孤独患者」打 gdhz/g/guduhuanzhe）。
     val shownTracks = if (playlistQuery.isBlank()) {
@@ -5427,7 +5505,7 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
     }
 
     // 歌单/专辑里横屏封面流（搜索专辑 album: 也走这里）。
-    if (playlistQuery.isBlank() &&
+    if (!selecting && playlistQuery.isBlank() &&
         LandscapeTrackCoverFlow(
             detailName, shownTracks, env.play, onBack,
             onCoverFlowActiveChanged,
@@ -5454,6 +5532,7 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         SubPageHeader(title = t("歌单"), onBack = onBack)
+        Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             item {
                 Column(
@@ -5566,6 +5645,63 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
                             Spacer(Modifier.width(7.dp))
                             Text(t("随机播放"), style = MaterialTheme.typography.titleSmall)
                         }
+                        // iOS PlatformViews header: download circle +
+                        // plus circle （收藏 = 导入到本地歌单）, 38dp,
+                        // primary at 6% on a circle.
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    MaterialTheme.colorScheme.onSurface
+                                        .copy(alpha = 0.06f),
+                                )
+                                .clickable(enabled = tracks.isNotEmpty()) {
+                                    LibraryData.downloads(context)
+                                        .enqueueAll(tracks)
+                                    env.message(t("已加入下载"))
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.DownloadCircle,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                size = 17.dp,
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    MaterialTheme.colorScheme.onSurface
+                                        .copy(alpha = 0.06f),
+                                )
+                                .clickable(enabled = tracks.isNotEmpty()) {
+                                    val (imported, count) = LibraryData
+                                        .localPlaylists(context)
+                                        .importAsLocalPlaylist(
+                                            name = detailName.ifBlank {
+                                                playlist.platform.displayName
+                                            },
+                                            intro = "从${playlist.platform.displayName}同步导入",
+                                            tracks = tracks,
+                                        )
+                                    env.message(
+                                        "已导入到本地歌单「${imported.name}」" +
+                                            "（$count 首）",
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PinelyIcon(
+                                glyph = PinelyGlyph.Plus,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                size = 16.dp,
+                            )
+                        }
                     }
                     Spacer(Modifier.height(16.dp))
                     // 歌单内搜索 (iOS supportsPlaylistSearch).
@@ -5627,6 +5763,20 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
                         }
                     }
                     Spacer(Modifier.height(8.dp))
+                    if (tracks.isNotEmpty() && !selecting) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = { selecting = true }) {
+                                Text(
+                                    text = t("批量添加"),
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                )
+                            }
+                        }
+                    }
                 }
             }
             if (loading) {
@@ -5677,12 +5827,76 @@ private fun PlaylistDetailScreen(env: PinelyEnv, playlist: Playlist, onBack: () 
                     isCurrent = env.currentKey == track.key,
                     isFavorite = track.key in env.favoriteKeys,
                     loading = env.loadingKey == track.key,
-                    onClick = { env.play(shownTracks, index) },
-                    onFavorite = { env.toggleFavorite(track) },
+                    selecting = selecting,
+                    selected = track.key in selectedKeys,
+                    onClick = {
+                        if (selecting) {
+                            toggleSelected(track)
+                        } else {
+                            env.play(shownTracks, index)
+                        }
+                    },
+                    onLongClick = {
+                        if (!selecting) {
+                            selecting = true
+                            selectedKeys = setOf(track.key)
+                        }
+                    },
+                    onFavorite = if (selecting) {
+                        null
+                    } else {
+                        { env.toggleFavorite(track) }
+                    },
                 )
             }
             item { Spacer(Modifier.height(BottomBarSpace)) }
         }
+        if (selecting) {
+            val shownKeys = shownTracks.map { it.key }.toSet()
+            BatchAddSelectionBar(
+                selectedCount = selectedKeys.size,
+                allSelected = shownKeys.isNotEmpty() &&
+                    shownKeys.all { it in selectedKeys },
+                onToggleSelectAll = {
+                    selectedKeys = if (
+                        shownKeys.isNotEmpty() &&
+                        shownKeys.all { it in selectedKeys }
+                    ) {
+                        selectedKeys - shownKeys
+                    } else {
+                        selectedKeys + shownKeys
+                    }
+                },
+                onAdd = { pickerOpen = true },
+                onDone = {
+                    selecting = false
+                    selectedKeys = emptySet()
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = BottomBarSpace + 8.dp),
+            )
+        }
+        }
+    }
+    if (pickerOpen) {
+        val playlistStore = LibraryData.localPlaylists(context)
+        val localPlaylists by playlistStore.playlists.collectAsState()
+        val picked = tracks.filter { it.key in selectedKeys }
+        LocalPlaylistPickerDialog(
+            playlists = localPlaylists,
+            selectedCount = picked.size,
+            onPick = { target ->
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onCreateAndPick = { name ->
+                val target = playlistStore.create(name)
+                val added = playlistStore.addAll(picked, target.id)
+                finishBatchAdd(target.name, added, picked.size)
+            },
+            onDismiss = { pickerOpen = false },
+        )
     }
 }
 

@@ -838,6 +838,41 @@ class SodaPlatformClientImpl(context: Context) : PlatformClient {
     /** Registered PC device (blocking registration on first use). */
     suspend fun pcDevice(): SodaSessionStore.PcDevice = io { http.pcDevice() }
 
+    /**
+     * Sync a heart to Soda「我喜欢」through the PC collection
+     * endpoint. Douyin originals/clips keep their real media type;
+     * ordinary catalog songs are `track`. A non-zero status_code is
+     * a failed write, never a silent success.
+     */
+    suspend fun setLiked(track: Track, favorite: Boolean) = io {
+        if (!isLoggedIn()) {
+            throw SodaException("汽水音乐未登录，请先扫码登录")
+        }
+        val id = track.id.trim()
+        if (id.isEmpty()) throw SodaException("汽水收藏同步失败：歌曲 ID 为空")
+        val media = JSONArray().put(
+            JSONObject()
+                .put("id", id)
+                .put("type", SodaTrackMeta.mediaTypeOf(id)),
+        )
+        val body = JSONObject().put("media", media)
+        if (favorite) body.put("scene", "")
+        val path = if (favorite) {
+            "pc/me/collection/media"
+        } else {
+            "pc/me/collection/media/delete"
+        }
+        val data = http.postJsonPc(path, body)
+        val code = SodaParsers.statusCode(data)
+        if (code != null && code != 0) {
+            val info = SodaParsers.statusInfoMessage(data)
+            throw SodaException(
+                "汽水收藏同步失败（status_code=$code" +
+                    (if (info.isNullOrBlank()) "" else "，$info") + "）",
+            )
+        }
+    }
+
     // ---- reporting ----
 
     /** Call once when a Soda track starts playing. */
