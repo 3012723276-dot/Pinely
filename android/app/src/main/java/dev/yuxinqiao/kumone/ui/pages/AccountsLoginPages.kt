@@ -50,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -1166,10 +1167,18 @@ fun SodaLoginPage(
     ) {
         PageHeader(title = t("汽水音乐登录"), onBack = onBack)
 
-        // Invisible isolated WebView driving the official SDK QR flow;
+        // Full-size invisible isolated WebView driving the official
+        // SDK QR flow (1dp gave bdms a 1x1 viewport fingerprint);
         // SodaPcLoginHelper clears cookies/cache/storage, sets the
         // desktop UA and harvests sessionid on confirmation. The
-        // native UI renders the QR it posts back.
+        // native UI renders the QR it posts back. When the 2046
+        // component renders in-page, the same WebView comes to the
+        // front opaque and fullscreen.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
         key(session) {
             var webViewRef by remember { mutableStateOf<WebView?>(null) }
             // (loginWebView hoisted above mirrors webViewRef)
@@ -1204,6 +1213,11 @@ fun SodaLoginPage(
                                     mainHandler.post {
                                         status = text
                                         statusIsError = isError
+                                        if (text.startsWith("验证完成")) {
+                                            challenge2046 = false
+                                            challengeDeepLink = false
+                                            challengeVisible = false
+                                        }
                                     }
                                 }
 
@@ -1264,6 +1278,12 @@ fun SodaLoginPage(
                                     }
                                 }
 
+                                override fun onChallengeHidden() {
+                                    mainHandler.post {
+                                        challengeVisible = false
+                                    }
+                                }
+
                                 override fun onChallengeUrl(url: String) {
                                     mainHandler.post {
                                         // Pack official verify page;
@@ -1287,6 +1307,7 @@ fun SodaLoginPage(
                                     mainHandler.post {
                                         qrUrl = null
                                         challenge2046 = true
+                                        challengeVisible = false
                                         challengeDeepLink = true
                                         status = if (opened) {
                                             "已打开官方App验证，" +
@@ -1309,6 +1330,7 @@ fun SodaLoginPage(
                                     shape: String?,
                                 ) {
                                     mainHandler.post {
+                                        challengeVisible = false
                                         // QR taken down (cannot be
                                         // rescanned); polling continues
                                         // in the hidden WebView while
@@ -1332,17 +1354,10 @@ fun SodaLoginPage(
                         )
                     }
                 },
-                modifier = if (challengeVisible) {
-                    Modifier
-                        .fillMaxWidth()
-                        .height(460.dp)
-                        .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                } else {
-                    Modifier
-                        .size(1.dp)
-                        .alpha(0.01f)
-                },
+                modifier = Modifier
+                    .matchParentSize()
+                    .zIndex(if (challengeVisible) 2f else 0f)
+                    .alpha(if (challengeVisible) 1f else 0.01f),
             )
             DisposableEffect(session) {
                 onDispose {
@@ -1358,8 +1373,9 @@ fun SodaLoginPage(
 
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
+                .fillMaxSize()
+                .zIndex(1f)
+                .alpha(if (challengeVisible) 0f else 1f),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
@@ -1507,6 +1523,28 @@ fun SodaLoginPage(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
+        if (challengeVisible) {
+            Text(
+                text = t("取消验证"),
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = PinelyColors.SpecifiedBlue,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .zIndex(3f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        loginWebView?.evaluateJavascript(
+                            "window.__pinelyVerifyCancel && " +
+                                "window.__pinelyVerifyCancel()",
+                            null,
+                        )
+                        challengeVisible = false
+                    }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+        }
+        }
     }
 }
 
@@ -1556,7 +1594,7 @@ private fun ChallengeWebView(
                     with(settings) {
                         javaScriptEnabled = true
                         domStorageEnabled = true
-                        databaseEnabled = false
+                        databaseEnabled = true
                         userAgentString =
                             dev.yuxinqiao.kumone.data.soda
                                 .SodaHttp.PC_USER_AGENT
@@ -1574,6 +1612,11 @@ private fun ChallengeWebView(
                     }
                     android.webkit.CookieManager.getInstance()
                         .setAcceptThirdPartyCookies(this, true)
+                    // Same Windows UA-metadata override as the
+                    // login page, else Sec-CH-UA contradicts the
+                    // PC UA inside the verify page itself.
+                    dev.yuxinqiao.kumone.data.soda.SodaPcLoginHelper
+                        .applyWindowsUserAgentMetadata(this)
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             view: WebView,

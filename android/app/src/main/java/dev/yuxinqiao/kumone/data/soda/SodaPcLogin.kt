@@ -69,6 +69,21 @@ import org.json.JSONObject
  * Only with neither component nor usable url does it fall back to
  * onChallenge2046. Unverified on device; iOS still has no
  * challenge implementation.
+ *
+ * 2027-01-02 rework (behaviour reference: Antunes QishuiPassportWeb,
+ * read-only, clean-room rewrite, no signer): the component was
+ * never actually loaded before — decision.url is the official
+ * verify JS bundle, not a page, and it needs React 17 UMD
+ * (bundled MIT assets) plus a single options-object call with
+ * verifyFinishCallback. The decision is resp+data merged and
+ * unwrapped (verify_decision/...), pack_verify_ways_data is only
+ * for verify_from=verify_center with the flattened decision as
+ * the form, biz_params are parsed AFTER expansion, token/next
+ * are omitted from the resend, isResend rides the query, polling
+ * pauses while verification is open and the QR deadline extends.
+ * Verify-host XHR/fetch (auth/verify zijieapi, verify.snssdk,
+ * rmc/mssdk bytedance, bff-pc) is proxied natively because CORS
+ * from the api.qishui.com origin blocks it in-page.
  */
 interface SodaLoginCallback {
     /** QR content URL to render for the Soda app to scan. */
@@ -112,6 +127,11 @@ interface SodaLoginCallback {
      * (normally 1dp hidden) login WebView so the user can complete
      * it. Polling continues in the same page/token. */
     fun onChallengeVisible() {}
+
+    /** In-page verification finished/failed: UI must hide the
+     * login WebView again (it otherwise stays opaque fullscreen
+     * over the QR/status UI forever). */
+    fun onChallengeHidden() {}
 
     /**
      * 2046 pack schema was an app deep link and native already
@@ -215,7 +235,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             // WKWebView; wiped with the rest of the isolation below.
             databaseEnabled = true
             userAgentString = SodaHttp.PC_USER_AGENT
-            loadsImagesAutomatically = false
+            loadsImagesAutomatically = true
             mediaPlaybackRequiresUserGesture = true
             // The page only talks https to qishui/douyin hosts; deny
             // every local-file/content path outright.
@@ -275,6 +295,21 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 view.stopLoading()
             }
 
+            override fun onPageFinished(view: WebView, pageUrl: String?) {
+                // React 17 UMD for the official ucWebSecondVerify
+                // component (it externalises React); injected once
+                // per login page from bundled MIT assets, never
+                // fetched from a third-party CDN into this
+                // cookie-bearing page.
+                if (pageUrl != null && pageUrl.startsWith(BASE_URL) &&
+                    generation.get() == gen && !newBridge.cancelled &&
+                    !newBridge.reactInjected
+                ) {
+                    newBridge.reactInjected = true
+                    injectReact(view)
+                }
+            }
+
             override fun onReceivedSslError(
                 view: WebView,
                 handler: android.webkit.SslErrorHandler,
@@ -304,53 +339,24 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         }
     }
 
-    /**
-     * Overrides UA client hints to match the Windows Chrome UA string.
-     * Without this the WebView still advertises Android/mobile via
-     * Sec-CH-UA and navigator.userAgentData — a spoof tell iOS never
-     * had. Best-effort: old WebViews without the feature keep the
-     * stock hints (logged, so a 2046 report shows whether it applied).
-     */
-    private fun applyWindowsUserAgentMetadata(webView: WebView) {
-        if (!WebViewFeature.isFeatureSupported(
-                WebViewFeature.USER_AGENT_METADATA,
-            )
-        ) {
-            RunLog.warn(
-                "qishui",
-                "汽水登录 WebView 不支持 UA 元数据覆盖，client hints 仍为安卓身份",
-            )
+    @Volatile private var reactAssetsCache: String? = null
+
+    private fun injectReact(webView: WebView) {
+        val js = reactAssetsCache ?: try {
+            val assets = webView.context.assets
+            val react = assets.open("qishui/react.production.min.js")
+                .bufferedReader().use { it.readText() }
+            val reactDom = assets.open(
+                "qishui/react-dom.production.min.js",
+            ).bufferedReader().use { it.readText() }
+            (react + "\n" + reactDom +
+                "\nwindow.__pinelyReactReady&&window.__pinelyReactReady();")
+                .also { reactAssetsCache = it }
+        } catch (e: Exception) {
+            RunLog.warn("qishui", "汽水2046 React资产读取失败", e)
             return
         }
-        try {
-            fun brand(name: String, major: String, full: String) =
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand(name)
-                    .setMajorVersion(major)
-                    .setFullVersion(full)
-                    .build()
-            val metadata = UserAgentMetadata.Builder()
-                .setBrandVersionList(
-                    listOf(
-                        // Chrome 120's GREASE brand/version pair.
-                        brand("Not_A Brand", "8", "8.0.0.0"),
-                        brand("Chromium", "120", "120.0.0.0"),
-                        brand("Google Chrome", "120", "120.0.0.0"),
-                    ),
-                )
-                .setFullVersion("120.0.0.0")
-                .setPlatform("Windows")
-                .setPlatformVersion("10.0.0")
-                .setArchitecture("x86")
-                .setBitness(64)
-                .setModel("")
-                .setMobile(false)
-                .setWow64(false)
-                .build()
-            WebSettingsCompat.setUserAgentMetadata(webView.settings, metadata)
-        } catch (e: Exception) {
-            RunLog.warn("qishui", "汽水登录 UA 元数据覆盖失败", e)
-        }
+        runCatching { webView.evaluateJavascript(js, null) }
     }
 
     /**
@@ -410,6 +416,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         private val callback: SodaLoginCallback,
     ) {
         @Volatile var cancelled = false
+        @Volatile var reactInjected = false
         @Volatile private var confirmed = false
 
         @JavascriptInterface
@@ -574,6 +581,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         }
                     }
                 }
+                "challengeHidden" -> {
+                    mainHandler.post { if (!cancelled) callback.onChallengeHidden() }
+                }
                 "challengeVisible" -> {
                     RunLog.info("qishui", "汽水2046验证组件已在登录页内显示，等待用户完成验证")
                     mainHandler.post { if (!cancelled) callback.onChallengeVisible() }
@@ -589,6 +599,146 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     RunLog.warn("qishui", text)
                     mainHandler.post { if (!cancelled) callback.onError(text) }
                 }
+            }
+        }
+
+        /** X-Ss-Stub value for passport POST bodies (md5 upper hex). */
+        @JavascriptInterface
+        fun md5Upper(text: String): String = try {
+            val digest = java.security.MessageDigest.getInstance("MD5")
+                .digest(text.toByteArray(Charsets.UTF_8))
+            digest.joinToString("") { "%02X".format(it) }
+        } catch (_: Exception) {
+            ""
+        }
+
+        /**
+         * Native proxy for the verify component's cross-origin
+         * XHR/fetch. Exact https hosts only (the passport verify
+         * backends CORS-block the api.qishui.com origin in-page);
+         * cookies come from the shared jar (target host + api
+         * host), Set-Cookie goes back to both, redirects are NOT
+         * followed (a redirect must not carry the session to an
+         * unlisted host), sizes are capped, and only host+status
+         * are logged — never path/query/body.
+         */
+        @JavascriptInterface
+        fun httpProxy(
+            method: String,
+            urlStr: String,
+            headersJson: String,
+            body: String,
+        ): String {
+            fun reply(status: Int, text: String, type: String = ""): String =
+                JSONObject().put("status", status).put("text", text)
+                    .put("contentType", type).toString()
+            if (cancelled) return reply(0, "")
+            val uri = runCatching { java.net.URI(urlStr) }.getOrNull()
+                ?: return reply(403, "")
+            val host = uri.host?.lowercase() ?: return reply(403, "")
+            if (uri.scheme?.lowercase() != "https" ||
+                uri.userInfo != null || host !in VERIFY_PROXY_HOSTS
+            ) {
+                RunLog.warn("qishui", "汽水2046代理拒绝 host=" + host)
+                return reply(403, "")
+            }
+            val verb = method.uppercase().takeIf {
+                it in setOf("GET", "POST", "PUT")
+            } ?: return reply(403, "")
+            if (body.length > 512 * 1024) return reply(413, "")
+            var conn: java.net.HttpURLConnection? = null
+            return try {
+                conn = (java.net.URL(urlStr).openConnection()
+                    as java.net.HttpURLConnection).apply {
+                    requestMethod = verb
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    instanceFollowRedirects = false
+                    setRequestProperty(
+                        "User-Agent", SodaHttp.PC_USER_AGENT,
+                    )
+                    val cm = CookieManager.getInstance()
+                    val cookies = listOfNotNull(
+                        cm.getCookie(urlStr)?.takeIf { it.isNotEmpty() },
+                        cm.getCookie("https://api.qishui.com/")
+                            ?.takeIf { it.isNotEmpty() },
+                    ).distinct()
+                    if (cookies.isNotEmpty()) {
+                        setRequestProperty(
+                            "Cookie", cookies.joinToString("; "),
+                        )
+                    }
+                    runCatching { JSONObject(headersJson) }
+                        .getOrNull()?.let { hdrs ->
+                            val keys = hdrs.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                if (k.lowercase() in setOf(
+                                        "cookie", "host",
+                                        "content-length", "connection",
+                                    )
+                                ) {
+                                    continue
+                                }
+                                setRequestProperty(k, hdrs.optString(k, ""))
+                            }
+                        }
+                }
+                if (body.isNotEmpty() && verb != "GET") {
+                    conn.doOutput = true
+                    conn.outputStream.use {
+                        it.write(body.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                val status = conn.responseCode
+                val cm = CookieManager.getInstance()
+                conn.headerFields?.forEach { (k, values) ->
+                    if (k != null &&
+                        k.equals("set-cookie", ignoreCase = true)
+                    ) {
+                        values.forEach { sc ->
+                            cm.setCookie(urlStr, sc)
+                            cm.setCookie("https://api.qishui.com/", sc)
+                        }
+                    }
+                }
+                cm.flush()
+                val stream = if (status < 400) {
+                    conn.inputStream
+                } else {
+                    conn.errorStream
+                }
+                val bytes = stream?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > 2 * 1024 * 1024) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: ByteArray(0)
+                RunLog.info(
+                    "qishui",
+                    "汽水2046代理 host=" + host + " status=" + status,
+                )
+                reply(
+                    status,
+                    String(bytes, Charsets.UTF_8),
+                    conn.contentType ?: "",
+                )
+            } catch (e: Exception) {
+                RunLog.warn(
+                    "qishui",
+                    "汽水2046代理失败 host=" + host,
+                    e,
+                )
+                reply(0, "")
+            } finally {
+                conn?.disconnect()
             }
         }
 
@@ -626,8 +776,62 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
     }
 
     companion object {
+        /**
+         * Overrides UA client hints to match the Windows Chrome UA string.
+         * Without this the WebView still advertises Android/mobile via
+         * Sec-CH-UA and navigator.userAgentData — a spoof tell iOS never
+         * had. Best-effort: old WebViews without the feature keep the
+         * stock hints (logged, so a 2046 report shows whether it applied).
+         */
+            internal fun applyWindowsUserAgentMetadata(webView: WebView) {
+            if (!WebViewFeature.isFeatureSupported(
+                    WebViewFeature.USER_AGENT_METADATA,
+                )
+            ) {
+                RunLog.warn(
+                    "qishui",
+                    "汽水登录 WebView 不支持 UA 元数据覆盖，client hints 仍为安卓身份",
+                )
+                return
+            }
+            try {
+                fun brand(name: String, major: String, full: String) =
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand(name)
+                        .setMajorVersion(major)
+                        .setFullVersion(full)
+                        .build()
+                val metadata = UserAgentMetadata.Builder()
+                    .setBrandVersionList(
+                        listOf(
+                            // Chrome 120's GREASE brand/version pair.
+                            brand("Not_A Brand", "8", "8.0.0.0"),
+                            brand("Chromium", "120", "120.0.0.0"),
+                            brand("Google Chrome", "120", "120.0.0.0"),
+                        ),
+                    )
+                    .setFullVersion("120.0.0.0")
+                    .setPlatform("Windows")
+                    .setPlatformVersion("10.0.0")
+                    .setArchitecture("x86")
+                    .setBitness(64)
+                    .setModel("")
+                    .setMobile(false)
+                    .setWow64(false)
+                    .build()
+                WebSettingsCompat.setUserAgentMetadata(webView.settings, metadata)
+            } catch (e: Exception) {
+                RunLog.warn("qishui", "汽水登录 UA 元数据覆盖失败", e)
+            }
+        }
+
         const val JS_INTERFACE_NAME = "PinelySodaLogin"
         const val BASE_URL = "https://api.qishui.com/passport/"
+        private val VERIFY_PROXY_HOSTS = setOf(
+            "auth.zijieapi.com", "verify.zijieapi.com",
+            "verify.snssdk.com", "rmc.bytedance.com",
+            "mssdk.bytedance.com", "bff-pc.qishui.com",
+        )
         private val HARVEST_HOSTS = listOf(
             "api.qishui.com",
             "www.qishui.com",
@@ -750,6 +954,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
         private val DEEP_LINK_SCHEMES = setOf(
             "snssdk", "qishui", "douyin", "bytedance",
             "iesdouyin", "aweme", "luna",
+            // Device log 2027-01-02: pack data.schema is an
+            // sslocal:// link (ByteDance in-app local routing);
+            // rejecting it dead-ended verification when the
+            // only other candidate was the component JS bundle.
+            "sslocal",
         )
 
         /**
@@ -767,6 +976,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 // 抖音.
                 "douyin", "aweme", "iesdouyin", "snssdk1128" ->
                     listOf("com.ss.android.ugc.aweme")
+                // sslocal routes inside whichever official app
+                // owns the session; try Soda, then Douyin.
+                "sslocal" -> listOf(
+                    "com.luna.music", "com.ss.android.ugc.aweme",
+                )
                 else -> emptyList()
             }
 
@@ -818,6 +1032,9 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
             "pstatp.com", "toutiao.com", "ixigua.com",
             "amemv.com", "byteimg.com", "ibytedtos.com",
             "douyinpic.com", "volces.com", "byted.org",
+            "bytedanceapi.com", "douyinstatic.com", "bytegecko.com",
+            "bytedstatic.com", "bytescm.com", "bytegoofy.com",
+            "bytetos.com", "yhgfb-cn-static.com",
         )
 
         fun challenge2046Message(stage: String): String =
@@ -906,6 +1123,146 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               var delay = function (ms) {
                 return new Promise(function (r) { setTimeout(r, ms); });
               };
+              // Verify-component cross-origin proxy: the official
+              // component XHRs auth/verify backends that CORS-block
+              // this origin, so exact-host requests go through the
+              // native bridge (allowlist enforced natively too).
+              (function installVerifyProxy() {
+                var hosts = { 'auth.zijieapi.com': 1,
+                  'verify.zijieapi.com': 1, 'verify.snssdk.com': 1,
+                  'rmc.bytedance.com': 1, 'mssdk.bytedance.com': 1,
+                  'bff-pc.qishui.com': 1 };
+                function target(addr) {
+                  try {
+                    var u = new URL(String(addr), location.href);
+                    return u.protocol === 'https:' &&
+                      hosts[u.hostname] ? u.href : null;
+                  } catch (e) { return null; }
+                }
+                function proxy(method, url, headers, body) {
+                  var raw = window.PinelySodaLogin.httpProxy(
+                    method, url, JSON.stringify(headers || {}),
+                    body == null ? '' : String(body));
+                  return JSON.parse(raw);
+                }
+                var origOpen = XMLHttpRequest.prototype.open;
+                var origHdr =
+                  XMLHttpRequest.prototype.setRequestHeader;
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function (m, u) {
+                  this.__pinelyTarget = target(u);
+                  this.__pinelyMethod =
+                    String(m || 'GET').toUpperCase();
+                  this.__pinelyHeaders = {};
+                  return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.setRequestHeader =
+                  function (k, v) {
+                    if (this.__pinelyTarget) {
+                      this.__pinelyHeaders[String(k)] = String(v);
+                    }
+                    return origHdr.apply(this, arguments);
+                  };
+                XMLHttpRequest.prototype.send = function (body) {
+                  if (!this.__pinelyTarget) {
+                    return origSend.apply(this, arguments);
+                  }
+                  var x = this;
+                  setTimeout(function () {
+                    function def(k, v) {
+                      try {
+                        Object.defineProperty(x, k,
+                          { configurable: true, value: v });
+                      } catch (e) {}
+                    }
+                    function emit(n) {
+                      try { x.dispatchEvent(new Event(n)); }
+                      catch (e) {}
+                    }
+                    try {
+                      var r = proxy(x.__pinelyMethod,
+                        x.__pinelyTarget, x.__pinelyHeaders, body);
+                      def('status', r.status || 0);
+                      def('statusText', '');
+                      def('responseURL', x.__pinelyTarget);
+                      def('responseText', r.text || '');
+                      var resp = r.text || '';
+                      if (x.responseType === 'json') {
+                        try { resp = JSON.parse(resp || 'null'); }
+                        catch (e) { resp = null; }
+                      } else if (x.responseType === 'blob') {
+                        resp = new Blob([resp],
+                          { type: r.contentType || '' });
+                      }
+                      def('response', resp);
+                      def('readyState', 4);
+                      if (x.onreadystatechange) {
+                        x.onreadystatechange();
+                      }
+                      emit('readystatechange');
+                      if (x.onload) x.onload();
+                      emit('load');
+                      if (x.onloadend) x.onloadend();
+                      emit('loadend');
+                    } catch (e) {
+                      def('readyState', 4);
+                      if (x.onerror) x.onerror();
+                      emit('error');
+                      if (x.onloadend) x.onloadend();
+                      emit('loadend');
+                    }
+                  }, 0);
+                };
+                var origFetch = window.fetch;
+                window.fetch = function (input, init) {
+                  var addr = typeof input === 'string'
+                    ? input : (input && input.url);
+                  var t = target(addr);
+                  if (!t) return origFetch.apply(this, arguments);
+                  var method = String((init && init.method) ||
+                    (typeof input === 'object' && input.method) ||
+                    'GET').toUpperCase();
+                  var headers = {};
+                  try {
+                    if (init && init.headers) {
+                      new Headers(init.headers).forEach(
+                        function (v, k) { headers[k] = v; });
+                    }
+                  } catch (e) {}
+                  var body = init && init.body != null
+                    ? String(init.body) : '';
+                  return Promise.resolve().then(function () {
+                    var r = proxy(method, t, headers, body);
+                    var st = r.status >= 200 && r.status <= 599
+                      ? r.status : 502;
+                    var nullBody = st === 204 || st === 205 ||
+                      st === 304;
+                    return new Response(
+                      nullBody ? null : (r.text || ''),
+                      { status: st,
+                        headers: r.contentType
+                          ? { 'content-type': r.contentType } : {} });
+                  });
+                };
+              })();
+              // msToken seed: bdms/passport expect xmst/xmsty in
+              // localStorage and msToken on passport requests; a
+              // missing seed is another fingerprint tell.
+              var msSeed = (function () {
+                var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' +
+                  'abcdefghijklmnopqrstuvwxyz0123456789-_';
+                var bytes = new Uint8Array(118);
+                crypto.getRandomValues(bytes);
+                var out = '';
+                for (var i = 0; i < bytes.length; i++) {
+                  out += chars[bytes[i] % chars.length];
+                }
+                return out + '==';
+              })();
+              try {
+                localStorage.setItem('xmst', msSeed);
+                localStorage.setItem('xmsty', msSeed);
+              } catch (e) {}
               var cookie = function (name) {
                 var parts = document.cookie.split(';');
                 for (var i = 0; i < parts.length; i++) {
@@ -919,6 +1276,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               var trace = Array.from(traceBytes, function (v) {
                 return v.toString(16).padStart(2, '0');
               }).join('');
+              var traceFull = trace + trace + trace + trace;
               var portrait = (crypto.randomUUID ? crypto.randomUUID()
                 : String(Date.now()) + Math.random()) + '.login';
               document.cookie = 'biz_trace_id=' + trace + ';path=/;Secure;SameSite=Lax';
@@ -933,14 +1291,22 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   url.searchParams.set('p_zt', window['${'$'}SECURE_VERSION'] || '0');
                   url.searchParams.set('p_bd',
                     (window._sdkGlueVersionMap || {}).bdmsVersion || '0');
-                  url.searchParams.set('request_host',
-                    encodeURIComponent(location.origin));
+                  url.searchParams.set('request_host', 'app://resources');
                   url.searchParams.set('account_sdk_source_info', sourceInfo);
+                  url.searchParams.set('msToken', msSeed);
                   headers['x-tt-passport-csrf-token'] =
                     cookie('passport_csrf_token') ||
                     cookie('passport_csrf_token_default');
                   headers['x-tt-passport-verify-portrait'] = portrait;
                   headers['x-tt-passport-trace-id'] = trace;
+                  headers['x-tt-trace-id'] = '00-' + traceFull +
+                    '-' + traceFull.slice(0, 16) + '-01';
+                  if (typeof body === 'string' && body) {
+                    try {
+                      headers['x-ss-stub'] =
+                        window.PinelySodaLogin.md5Upper(body);
+                    } catch (e) {}
+                  }
                 }
                 if (body != null) {
                   headers['Content-Type'] = json
@@ -980,7 +1346,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               // A candidate on any other host is refused natively,
               // so it must never outrank a usable deep link/page.
               var knownVerifyHost =
-                /(^|\.)(douyin\.com|qishui\.com|iesdouyin\.com|snssdk\.com|bytedance\.(com|net)|byteoversea\.com|zijieapi\.com|bytecdn\.cn|pstatp\.com|toutiao\.com|ixigua\.com|amemv\.com|byteimg\.com|ibytedtos\.com|douyinpic\.com|volces\.com|byted\.org)$/;
+                /(^|\.)(douyin\.com|qishui\.com|iesdouyin\.com|snssdk\.com|bytedance\.(com|net)|byteoversea\.com|zijieapi\.com|bytecdn\.cn|pstatp\.com|toutiao\.com|ixigua\.com|amemv\.com|byteimg\.com|ibytedtos\.com|douyinpic\.com|volces\.com|byted\.org|bytedanceapi\.com|douyinstatic\.com|bytegecko\.com|bytedstatic\.com|bytescm\.com|bytegoofy\.com|bytetos\.com|yhgfb-cn-static\.com)$/;
               // How specific a field name is as a verify target:
               // dedicated verify fields first, generic url last
               // (data.url is as often a help/protocol/avatar link
@@ -1077,7 +1443,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     // Retained in-page only (never posted native):
                     // biz_params drives pack_verify_ways_data and
                     // the isResend resend of the original request.
-                    err.sodaData = (value && value.data) || {};
+                    err.sodaData = value || {};
                   } else if (code === 2 || code === 7) {
                     err = new Error('汽水二维码已失效，请刷新二维码重试');
                     err.sodaCode = code;
@@ -1160,6 +1526,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 verifyState.doneFingerprint =
                   verifyState.fingerprint;
                 verifyState.donePolls = 0;
+                post({ type: 'challengeHidden' });
                 post({ type: 'status',
                   text: '验证完成，正在继续登录…',
                   isError: false });
@@ -1197,25 +1564,6 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 })(value, '', 0);
                 return out.slice(0, 60).join(',');
               }
-              function findVerifyComponent() {
-                var names = ['ucWebSecondVerify', 'UcWebSecondVerify',
-                  'secondVerify', 'passportSecondVerify'];
-                for (var i = 0; i < names.length; i++) {
-                  if (typeof window[names[i]] === 'function') {
-                    return window[names[i]];
-                  }
-                  var holder = window[names[i]];
-                  if (holder && typeof holder === 'object') {
-                    if (typeof holder.render === 'function') {
-                      return holder.render.bind(holder);
-                    }
-                    if (typeof holder.default === 'function') {
-                      return holder.default;
-                    }
-                  }
-                }
-                return null;
-              }
               // Official verify page from the pack response.
               // Device log 2027-01-02: data.url and data.schema
               // are strings and data.verify_ways is an OBJECT
@@ -1249,7 +1597,8 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
               function packVerifyUrl(packedData) {
                 var candidates = [], diag = [], seen = {};
                 var deepSchemes = ['snssdk', 'qishui', 'douyin',
-                  'bytedance', 'iesdouyin', 'aweme', 'luna'];
+                  'bytedance', 'iesdouyin', 'aweme', 'luna',
+                  'sslocal'];
                 function isDeepScheme(scheme) {
                   // Exact schemes only (snssdk<digits> is the one
                   // patterned family); douyinevil/lunaXYZ are
@@ -1346,27 +1695,282 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   diag: diag.slice(0, 12).join(' | ') ||
                     'no url/schema field at all' };
               }
+              // Decision = resp merged with resp.data, unwrapping
+              // verify_decision / verify_center_decision_conf /
+              // decision_conf (object or JSON string) for missing
+              // fields. The old code only kept resp.data and looked
+              // for a component global that is never exposed until
+              // decision.url (the official verify JS bundle) is
+              // loaded as a script with React present.
+              function asObject(v) {
+                if (v && typeof v === 'object') return v;
+                if (typeof v === 'string' &&
+                    v.trim().indexOf('{') === 0) {
+                  try { return JSON.parse(v); } catch (e) {}
+                }
+                return null;
+              }
+              function unwrapDecision(raw, depth) {
+                var out = {};
+                Object.keys(raw || {}).forEach(function (k) {
+                  out[k] = raw[k];
+                });
+                if ((depth || 0) >= 4) return out;
+                ['verify_decision', 'verify_center_decision_conf',
+                  'decision_conf'].forEach(function (key) {
+                  var child = asObject(raw && raw[key]);
+                  if (!child) return;
+                  var nested = unwrapDecision(child, (depth || 0) + 1);
+                  Object.keys(nested).forEach(function (k) {
+                    if (out[k] == null ||
+                        String(out[k]).trim() === '') {
+                      out[k] = nested[k];
+                    }
+                  });
+                });
+                return out;
+              }
+              function decisionOf(value) {
+                var merged = {};
+                Object.keys(value || {}).forEach(function (k) {
+                  merged[k] = value[k];
+                });
+                var data = (value && value.data) || {};
+                Object.keys(data).forEach(function (k) {
+                  merged[k] = data[k];
+                });
+                delete merged.data;
+                return unwrapDecision(merged, 0);
+              }
+              function parseBizParams(raw) {
+                var out = {};
+                var obj = asObject(raw);
+                if (obj) {
+                  Object.keys(obj).forEach(function (k) {
+                    if (obj[k] != null &&
+                        typeof obj[k] !== 'object') {
+                      out[k] = String(obj[k]);
+                    }
+                  });
+                  return out;
+                }
+                if (typeof raw === 'string' &&
+                    raw.indexOf('=') >= 0) {
+                  raw.split('&').forEach(function (part) {
+                    var eq = part.indexOf('=');
+                    if (eq > 0) {
+                      try {
+                        out[decodeURIComponent(part.slice(0, eq))] =
+                          decodeURIComponent(
+                            part.slice(eq + 1).replace(/\+/g, '%20'));
+                      } catch (e) {
+                        out[part.slice(0, eq)] = part.slice(eq + 1);
+                      }
+                    }
+                  });
+                }
+                return out;
+              }
+              // decision.url / verify_url / h5_url is the official
+              // verify component script (string, or {host,path}),
+              // NOT a page to open. Exact ByteDance static hosts.
+              function resolveComponentUrl(decision) {
+                var keys = ['url', 'verify_url', 'h5_url'];
+                for (var i = 0; i < keys.length; i++) {
+                  var raw = decision[keys[i]];
+                  var addr = '';
+                  var obj = asObject(raw);
+                  if (typeof raw === 'string') {
+                    addr = raw.trim();
+                    if (addr.indexOf('{') === 0 ||
+                        addr.indexOf('[') === 0) continue;
+                  } else if (obj) {
+                    var host = String(obj.host || '').trim()
+                      .replace(/^https:\/\//i, '');
+                    var path = String(obj.path || '').trim();
+                    if (host) {
+                      if (path.indexOf('/') !== 0) path = '/' + path;
+                      addr = 'https://' + host + path;
+                    }
+                  }
+                  if (!addr) continue;
+                  try {
+                    var u = new URL(addr, api);
+                    if (u.protocol === 'https:' && !u.username &&
+                        !u.password &&
+                        knownVerifyHost.test(
+                          u.hostname.toLowerCase())) {
+                      return u.href;
+                    }
+                  } catch (e) {}
+                }
+                return '';
+              }
+              function loadScriptOnce(src, useCors) {
+                return new Promise(function (resolve, reject) {
+                  var script = document.createElement('script');
+                  script.charset = 'utf-8';
+                  if (useCors) script.crossOrigin = 'anonymous';
+                  script.src = src;
+                  var timer = setTimeout(function () {
+                    script.remove();
+                    reject(new Error('component timeout'));
+                  }, 15000);
+                  script.onload = function () {
+                    clearTimeout(timer); resolve();
+                  };
+                  script.onerror = function () {
+                    clearTimeout(timer); script.remove();
+                    if (useCors) {
+                      loadScriptOnce(src, false)
+                        .then(resolve, reject);
+                    } else {
+                      reject(new Error('component unavailable'));
+                    }
+                  };
+                  document.head.appendChild(script);
+                });
+              }
+              function waitReact() {
+                if (window.React && window.ReactDOM) {
+                  return Promise.resolve(true);
+                }
+                return new Promise(function (resolve) {
+                  var timer = setTimeout(function () {
+                    resolve(!!(window.React && window.ReactDOM));
+                  }, 10000);
+                  window.__pinelyReactReady = function () {
+                    clearTimeout(timer);
+                    resolve(!!(window.React && window.ReactDOM));
+                  };
+                });
+              }
+              // Official component, single options object +
+              // verifyFinishCallback({status:true}). Renders
+              // itself fullscreen; native expands this WebView.
+              function runComponent(decision, general, pending) {
+                var resourceUrl = resolveComponentUrl(decision);
+                if (!resourceUrl) return Promise.resolve('failed');
+                decision.url = resourceUrl;
+                var host = '';
+                try { host = new URL(resourceUrl).hostname; }
+                catch (e) {}
+                post({ type: 'verifyLog', text:
+                  '汽水2046 加载官方验证组件 host=' + host });
+                post({ type: 'challengeVisible' });
+                return waitReact().then(function (hasReact) {
+                  if (!hasReact) {
+                    post({ type: 'verifyLog', text:
+                      '汽水2046 React未就绪，组件无法渲染' });
+                    return 'failed';
+                  }
+                  window.ucSecondVerifyReact = window.React;
+                  window.ucSecondVerifyReactDom = window.ReactDOM;
+                  window['${'$'}${'$'}account_verify_portrait_id'] =
+                    String(decision.verify_portrait_id || portrait);
+                  var event = asObject(decision.event_params) || {};
+                  var resource = new URL(resourceUrl);
+                  resource.searchParams.set('aid', '386088');
+                  resource.searchParams.set('verify_reason',
+                    String(event.verify_reason || ''));
+                  resource.searchParams.set('verify_scene',
+                    String(event.verify_scene || ''));
+                  var load = typeof window.ucWebSecondVerify ===
+                      'function'
+                    ? Promise.resolve()
+                    : loadScriptOnce(resource.href, true);
+                  return load.then(function () {
+                    if (typeof window.ucWebSecondVerify !==
+                        'function') {
+                      throw new Error('verification unavailable');
+                    }
+                    var box = document.getElementById('pinely-verify');
+                    if (box) box.style.display = 'block';
+                    var rootEl =
+                      document.getElementById('pinely-verify-root');
+                    if (rootEl) rootEl.replaceChildren();
+                    return new Promise(function (resolve) {
+                      var finished = false;
+                      var timer = setTimeout(function () {
+                        finish({ status: false });
+                      }, 300000);
+                      function finish(r) {
+                        if (finished) return;
+                        finished = true;
+                        clearTimeout(timer);
+                        window.__pinelyVerifyCancel = null;
+                        var box2 =
+                          document.getElementById('pinely-verify');
+                        if (box2) box2.style.display = 'none';
+                        var st = r && r.status;
+                        resolve(st === true || st === 1 ||
+                          st === 'success' || st === 'true'
+                          ? 'verified' : 'failed');
+                      }
+                      window.__pinelyVerifyCancel = function () {
+                        finish({ status: false });
+                      };
+                      var options = {};
+                      Object.keys(decision).forEach(function (k) {
+                        options[k] = decision[k];
+                      });
+                      options.aid = 386088;
+                      options.isNewVerifyUI = true;
+                      options.event_params = event;
+                      options.generalParams = general;
+                      options.verifyFinishCallback = finish;
+                      options.newSecondVerifyWebOptions = {
+                        host: api, verifyAppName: '汽水音乐移动端' };
+                      options.newSecondVerificationCall = {
+                        reportAppLog: function () {} };
+                      options.fun =
+                        decision.verify_from === 'verify_center'
+                          ? 'verify_center' : 'verify';
+                      options.uc_account_verify_version = '1.0.29';
+                      options.monitorTime = {
+                        startTime: Date.now(),
+                        fetchEndTime: Date.now(),
+                        scriptLoadStartTime: 0,
+                        scriptLoadEndTime: Date.now(),
+                        renderStartTime: Date.now() };
+                      window.ucWebSecondVerify(options);
+                    });
+                  }).then(function (result) {
+                    if (result === 'verified') {
+                      markVerifyDone(pending);
+                    } else {
+                      post({ type: 'challengeHidden' });
+                      post({ type: 'verifyLog', text:
+                        '汽水2046 验证组件未完成（取消/超时/失败）' });
+                    }
+                    return result;
+                  });
+                }).catch(function (e) {
+                  post({ type: 'challengeHidden' });
+                  post({ type: 'verifyLog', text:
+                    '汽水2046 验证组件加载失败：' +
+                    scrubForLog(e && e.message || e) });
+                  return 'failed';
+                });
+              }
               // Resolves 'verified' (component completed in-page),
-              // 'url' (official verify page handed to native; the
-              // caller keeps polling / waits for the done signal,
-              // then resends with biz_params + verify_ticket), or
-              // 'failed' (neither route usable; caller falls back).
+              // 'url' (official verify page/deep link handed to
+              // native; caller pauses polling until the done
+              // signal, then resends), or 'failed'.
               function runVerification(data, common) {
-                var biz = (data && data.biz_params) || {};
+                var decision = decisionOf(data);
+                if (!decision.verify_portrait_id) {
+                  decision.verify_portrait_id = portrait;
+                }
+                var biz = parseBizParams(decision.biz_params);
                 var fingerprint = bizFingerprint(biz);
                 if (verifyState.done) {
                   if (fingerprint ===
                       verifyState.doneFingerprint) {
                     return Promise.resolve('verified');
                   }
-                  // A NEW 2046 challenge (different biz_params)
-                  // after a completed one: the old done/ticket
-                  // must not answer for it — reset and re-pack.
                   resetVerifyState('新2046挑战');
                 }
-                // Verify page already up: later 2046 polls must not
-                // re-pack (new ticket each time, page reset) while
-                // the user is mid-verification.
                 if (verifyState.urlOpen) return Promise.resolve('url');
                 if (verifyState.running) {
                   return verifyState.promise ||
@@ -1381,51 +1985,83 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                 verifyState.packs += 1;
                 verifyState.fingerprint = fingerprint;
                 verifyState.running = true;
-                var packBody = new URLSearchParams();
-                Object.keys(biz).forEach(function (k) {
-                  if (biz[k] != null && typeof biz[k] !== 'object') {
-                    packBody.set(k, String(biz[k]));
-                  }
-                });
-                verifyState.promise = request(
-                  '/passport/safe/pack_verify_ways_data/',
-                  common, String(packBody)).then(function (packed) {
-                  post({ type: 'verifyLog', text:
-                    '汽水2046 pack_verify_ways_data 响应形状=' +
-                    shapeOf(packed) });
-                  var packedData = (packed && packed.data) || {};
-                  var ticket = packedData.verify_ticket ||
-                    packedData.verifyTicket || biz.verify_ticket || '';
-                  // Retained in-page only, never posted native:
-                  // biz_params + verify_ticket ride the resend.
+                var general = {
+                  device_id: device.id, install_id: device.install,
+                  did: device.id, iid: device.install,
+                  device_platform: 'PC', version_code: '3.5.2' };
+                post({ type: 'verifyLog', text:
+                  '汽水2046 decision verify_from=' +
+                  String(decision.verify_from || '-') +
+                  ' bizKeys=' + Object.keys(biz).join(',') +
+                  ' hasUrl=' + !!decision.url +
+                  ' hasVerifyUrl=' + !!decision.verify_url });
+                var expand = Promise.resolve();
+                if (decision.verify_from === 'verify_center' ||
+                    !resolveComponentUrl(decision)) {
+                  // Pack form is the flattened decision (objects
+                  // JSON-stringified) + aid + general, minus
+                  // is_login — biz_params alone is not enough.
+                  var packBody = new URLSearchParams();
+                  Object.keys(decision).forEach(function (k) {
+                    var v = decision[k];
+                    if (v == null) return;
+                    packBody.set(k, typeof v === 'object'
+                      ? JSON.stringify(v) : String(v));
+                  });
+                  packBody.set('aid', '386088');
+                  packBody.delete('is_login');
+                  Object.keys(general).forEach(function (k) {
+                    packBody.set(k, String(general[k]));
+                  });
+                  expand = request(
+                    '/passport/safe/pack_verify_ways_data/',
+                    { aid: '386088' }, String(packBody))
+                  .then(function (packed) {
+                    post({ type: 'verifyLog', text:
+                      '汽水2046 pack_verify_ways_data 响应形状=' +
+                      shapeOf(packed) });
+                    var expanded = decisionOf(packed);
+                    Object.keys(expanded).forEach(function (k) {
+                      decision[k] = expanded[k];
+                    });
+                    if (!decision.verify_portrait_id) {
+                      decision.verify_portrait_id = portrait;
+                    }
+                  });
+                }
+                verifyState.promise = expand.then(function () {
+                  // biz_params AFTER expansion (pack may replace
+                  // them); token/next never ride the resend.
+                  biz = parseBizParams(decision.biz_params);
                   var pending = {};
                   Object.keys(biz).forEach(function (k) {
-                    if (biz[k] != null &&
-                        typeof biz[k] !== 'object') {
+                    if (k !== 'token' && k !== 'next') {
                       pending[k] = biz[k];
                     }
                   });
-                  if (ticket) pending.verify_ticket = String(ticket);
+                  if (decision.verify_ticket &&
+                      !pending.verify_ticket) {
+                    pending.verify_ticket =
+                      String(decision.verify_ticket);
+                  }
+                  post({ type: 'verifyLog', text:
+                    '汽水2046 重发参数keys=' +
+                    Object.keys(pending).join(',') });
                   function openVerifyPage() {
-                    var picked = packVerifyUrl(packedData);
+                    var picked = packVerifyUrl(decision);
                     post({ type: 'verifyLog', text:
                       '汽水2046 pack url/schema 候选诊断：' +
                       picked.diag });
-                    if (!picked.urls.length) return '';
+                    var componentUrl =
+                      resolveComponentUrl(decision);
+                    var urls = picked.urls.filter(function (u) {
+                      return u !== componentUrl;
+                    });
+                    if (!urls.length) return '';
                     verifyState.pendingResend = pending;
                     verifyState.urlOpen = true;
                     verifyState.cycle += 1;
                     var cycle = verifyState.cycle;
-                    // Native 已完成验证 tap calls this; only then
-                    // does the next poll resend with the ticket.
-                    // The tap is only accepted while THIS round's
-                    // page/deep link is actually open — a stale or
-                    // premature tap returns false so the UI can say
-                    // so instead of faking completion, and an
-                    // already-done round reports 'already-done'.
-                    // Whether verification really took is detected
-                    // by the poll: still-2046 after a grace of
-                    // resends resets and re-packs a fresh ticket.
                     window.__pinelyVerifyDone = function () {
                       if (verifyState.done) return 'already-done';
                       if (!verifyState.urlOpen ||
@@ -1436,86 +2072,29 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     verifyState.waitDone = new Promise(
                       function (resolve) {
                         verifyState.doneResolve = resolve;
-                        // QR lifetime bound; on expiry unstick
-                        // urlOpen (next 2046 re-packs a fresh
-                        // ticket) instead of waiting forever on
-                        // a page the user may have abandoned.
                         setTimeout(function () {
                           if (!verifyState.done &&
                               verifyState.urlOpen &&
                               verifyState.cycle === cycle) {
                             resetVerifyState('等待验证超时');
                           }
-                        }, 180000);
+                        }, 300000);
                       });
-                    // Ranked candidates: native tries each in
-                    // order and falls through on rejection /
-                    // unopenable deep link.
                     post({ type: 'challengeUrl',
-                      url: picked.url, urls: picked.urls });
+                      url: urls[0], urls: urls });
                     return 'url';
                   }
-                  var component = findVerifyComponent();
-                  if (!component) {
-                    var viaUrl = openVerifyPage();
-                    post({ type: 'verifyLog', text: viaUrl
-                      ? '汽水2046 官方验证组件未暴露，改走 pack ' +
-                        'url/schema 官方验证页，完成后带 ' +
-                        'verify_ticket 重发'
-                      : '汽水2046 官方验证组件未暴露且 pack 无可用 ' +
-                        'url/schema，无法在页内完成验证' });
-                    return viaUrl || 'failed';
-                  }
-                  var box = document.getElementById('pinely-verify');
-                  var root = document.getElementById(
-                    'pinely-verify-root');
-                  box.style.display = 'block';
-                  post({ type: 'challengeVisible' });
-                  return new Promise(function (resolve) {
-                    var settled = false;
-                    function finish(ok) {
-                      if (settled) return;
-                      settled = true;
-                      if (ok) {
-                        box.style.display = 'none';
-                        markVerifyDone(pending);
-                        resolve('verified');
-                      } else {
-                        // Component rendered but failed/cancelled:
-                        // pack url page is the remaining route.
-                        box.style.display = 'none';
-                        resolve(openVerifyPage() || 'failed');
-                      }
-                    }
-                    try {
-                      var props = {
-                        bizParams: biz, biz_params: biz,
-                        verifyData: packedData, data: packedData,
-                        commonParams: (data && data.common_params) || {},
-                        verify_portrait_id: portrait,
-                        verifyPortraitId: portrait,
-                        generalParams: Object.assign({}, common, {
-                          device_id: device.id,
-                          install_id: device.install,
-                          verify_portrait_id: portrait }),
-                        onSuccess: function () { finish(true); },
-                        onComplete: function () { finish(true); },
-                        onCancel: function () { finish(false); },
-                        onError: function () { finish(false); },
-                        onClose: function () { finish(false); } };
-                      var rendered = component(root, props);
-                      if (rendered && typeof rendered.then === 'function') {
-                        rendered.then(function () { finish(true); },
-                          function () { finish(false); });
-                      }
-                      setTimeout(function () { finish(false); }, 180000);
-                    } catch (e) {
-                      post({ type: 'verifyLog', text:
-                        '汽水2046 验证组件渲染失败：' +
-                        scrubForLog(e && e.message || e) });
-                      finish(false);
-                    }
-                  });
+                  return runComponent(decision, general, pending)
+                    .then(function (result) {
+                      if (result === 'verified') return result;
+                      var viaUrl = openVerifyPage();
+                      post({ type: 'verifyLog', text: viaUrl
+                        ? '汽水2046 组件未完成，改走 pack ' +
+                          'url/schema 官方验证页/深链'
+                        : '汽水2046 组件未完成且无可用 ' +
+                          'url/schema，无法完成验证' });
+                      return viaUrl || 'failed';
+                    });
                 }).catch(function (e) {
                   post({ type: 'verifyLog', text:
                     '汽水2046 pack_verify_ways_data 失败：' +
@@ -1560,17 +2139,46 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                   }
                   return wait();
                 }).then(function () {
+                  var graphics = {};
+                  try {
+                    var canvas = document.createElement('canvas');
+                    var gl = canvas.getContext('webgl');
+                    var ext = gl && gl.getExtension(
+                      'WEBGL_debug_renderer_info');
+                    if (ext) {
+                      graphics = {
+                        vendor: gl.getParameter(
+                          ext.UNMASKED_VENDOR_WEBGL),
+                        renderer: gl.getParameter(
+                          ext.UNMASKED_RENDERER_WEBGL) };
+                    }
+                  } catch (e) {}
+                  var storageSize = 0;
+                  try {
+                    for (var si = 0; si < localStorage.length; si++) {
+                      storageSize += (localStorage.getItem(
+                        localStorage.key(si)) || '').length;
+                    }
+                  } catch (e) {}
                   var info = {
                     hardwareConcurrency: navigator.hardwareConcurrency,
                     webdriver: navigator.webdriver === true,
+                    chromedriver: typeof window.chromedriver !==
+                      'undefined',
                     plugins: (navigator.plugins || []).length,
+                    permissions: [],
                     innerHeight: innerHeight, innerWidth: innerWidth,
                     outerHeight: outerHeight, outerWidth: outerWidth,
+                    localStorage: { isSupportLStorage: true,
+                      size: storageSize, write: true },
+                    webgl: graphics,
                     notificationPermission:
                       (window.Notification || {}).permission || 'none',
-                    request_host: location.host,
-                    request_pathname: location.pathname,
-                    browser: { t: String(Date.now()).split('').reverse().join('') }
+                    request_host: 'resources',
+                    request_pathname: '/main.asar/main.html',
+                    browser: { t: String(Date.now()).split('')
+                      .reverse().join(''),
+                      bit_protocol: 'false', bit_helper: false }
                   };
                   sourceInfo = Array.from(
                     new TextEncoder().encode(JSON.stringify(info)),
@@ -1616,8 +2224,19 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                     next: api, need_logo: 'false',
                     need_short_url: 'false', is_new_login: '1'
                   };
+                  var qrFields = Object.assign({}, common, extra);
+                  if (verifyState.done && verifyState.resendParams) {
+                    Object.keys(verifyState.resendParams)
+                      .forEach(function (k) {
+                        if (!(k in qrFields)) {
+                          qrFields[k] =
+                            verifyState.resendParams[k];
+                        }
+                      });
+                    qrFields.isResend = 'true';
+                  }
                   return request('/passport/web/get_qrcode/',
-                    Object.assign({}, common, extra), undefined)
+                    qrFields, undefined)
                   .then(function (value) {
                     var data = checked(value, '取码');
                     var original = new URL(data.qrcode_index_url);
@@ -1637,6 +2256,7 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                       Object.assign({}, extra,
                         { is_frontier: 'true', token: data.token })));
                     var deadline = Date.now() + 210000;
+                    var challengeExtended = false;
                     var disconnects = 0;
                     var challengePosted = false;
                     function poll() {
@@ -1645,21 +2265,26 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                       }
                       return delay(2000).then(function () {
                         var pollBody = body;
+                        var pollCommon = common;
                         if (verifyState.resendParams) {
                           var params = new URLSearchParams(body);
                           Object.keys(verifyState.resendParams)
                             .forEach(function (k) {
                               var v = verifyState.resendParams[k];
+                              // Append-only: biz_params must never
+                              // overwrite token/next/is_frontier.
                               if (v != null &&
-                                  typeof v !== 'object') {
+                                  typeof v !== 'object' &&
+                                  !params.has(k)) {
                                 params.set(k, String(v));
                               }
                             });
-                          params.set('isResend', 'true');
                           pollBody = String(params);
+                          pollCommon = Object.assign({}, common,
+                            { isResend: 'true' });
                         }
                         return request('/passport/web/check_qrconnect/',
-                          common, pollBody);
+                          pollCommon, pollBody);
                       }).then(function (value) {
                         disconnects = 0;
                         var result = checked(value, '扫码轮询');
@@ -1677,6 +2302,11 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                         throw new Error('汽水二维码已失效，请刷新二维码重试');
                       }).catch(function (error) {
                         if (error && error.sodaCode === 2046) {
+                          if (!challengeExtended) {
+                            challengeExtended = true;
+                            deadline = Math.max(deadline,
+                              Date.now() + 600000);
+                          }
                           // Run the in-page verification first
                           // (pack -> ucWebSecondVerify -> resend
                           // with biz_params/isResend on this same
@@ -1723,6 +2353,15 @@ class SodaPcLoginHelper(private val http: SodaHttp) {
                                   error.sodaDescription || '',
                                 verifyUrl: error.sodaVerifyUrl || '',
                                 shape: error.sodaShape || '' });
+                            }
+                            if (result === 'url' &&
+                                verifyState.waitDone) {
+                              // Pause polling while the verify
+                              // page/deep link is open; hammering
+                              // check_qrconnect every 3s during
+                              // verification burns the challenge.
+                              return verifyState.waitDone
+                                .then(function () { return poll(); });
                             }
                             return delay(3000).then(poll);
                           });
