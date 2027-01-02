@@ -1,8 +1,13 @@
 name: Release
 
+# Manual only: a v* tag is the iOS release (ios-release.yml). Listening
+# here too raced it for the same Release (v0.1.9 title accident).
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "macOS version, e.g. 0.1.9 (without the leading v)"
+        required: true
 
 permissions:
   contents: write
@@ -22,7 +27,7 @@ jobs:
 
       - name: Derive version
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ inputs.version }}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
 
@@ -139,7 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "v$VERSION" \
             --title "$APP_NAME $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             "dist/$APP_NAME-$VERSION.zip" \

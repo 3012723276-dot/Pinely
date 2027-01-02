@@ -372,20 +372,85 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Default order for a given set of installed plugin
-    /// sources (bundled first, then user-imported, in
-    /// install order): built-ins, plugins, and
-    /// 酷狗/酷我 last.
+    /// sources: QQ音乐 → 汽水音乐 → 星海音乐源 →
+    /// Dialen音源 → pyncmd → user-imported plugins →
+    /// 酷狗/酷我 (2027-01-02, matching Android).
     static func defaultAudioSourceOrder(
         pluginIDs: [String]
     ) -> [String] {
         var seen = Set<String>()
-        let pluginTokens = pluginIDs
-            .filter { seen.insert($0).inserted }
+        let uniquePluginIDs = pluginIDs.filter {
+            seen.insert($0).inserted
+        }
+        let bundledTokens = [
+            "bundled-xinghai-qs", "bundled-dialen",
+        ].filter(uniquePluginIDs.contains)
             .map { "plugin:\($0)" }
-        return ["builtin:qqmusic", "builtin:qishui",
-                "builtin:pyncmd"]
-            + pluginTokens
+        let importedTokens = uniquePluginIDs
+            .filter {
+                $0 != "bundled-xinghai-qs"
+                    && $0 != "bundled-dialen"
+            }
+            .map { "plugin:\($0)" }
+        return ["builtin:qqmusic", "builtin:qishui"]
+            + bundledTokens
+            + ["builtin:pyncmd"]
+            + importedTokens
             + ["builtin:kugouKuwo"]
+    }
+
+    private static let oldDefaultAudioSourceOrder = [
+        "builtin:qqmusic", "builtin:qishui",
+        "builtin:pyncmd", "plugin:bundled-dialen",
+        "plugin:bundled-xinghai-qs", "builtin:kugouKuwo",
+    ]
+    private static let newDefaultAudioSourceOrder = [
+        "builtin:qqmusic", "builtin:qishui",
+        "plugin:bundled-xinghai-qs",
+        "plugin:bundled-dialen", "builtin:pyncmd",
+        "builtin:kugouKuwo",
+    ]
+
+    /// One-time default-order migration: only a saved list
+    /// whose bundled rows are exactly the old default, in
+    /// relative order, moves to the new default. Imported
+    /// plugin rows keep their exact slots; any hand-sorted
+    /// bundled order is returned untouched.
+    /// Every bundled order that was ever shipped as the untouched
+    /// default, newest first. Earlier defaults (星海 missing or
+    /// behind pyncmd/Dialen) must migrate too — normalized order
+    /// alone would slot a missing 星海 just before 酷狗/酷我.
+    private static let knownDefaultAudioSourceOrders: [[String]] = [
+        oldDefaultAudioSourceOrder,
+        ["builtin:qqmusic", "builtin:qishui", "builtin:pyncmd",
+         "plugin:bundled-xinghai-qs", "plugin:bundled-dialen",
+         "builtin:kugouKuwo"],
+        ["builtin:qqmusic", "builtin:qishui",
+         "plugin:bundled-dialen", "plugin:bundled-xinghai-qs",
+         "builtin:pyncmd", "builtin:kugouKuwo"],
+        ["builtin:qqmusic", "builtin:qishui", "builtin:pyncmd",
+         "plugin:bundled-dialen", "builtin:kugouKuwo"],
+        ["builtin:qqmusic", "builtin:qishui", "builtin:pyncmd",
+         "builtin:kugouKuwo"],
+    ]
+
+    static func migratedBundledDefaultAudioSourceOrder(
+        _ raw: [String]
+    ) -> [String] {
+        let bundled = Set(newDefaultAudioSourceOrder)
+        let savedBundled = raw.filter(bundled.contains)
+        guard knownDefaultAudioSourceOrders.contains(savedBundled),
+              savedBundled != newDefaultAudioSourceOrder else {
+            return raw
+        }
+        // New bundled default in place; imported plugin rows keep
+        // their relative slots (clamped to the new length).
+        var result = newDefaultAudioSourceOrder
+        for (index, token) in raw.enumerated()
+        where !bundled.contains(token) {
+            result.insert(token, at: min(index, result.count))
+        }
+        return result
     }
 
     /// Beta32: reconcile the saved order with the plugin
@@ -760,8 +825,20 @@ final class SettingsManager: ObservableObject {
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         // A size somebody chose stays chosen; the untouched default becomes automatic.
-        audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
-            ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
+        // Legacy inference (stored size == old default ⇒ automatic)
+        // runs once and is then persisted as an explicit choice, so
+        // a later default-size change or a hand-picked size equal to
+        // the default can never flip the mode on restart.
+        if let storedAutomatic = defaults.object(
+            forKey: Keys.audioCacheAutomatic) as? Bool {
+            audioCacheAutomatic = storedAutomatic
+        } else {
+            audioCacheAutomatic = (defaults.object(
+                forKey: Keys.audioCacheSizeMB) as? Int)
+                .map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
+            defaults.set(audioCacheAutomatic,
+                         forKey: Keys.audioCacheAutomatic)
+        }
         let storedAudioCacheSizeMB = defaults.object(forKey: Keys.audioCacheSizeMB) as? Int
             ?? AudioCache.defaultMaximumSizeMB
         let normalizedAudioCacheSizeMB = Self.normalizedAudioCacheSizeMB(storedAudioCacheSizeMB)
@@ -781,9 +858,36 @@ final class SettingsManager: ObservableObject {
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
         // Preserve imported-plugin tokens (and their
         // sorted places) until PluginManager syncs.
-        audioSourceOrder = Self.normalizedAudioSourceOrder(
-            defaults.stringArray(forKey: Keys.audioSourceOrder) ?? [],
-            preserveUnknownPluginTokens: true)
+        // 2027-01-02: migrate only an untouched old
+        // default to QQ → 汽水 → 星海 → Dialen → pyncmd
+        // → 酷狗/酷我; a hand-sorted order stays put.
+        // The flag is set either way (fresh installs too),
+        // so recreating the old order later is never
+        // swapped back under the user.
+        let savedAudioSourceOrder = defaults.stringArray(
+            forKey: Keys.audioSourceOrder)
+        var initialAudioSourceOrder =
+            savedAudioSourceOrder ?? []
+        let audioSourceOrderMigrationKey =
+            "settings.audioSourceDefaultOrderXinghaiDialen20270102v2"
+        if !defaults.bool(
+            forKey: audioSourceOrderMigrationKey) {
+            if savedAudioSourceOrder != nil {
+                initialAudioSourceOrder = Self
+                    .migratedBundledDefaultAudioSourceOrder(
+                        initialAudioSourceOrder)
+            }
+            defaults.set(
+                true, forKey: audioSourceOrderMigrationKey)
+        }
+        let normalizedInitialAudioSourceOrder = Self
+            .normalizedAudioSourceOrder(
+                initialAudioSourceOrder,
+                preserveUnknownPluginTokens: true)
+        audioSourceOrder = normalizedInitialAudioSourceOrder
+        defaults.set(
+            normalizedInitialAudioSourceOrder,
+            forKey: Keys.audioSourceOrder)
         // Beta29 fix: compute into locals and assign once. Beta28
         // assigned, then mutated enablePluginAudioSources /
         // enabledAudioSourceIDs before the remaining stored
@@ -823,6 +927,13 @@ final class SettingsManager: ObservableObject {
             defaults.set(true,
                          forKey: Keys.enablePluginAudioSourcesDefaultOn)
         }
+        // Persist migration results: didSet does not fire in init,
+        // so the Beta28 酷狗/酷我 union (and plugin default-on)
+        // previously evaporated on the next launch.
+        defaults.set(pluginSourcesOn,
+                     forKey: Keys.enablePluginAudioSources)
+        defaults.set(sourceIDs.map(\.rawValue).sorted(),
+                     forKey: Keys.unblockSources)
         enablePluginAudioSources = pluginSourcesOn
         enabledAudioSourceIDs = sourceIDs
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true

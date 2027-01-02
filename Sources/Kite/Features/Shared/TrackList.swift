@@ -629,10 +629,20 @@ struct TrackListView: View {
     var recommendationContext: RecommendationContext?
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var selection: Binding<Set<Int>>?
+    /// 批量添加到歌单多选 by identity key (platform tracks share
+    /// no stable Int id); while set, tapping toggles selection.
+    var selectionKeys: Binding<Set<String>>?
     var layout: Layout = .stack
     /// Search results: tapping joins the current queue instead of
     /// replacing it with this list.
     var insertIntoCurrentQueueOnPlay = false
+
+    func batchSelectionKeys(_ keys: Binding<Set<String>>?)
+        -> TrackListView {
+        var copy = self
+        copy.selectionKeys = keys
+        return copy
+    }
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
@@ -689,7 +699,27 @@ struct TrackListView: View {
             }
         }
         return VStack(spacing: 0) {
-            if let selection {
+            if let selectionKeys {
+                let key = LocalPlaylistEntry.identityKey(for: track)
+                let selected = selectionKeys.wrappedValue.contains(key)
+                Button {
+                    if selected { selectionKeys.wrappedValue.remove(key) }
+                    else { selectionKeys.wrappedValue.insert(key) }
+                } label: {
+                    HStack(spacing: 0) {
+                        #if os(iOS)
+                        BatchSelectionCircle(selected: selected)
+                            .frame(width: 36)
+                        #endif
+                        row.disabled(true).allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("\(track.name), \(track.artistNames)"))
+                .accessibilityValue(selected ? Text("已选择") : Text("未选择"))
+            } else if let selection {
                 let selected = selection.wrappedValue.contains(track.id)
                 Button {
                     if selected { selection.wrappedValue.remove(track.id) }

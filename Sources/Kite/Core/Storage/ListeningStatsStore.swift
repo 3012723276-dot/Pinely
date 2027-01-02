@@ -160,6 +160,9 @@ final class ListeningStatsStore: ObservableObject {
 
     private let directory: URL
     private let capacity: Int
+    /// Scopes whose corrupt file could not be quarantined; their
+    /// on-disk copy must not be overwritten by recovered/empty data.
+    private var blockedScopes: Set<String> = []
 
     /// - Parameters:
     ///   - directory: storage directory; defaults to
@@ -173,7 +176,9 @@ final class ListeningStatsStore: ObservableObject {
             ?? KitePaths.applicationSupport.appendingPathComponent("ListeningStats", isDirectory: true)
         self.scope = scope
         self.capacity = max(1, capacity)
-        self.events = Self.trimmed(Self.load(from: fileURL(for: scope)), capacity: self.capacity)
+        let loaded = Self.load(from: fileURL(for: scope))
+        if !loaded.safeToPersist { blockedScopes.insert(scope) }
+        self.events = Self.trimmed(loaded.elements, capacity: self.capacity)
     }
 
     /// Switches the active account bucket, reloading its events from disk.
@@ -181,11 +186,15 @@ final class ListeningStatsStore: ObservableObject {
         let next = scope ?? Self.guestScope
         guard next != self.scope else { return }
         self.scope = next
-        events = Self.trimmed(Self.load(from: fileURL(for: next)), capacity: capacity)
+        let loaded = Self.load(from: fileURL(for: next))
+        if loaded.safeToPersist { blockedScopes.remove(next) }
+        else { blockedScopes.insert(next) }
+        events = Self.trimmed(loaded.elements, capacity: capacity)
     }
 
     func record(track: Track, seconds: Int, date: Date = Date()) {
         guard seconds > 0 else { return }
+        let seconds = min(seconds, Self.maxEventSeconds)
         events.append(Event(
             date: date,
             trackID: track.id,
@@ -314,7 +323,7 @@ final class ListeningStatsStore: ObservableObject {
             .prefix(max(0, limit))
 
         return Report(
-            totalSeconds: filtered.reduce(0) { $0 + $1.seconds },
+            totalSeconds: filtered.reduce(0) { min($0 + min(max($1.seconds, 0), maxEventSeconds), Int.max / 4) },
             playCount: filtered.count,
             distinctTracks: trackPlays.count,
             topTracks: Array(topTracks),
@@ -362,15 +371,32 @@ final class ListeningStatsStore: ObservableObject {
         directory.appendingPathComponent(Self.fileName(forScope: scope))
     }
 
-    private static func load(from fileURL: URL) -> [Event] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([Event].self, from: data) else {
-            return []
-        }
-        return decoded
+    /// One play cannot legitimately exceed a day; imported or
+    /// corrupt values are clamped so report sums cannot overflow.
+    nonisolated static let maxEventSeconds = 86_400
+
+    nonisolated static func sanitized(_ event: Event) -> Event {
+        Event(id: event.id, date: event.date, trackID: event.trackID,
+              trackName: event.trackName, artistNames: event.artistNames,
+              albumName: event.albumName, artworkURL: event.artworkURL,
+              seconds: min(max(event.seconds, 0), maxEventSeconds),
+              platform: event.platform, platformRef: event.platformRef,
+              localFileName: event.localFileName,
+              durationMS: event.durationMS.map {
+                  min(max($0, 0), maxEventSeconds * 1000)
+              })
+    }
+
+    private static func load(
+        from fileURL: URL
+    ) -> ResilientJSON.LoadResult<Event> {
+        var loaded = ResilientJSON.loadArray(Event.self, from: fileURL)
+        loaded.elements = loaded.elements.map(sanitized)
+        return loaded
     }
 
     private func persist() {
+        guard !blockedScopes.contains(scope) else { return }
         do {
             try FileManager.default.createDirectory(at: directory,
                                                     withIntermediateDirectories: true)
@@ -442,5 +468,7 @@ struct ListeningStatsBackup: Codable {
         }
         guard !backup.events.isEmpty else { throw BackupError.empty }
         return Array(backup.events.prefix(maxEvents))
+            .map(ListeningStatsStore.sanitized)
+            .filter { $0.seconds > 0 }
     }
 }

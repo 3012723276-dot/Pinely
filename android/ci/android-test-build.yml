@@ -1,0 +1,225 @@
+name: Android Test Build (internal, artifact only)
+
+# Internal Android test build: artifact only, never a GitHub Release.
+#
+# This file exists in two byte-identical copies:
+#   android/ci/android-test-build.yml        (source copy)
+#   .github/workflows/android-test-build.yml (the copy GitHub runs;
+#                                             manual workflows are only
+#                                             listed from the default
+#                                             branch's .github/workflows)
+# Edit both together. The first step of every run diffs the two copies
+# and fails if they drift. There is deliberately no default version:
+# a stale default (Beta2/Beta14) silently produced mislabelled builds,
+# so the dispatcher must type the exact version every time.
+#
+# versionCode is epoch seconds at build start, the same scheme as
+# android-release.yml: monotonic across test and formal workflows,
+# far above Beta14's run-number code (22), and a same-version rebuild
+# always outranks the build it replaces. Valid until epoch seconds
+# pass Android's 2100000000 cap (year 2036).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Internal version, e.g. 0.1.1-Beta15 (no leading v/android-v; type it explicitly, there is no default)"
+        required: true
+
+permissions:
+  contents: read
+
+# Same-version test builds queue instead of racing for one artifact
+# name; different versions still build in parallel.
+concurrency:
+  group: pinely-android-test-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check workflow copies are in sync and validate inputs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! diff -u android/ci/android-test-build.yml .github/workflows/android-test-build.yml; then
+            echo "::error::android/ci/android-test-build.yml and .github/workflows/android-test-build.yml have drifted; make them byte-identical"
+            exit 1
+          fi
+          # Internal versions may carry a -BetaNN suffix but nothing
+          # else: no slashes, spaces or shell metacharacters ever reach
+          # artifact names or gradle properties. The value arrives via
+          # env, never interpolated into the script.
+          if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "::error::version must look like 0.1.1-Beta15 (no leading v), got: $INPUT_VERSION"
+            exit 1
+          fi
+          VERSION_CODE="$(date -u +%s)"
+          if [ "$VERSION_CODE" -le 22 ] || [ "$VERSION_CODE" -gt 2100000000 ]; then
+            echo "::error::derived versionCode $VERSION_CODE is out of range (must be > 22 and <= 2100000000)"
+            exit 1
+          fi
+          {
+            echo "VERSION=$INPUT_VERSION"
+            echo "VERSION_CODE=$VERSION_CODE"
+            echo "APK_NAME=Pinely-Android-$INPUT_VERSION.apk"
+          } >> "$GITHUB_ENV"
+          echo "Internal build Pinely Android $INPUT_VERSION (versionCode $VERSION_CODE, commit $GITHUB_SHA)"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Verify signing secrets and decode stable keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # All four or nothing, even for internal builds: a test APK
+          # signed with a per-runner debug key cannot overlay the
+          # installed build and forces uninstall + data loss.
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing signing secret(s):$missing. Create the stable keystore once and add all four ANDROID_* secrets."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/pinely-release.keystore"
+          test -s "$RUNNER_TEMP/pinely-release.keystore"
+          keytool -list \
+            -keystore "$RUNNER_TEMP/pinely-release.keystore" \
+            -storetype PKCS12 \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "Stable signing keystore verified for alias $ANDROID_KEY_ALIAS"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 15859902
+          accept-android-sdk-licenses: false
+          packages: ""
+
+      - name: Install Android SDK packages and NDK
+        run: bash android/scripts/ci/install-android-sdk.sh
+
+      - name: Setup Gradle 9.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+
+      - name: Setup Android Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo +stable install cargo-ndk --version 4.1.2 --locked
+
+      - name: Test shared Rust core
+        working-directory: android
+        run: cargo test -p kumone-core -p kumone-ffi --all-targets
+
+      - name: Generate Kotlin UniFFI bindings
+        working-directory: android
+        run: |
+          rm -rf app/build/generated/uniffi/kotlin
+          mkdir -p app/build/generated/uniffi/kotlin
+          cargo build -p kumone-ffi --release
+          cargo run -p uniffi-bindgen -- generate \
+            --library target/release/libkumone_ffi.so \
+            --language kotlin \
+            --out-dir app/build/generated/uniffi/kotlin \
+            --no-format
+
+      - name: Build Rust library for all ABIs
+        working-directory: android
+        run: |
+          rm -rf app/build/generated/uniffi/jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 \
+            -o app/build/generated/uniffi/jniLibs \
+            build -p kumone-ffi --release
+          test -f app/build/generated/uniffi/jniLibs/arm64-v8a/libkumone_ffi.so
+          test -f app/build/generated/uniffi/jniLibs/armeabi-v7a/libkumone_ffi.so
+          test -f app/build/generated/uniffi/jniLibs/x86/libkumone_ffi.so
+          test -f app/build/generated/uniffi/jniLibs/x86_64/libkumone_ffi.so
+
+      - name: Build internal test APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/pinely-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Internal builds stay debuggable on purpose; only the
+          # formal android-release.yml build is assembleRelease.
+          gradle -p android :app:assembleDebug \
+            -PkumoneVersion="$VERSION" \
+            -PkumoneVersionCode="$VERSION_CODE"
+          mkdir -p dist
+          mapfile -t apks < <(find android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -type f)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one debug APK, found ${#apks[@]}: ${apks[*]:-none}"
+            exit 1
+          fi
+          cp "${apks[0]}" "dist/$APK_NAME"
+          ls -lh "dist/$APK_NAME"
+
+      - name: Verify APK identity and signature
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          APK="dist/$APK_NAME"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          test -x "$APKSIGNER"
+          test -x "$AAPT2"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/apksigner.txt"
+          cat "$RUNNER_TEMP/apksigner.txt"
+          apk_cert="$(grep -Eo 'Signer #1 certificate SHA-256 digest: [0-9a-fA-F]+' "$RUNNER_TEMP/apksigner.txt" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')"
+          keytool -list -v \
+            -keystore "$RUNNER_TEMP/pinely-release.keystore" \
+            -storetype PKCS12 \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" > "$RUNNER_TEMP/keytool.txt"
+          key_cert="$(grep -E 'SHA256:' "$RUNNER_TEMP/keytool.txt" | head -n 1 | sed 's/.*SHA256://' | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$apk_cert" ] || [ -z "$key_cert" ] || [ "$apk_cert" != "$key_cert" ]; then
+            echo "::error::APK signing certificate does not match the stable keystore (apk=$apk_cert keystore=$key_cert)"
+            exit 1
+          fi
+          "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/badging.txt"
+          head -n 5 "$RUNNER_TEMP/badging.txt"
+          grep -Fq "package: name='sb.moe.pinely' versionCode='$VERSION_CODE' versionName='$VERSION'" "$RUNNER_TEMP/badging.txt" || {
+            echo "::error::APK package/version mismatch, expected sb.moe.pinely versionCode=$VERSION_CODE versionName=$VERSION"
+            exit 1
+          }
+          unzip -l "$APK" > "$RUNNER_TEMP/apk-contents.txt"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            grep -Fq "lib/$abi/libkumone_ffi.so" "$RUNNER_TEMP/apk-contents.txt" || {
+              echo "::error::APK is missing lib/$abi/libkumone_ffi.so"
+              exit 1
+            }
+          done
+          sha256sum "$APK"
+
+      - name: Upload APK artifact (internal test only, no release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pinely-Android-${{ inputs.version }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 14

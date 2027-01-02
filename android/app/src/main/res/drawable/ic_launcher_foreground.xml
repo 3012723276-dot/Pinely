@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pinely launcher foreground: the exact iOS Pinely.png, copied at build
+     time to mipmap-xxxhdpi/ic_launcher_pinely_foreground.png by the
+     copyPinelyIcon Gradle task (unique resource name, so the legacy Kite
+     ic_launcher_foreground.png files can never shadow it). No hand-drawn
+     vector pine any more. Inset 16% keeps the branches inside the adaptive
+     icon mask; the PNG cream background matches ic_launcher_background.
+     The adaptive icons in mipmap-anydpi-v26 reference the same resource. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@mipmap/ic_launcher_pinely_foreground"
+    android:inset="16%"/>

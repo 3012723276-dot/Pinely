@@ -72,7 +72,7 @@ struct PlaylistSummary: Codable, Hashable, Identifiable {
             ?? (try? c.decode(String.self, forKey: .coverImgUrl))
         let count = (try? c.decode(Double.self, forKey: .playCount))
             ?? (try? c.decode(Double.self, forKey: .playcount)) ?? 0
-        playCount = Int(count)
+        playCount = Int(min(max(count.isFinite ? count : 0, 0), 1e15))
         trackCount = (try? c.decode(Int.self, forKey: .trackCount)) ?? 0
         updateTime = try? c.decode(Int.self, forKey: .updateTime)
         copywriter = try? c.decode(String.self, forKey: .copywriter)
@@ -133,7 +133,7 @@ struct PlaylistDetail: Codable, Hashable {
         creator = try? c.decode(PlaylistCreator.self, forKey: .creator)
         description = try? c.decode(String.self, forKey: .description)
         trackCount = (try? c.decode(Int.self, forKey: .trackCount)) ?? 0
-        playCount = Int((try? c.decode(Double.self, forKey: .playCount)) ?? 0)
+        playCount = Int(min(max((try? c.decode(Double.self, forKey: .playCount)) ?? 0, 0), 1e15))
         subscribedCount = (try? c.decode(Int.self, forKey: .subscribedCount)) ?? 0
         subscribed = (try? c.decode(Bool.self, forKey: .subscribed)) ?? false
         trackIds = (try? c.decode([TrackIDRef].self, forKey: .trackIds)) ?? []
@@ -291,7 +291,7 @@ struct ToplistItem: Decodable, Hashable, Identifiable {
         coverImgUrl = try? c.decode(String.self, forKey: .coverImgUrl)
         updateFrequency = try? c.decode(String.self, forKey: .updateFrequency)
         tracks = (try? c.decode([ToplistTrackPreview].self, forKey: .tracks)) ?? []
-        playCount = Int((try? c.decode(Double.self, forKey: .playCount)) ?? 0)
+        playCount = Int(min(max((try? c.decode(Double.self, forKey: .playCount)) ?? 0, 0), 1e15))
     }
 }
 

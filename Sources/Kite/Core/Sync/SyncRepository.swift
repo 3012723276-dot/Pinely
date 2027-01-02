@@ -163,10 +163,16 @@ actor SyncRepository {
                     return records
                 }
             } catch {
-                // Login devices are independent. A malformed or unavailable file
-                // cannot revoke other devices' valid accounts; retry it next round.
-                guard domain == .login else { throw error }
-                log.error("Could not read login for device \(device.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                // Devices are independent in every domain: one
+                // corrupt file must not fail the whole domain read
+                // (and with it every publish) forever. Isolate it
+                // and retry next round; only a still-downloading
+                // file defers the round, so we never publish over
+                // data that simply has not arrived yet.
+                if let syncError = error as? SyncError,
+                   syncError == .downloading { throw error }
+                if error is CancellationError { throw error }
+                log.error("Could not read \(domain.rawValue, privacy: .public) for device \(device.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 return []
             }
         }
@@ -210,9 +216,19 @@ actor SyncRepository {
     /// The caller holds file coordination for the current item and its versions.
     func readVersions<Payload: Codable>(at url: URL) throws -> [SyncRecord<Payload>] {
         let versions = NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? []
-        let records = try ([url] + versions.map(\.url)).map { version -> SyncRecord<Payload> in
-            try readRecord(at: version)
-        }
+        // A corrupt conflict version is isolated, not fatal to the
+        // readable current version (downloading still defers).
+        let records: [SyncRecord<Payload>] = try ([url] + versions.map(\.url))
+            .compactMap { version -> SyncRecord<Payload>? in
+                do { return try readRecord(at: version) }
+                catch {
+                    if let syncError = error as? SyncError,
+                       syncError == .downloading { throw error }
+                    if error is CancellationError { throw error }
+                    log.error("Skipping unreadable sync version \(version.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    return nil
+                }
+            }
         conflicts[fileKey(for: url)] = versions.isEmpty ? nil : versions
         return records
     }

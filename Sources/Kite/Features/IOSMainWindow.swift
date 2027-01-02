@@ -401,11 +401,13 @@ public struct IOSMainWindow: View {
             return false
         }
         if selectedTab == .library, libraryPath.isEmpty {
-            // Same gate as IOSLibraryView.showsCoverFlow: the wall
-            // only replaces the list when an account is signed in.
+            // Same gate as IOSLibraryView.showsCoverFlow: local
+            // playlists alone (signed out everywhere) still get
+            // the wall, so the tab bar must hide for them too.
             return account.hasAuthCookie
                 || PlatformAccountStore.storedQQUin != nil
                 || PlatformAccountStore.storedQishuiCookie != nil
+                || !localPlaylists.playlists.isEmpty
         }
         switch binding(for: selectedTab).wrappedValue.last {
         case .playlist(_), .radarPlaylist(_), .platformPlaylist(_),
@@ -426,6 +428,7 @@ public struct IOSMainWindow: View {
             return account.hasAuthCookie
                 || PlatformAccountStore.storedQQUin != nil
                 || PlatformAccountStore.storedQishuiCookie != nil
+                || !localPlaylists.playlists.isEmpty
         case .cloud, .collections:
             // 音乐云盘/我的收藏横屏封面流：网易云登录后有内容
             // 才是封面墙；没登录是空状态列表，保留底栏。
@@ -449,33 +452,17 @@ public struct IOSMainWindow: View {
         }
     }
 
+    /// One navigation tree for both orientations. Rotating into
+    /// landscape Cover Flow used to swap the whole TabView for a
+    /// bare stack, destroying every page's @State (scroll, loaded
+    /// lists, search text). Now only the chrome hides: tab bar and
+    /// mini player are removed in place, the stacks stay alive.
     @ViewBuilder
     private var tabInterface: some View {
-        if hidesTabBarForLandscapeCoverFlow {
-            landscapeCoverFlowInterface
-        } else if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *) {
             iOS26TabInterface
         } else {
             customTabInterface
-        }
-    }
-
-    /// Landscape Cover Flow chrome: the selected tab's stack with
-    /// no tab bar at all. Beta18: the mini player (playback-status
-    /// bar) is gone here too — it covered the covers/track titles
-    /// at the bottom. Portrait and other pages keep the bar.
-    private var landscapeCoverFlowInterface: some View {
-        selectedTabStack
-    }
-
-    @ViewBuilder
-    private var selectedTabStack: some View {
-        switch selectedTab {
-        case .home: tabStack(.home) { HomeView() }
-        case .explore: tabStack(.explore) { ExploreView() }
-        case .fm: tabStack(.fm) { FMView() }
-        case .search: tabStack(.search) { SearchView(query: "") }
-        case .library: tabStack(.library) { IOSLibraryView(showLogin: $showLogin, showSettings: $showSettings) }
         }
     }
 
@@ -486,6 +473,8 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
+            .toolbar(hidesTabBarForLandscapeCoverFlow ? .hidden : .visible,
+                     for: .tabBar)
             .tabBarMinimizeBehavior(.onScrollDown)
             // Apply the accessory through a ViewModifier so the TabView keeps a
             // single identity across the hasCurrentTrack toggle. An if/else here
@@ -494,7 +483,8 @@ public struct IOSMainWindow: View {
             // the screen centre (#57); not applying it when idle keeps the empty
             // accessory platter gone (#35).
             .modifier(MiniPlayerAccessoryModifier(
-                isActive: player.hasCurrentTrack,
+                isActive: player.hasCurrentTrack
+                    && !hidesTabBarForLandscapeCoverFlow,
                 transitionNamespace: nowPlayingTransition,
                 colorScheme: resolvedColorScheme
             ))
@@ -542,6 +532,7 @@ public struct IOSMainWindow: View {
                 page(.library) { tabStack(.library) { IOSLibraryView(showLogin: $showLogin, showSettings: $showSettings) } }
             }
 
+            if !hidesTabBarForLandscapeCoverFlow {
             VStack(spacing: 8) {
                 if player.hasCurrentTrack {
                     IOSMiniPlayerBar(presentation: .legacyOverlay)
@@ -555,6 +546,7 @@ public struct IOSMainWindow: View {
                 }
             }
             .padding(.bottom, 6)
+            }
         }
         .animation(AppAnimation.standard, value: player.hasCurrentTrack)
     }
@@ -629,6 +621,8 @@ public struct IOSMainWindow: View {
     ) -> some View {
         NavigationStack(path: binding(for: tab)) {
             content().appDestinations()
+                .toolbar(hidesTabBarForLandscapeCoverFlow
+                         ? .hidden : .visible, for: .tabBar)
         }
         .tint(Theme.accent)
     }
@@ -933,15 +927,19 @@ struct IOSLibraryView: View {
     @Binding var showSettings: Bool
     @EnvironmentObject private var account: AccountStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ObservedObject private var localPlaylists =
+        LocalAggregatePlaylistStore.shared
 
     /// Stage 3: iPhone landscape turns「我的」into a Cover Flow of the
-    /// user's playlists; portrait keeps the list.
+    /// user's playlists; portrait keeps the list. Local playlists
+    /// alone (signed out everywhere) still get the flow.
     private var showsCoverFlow: Bool {
         settings.coverFlowEnabled
             && verticalSizeClass == .compact
             && (account.hasAuthCookie
                 || PlatformAccountStore.storedQQUin != nil
-                || PlatformAccountStore.storedQishuiCookie != nil)
+                || PlatformAccountStore.storedQishuiCookie != nil
+                || !localPlaylists.playlists.isEmpty)
     }
 
     var body: some View {

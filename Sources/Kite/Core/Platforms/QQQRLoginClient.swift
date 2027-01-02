@@ -23,6 +23,18 @@ final class QQQRLoginClient {
     /// y.qq.com pages) for the 微信扫码 channel.
     static let weChatAppID = "wx48db31d50e334801"
 
+    /// Login chain hosts: QQ ptlogin/connect/music plus the
+    /// WeChat QR hosts. Exact-or-subdomain matching only —
+    /// `evilqq.com` / `qq.com.evil.com` never pass.
+    nonisolated static func isTrustedLoginURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host
+        else { return false }
+        return PlatformAccountStore.domainMatches(
+                host: host, domain: "qq.com")
+            || PlatformAccountStore.domainMatches(
+                host: host, domain: "weixin.qq.com")
+    }
+
     enum LoginError: LocalizedError {
         case badResponse
         case network
@@ -189,6 +201,13 @@ final class QQQRLoginClient {
     /// present, that cookie alone still logs in (requests carry a
     /// g_tk derived from p_skey), so it is kept as a fallback.
     func exchangeCookie(jumpURL: URL) async throws -> String {
+        // The jump URL comes from the poll payload: never
+        // follow it (with the login jar attached) to a host
+        // outside QQ, and never harvest credentials from one.
+        guard Self.isTrustedLoginURL(jumpURL) else {
+            await logFailure("QQ扫码登录：jumpURL host 不可信，已拒绝")
+            throw LoginError.stageFailed("check_sig: host")
+        }
         // Stop at check_sig's 302 instead of following it into
         // login_jump: known-good ptlogin flows read uin/p_skey off
         // that first response (allow_redirects=False), and the
@@ -215,6 +234,7 @@ final class QQQRLoginClient {
         }
         var fields = currentCookieFields()
         if fields["p_skey"] == nil, let checkLocation,
+           Self.isTrustedLoginURL(checkLocation),
            checkLocation != jumpURL {
             _ = try? await get(checkLocation,
                                referer: Self.ptloginReferer)
@@ -330,10 +350,11 @@ final class QQQRLoginClient {
             forHTTPHeaderField: "Location"),
            let url = URL(string: location,
                          relativeTo: request.url)?.absoluteURL,
+           Self.isTrustedLoginURL(url),
            let code = Self.queryValue("code", in: url) {
             return code
         }
-        if let url = response.url,
+        if let url = response.url, Self.isTrustedLoginURL(url),
            let code = Self.queryValue("code", in: url) {
             return code
         }
@@ -356,6 +377,7 @@ final class QQQRLoginClient {
         let (pageData, pageResponse) = try await perform(
             URLRequest(url: get.url!), referer: "https://graph.qq.com/")
         if let url = pageResponse.url,
+           Self.isTrustedLoginURL(url),
            let code = Self.queryValue("code", in: url) {
             return code
         }
@@ -573,6 +595,10 @@ final class QQQRLoginClient {
         stopRedirects: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         var request = base
+        guard let url = request.url,
+              Self.isTrustedLoginURL(url) else {
+            throw LoginError.badResponse
+        }
         request.timeoutInterval = 15
         request.setValue(referer, forHTTPHeaderField: "Referer")
         request.setValue(
@@ -605,7 +631,11 @@ final class QQQRLoginClient {
 
     private func cookieValue(named name: String) -> String? {
         harvester.fields[name]
-            ?? (cookieStorage.cookies ?? []).first { $0.name == name }?.value
+            ?? (cookieStorage.cookies ?? []).first {
+                $0.name == name
+                    && PlatformAccountStore.domainMatches(
+                        host: $0.domain, domain: "qq.com")
+            }?.value
     }
 
     private func logFailure(_ message: String) async {
@@ -639,7 +669,7 @@ final class QQQRLoginClient {
         switch code {
         case "0":
             guard fields.count > 2, let url = URL(string: fields[2]),
-                  url.scheme == "https" else {
+                  isTrustedLoginURL(url) else {
                 return .failed(
                     message: String(localized: "QQ登录接口返回异常，请重试"))
             }
@@ -702,7 +732,8 @@ final class QQQRLoginClient {
         // Broad domains first so narrower ones overwrite.
         for cookie in cookies.sorted(by: { $0.domain.count < $1.domain.count })
         where wanted.contains(cookie.name) && !cookie.value.isEmpty
-            && cookie.domain.hasSuffix("qq.com") {
+            && PlatformAccountStore.domainMatches(
+                host: cookie.domain, domain: "qq.com") {
             fields[cookie.name] = cookie.value
         }
         return fields
@@ -862,6 +893,13 @@ final class QQQRLoginClient {
                 default: break
                 }
             }
+            // A response may only plant cookies for its own
+            // host or a parent domain of it; anything else
+            // (evil.com setting Domain=.qq.com) is dropped.
+            guard let host = url.host,
+                  PlatformAccountStore.domainMatches(
+                      host: host, domain: domain)
+            else { return nil }
             return (name: name, value: value, domain: domain, path: path)
         }
     }
@@ -930,9 +968,18 @@ private final class CookieHarvester: NSObject, URLSessionTaskDelegate,
     }
 
     func harvest(_ response: HTTPURLResponse) {
-        guard let url = response.url else { return }
+        guard let url = response.url,
+              QQQRLoginClient.isTrustedLoginURL(url) else { return }
+        // Only credential/flow names are harvested, and only
+        // from a trusted login host whose domain the cookie
+        // legitimately belongs to (setCookieFields enforces
+        // domain-vs-host). A stray hop cannot plant a fake
+        // uin/p_skey/qm_keyst by name alone.
+        let wanted = QQQRLoginClient.wantedCookieNames
+            .union(["qrsig", "pt_login_sig"])
         let fields = QQQRLoginClient.setCookieFields(
             from: response.allHeaderFields, url: url)
+            .filter { wanted.contains($0.name) }
         guard !fields.isEmpty else { return }
         lock.lock()
         for field in fields where !field.value.isEmpty {
@@ -959,6 +1006,11 @@ private final class CookieHarvester: NSObject, URLSessionTaskDelegate,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         harvest(response)
-        completionHandler(stopRedirects ? nil : request)
+        // Never follow a redirect off the login allowlist
+        // with the credential jar attached.
+        let trusted = request.url.map(
+            QQQRLoginClient.isTrustedLoginURL) ?? false
+        completionHandler(
+            stopRedirects || !trusted ? nil : request)
     }
 }

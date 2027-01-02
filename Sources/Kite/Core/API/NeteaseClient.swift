@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import os.log
+import Security
 
 enum NeteaseAPIError: LocalizedError {
     case http(Int)
@@ -45,6 +46,11 @@ final class NeteaseClient: @unchecked Sendable {
     private var sessionBinding: String?
     private var authEpoch: UInt64 = 0
     private let cookieFileURL: URL?
+    /// Keychain account for the auth cookies (MUSIC_U/__csrf
+    /// + session binding). Derived from the cookie directory
+    /// so isolated clients (tests, import candidates with
+    /// persistence) never share one slot.
+    private let keychainAccount: String?
 
     init(cookieDirectory: URL? = nil, configuration: URLSessionConfiguration? = nil, persistsCookies: Bool = true) {
         let config = configuration ?? URLSessionConfiguration.default
@@ -53,17 +59,66 @@ final class NeteaseClient: @unchecked Sendable {
         config.timeoutIntervalForRequest = 15
         session = URLSession(configuration: config)
 
-        guard persistsCookies else { cookieFileURL = nil; return }
+        guard persistsCookies else {
+            cookieFileURL = nil
+            keychainAccount = nil
+            return
+        }
 
         let support = cookieDirectory ?? KitePaths.applicationSupport
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let url = support.appendingPathComponent("cookies.json")
         cookieFileURL = url
+        keychainAccount = "netease-auth-"
+            + String(Self.fingerprint(support.path).prefix(16))
+        var stored: [String: String] = [:]
         if let data = try? Data(contentsOf: url),
-           let stored = try? JSONDecoder().decode([String: String].self, from: data) {
-            cookies = stored
-            let savedBinding = cookies.removeValue(forKey: Self.bindingKey)
-            sessionBinding = cookies["MUSIC_U"].map { savedBinding ?? Self.fingerprint($0) }
+           let decoded = try? JSONDecoder().decode(
+               [String: String].self, from: data) {
+            stored = decoded
+        }
+        // Auth material lives in the Keychain (this-device
+        // only, never in a backup); cookies.json keeps only
+        // non-auth cookies. A legacy file that still carries
+        // MUSIC_U is migrated on first launch and rewritten
+        // without it; if the Keychain write fails the file
+        // is kept but excluded from backup and locked down.
+        let legacyAuth = stored.filter {
+            ["MUSIC_U", "__csrf", Self.bindingKey].contains($0.key)
+        }
+        var auth = Self.keychainRead(account: keychainAccount!)
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap {
+                try? JSONDecoder().decode(
+                    [String: String].self, from: $0)
+            } ?? [:]
+        if auth["MUSIC_U"] == nil, legacyAuth["MUSIC_U"] != nil {
+            auth = legacyAuth
+            if Self.keychainWrite(auth, account: keychainAccount!) {
+                stored = stored.filter {
+                    !["MUSIC_U", "__csrf", Self.bindingKey]
+                        .contains($0.key)
+                }
+                Self.writeCookieFile(stored, to: url)
+            } else {
+                Self.excludeFromBackup(url)
+            }
+        } else if !legacyAuth.isEmpty {
+            // Keychain already authoritative: scrub the
+            // plaintext copy a legacy build left behind.
+            stored = stored.filter {
+                !["MUSIC_U", "__csrf", Self.bindingKey]
+                    .contains($0.key)
+            }
+            Self.writeCookieFile(stored, to: url)
+        }
+        cookies = stored
+        for (key, value) in auth where key != Self.bindingKey {
+            cookies[key] = value
+        }
+        let savedBinding = auth[Self.bindingKey]
+        sessionBinding = cookies["MUSIC_U"].map {
+            savedBinding ?? Self.fingerprint($0)
         }
     }
 
@@ -135,10 +190,22 @@ final class NeteaseClient: @unchecked Sendable {
     /// The caller holds cookieWriteLock so a failed disk write cannot leave the
     /// persisted and live authentication states disagreeing.
     private func commitAuthentication(_ snapshot: [String: String], binding: String?) throws {
-        if let cookieFileURL {
-            var stored = snapshot
-            stored[Self.bindingKey] = binding
-            try JSONEncoder().encode(stored).write(to: cookieFileURL, options: .atomic)
+        if let cookieFileURL, let keychainAccount {
+            // Non-auth file first: if that write fails, the
+            // Keychain (and the live login) stay untouched.
+            let plain = snapshot.filter {
+                !["MUSIC_U", "__csrf", Self.bindingKey]
+                    .contains($0.key)
+            }
+            try JSONEncoder().encode(plain).write(
+                to: cookieFileURL, options: .atomic)
+            Self.excludeFromBackup(cookieFileURL)
+            var auth = snapshot.filter {
+                ["MUSIC_U", "__csrf"].contains($0.key)
+            }
+            auth[Self.bindingKey] = binding
+            guard Self.keychainWrite(auth, account: keychainAccount)
+            else { throw NeteaseAPIError.needLogin }
         }
         cookieLock.lock()
         cookies = snapshot
@@ -172,10 +239,85 @@ final class NeteaseClient: @unchecked Sendable {
     }
 
     private func persist(_ snapshot: [String: String]) {
-        guard let cookieFileURL else { return }
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: cookieFileURL, options: .atomic)
+        guard let cookieFileURL, let keychainAccount else { return }
+        let plain = snapshot.filter {
+            !["MUSIC_U", "__csrf", Self.bindingKey].contains($0.key)
         }
+        if let data = try? JSONEncoder().encode(plain) {
+            try? data.write(to: cookieFileURL, options: .atomic)
+            Self.excludeFromBackup(cookieFileURL)
+        }
+        var auth = snapshot.filter {
+            ["MUSIC_U", "__csrf"].contains($0.key)
+        }
+        auth[Self.bindingKey] = snapshot[Self.bindingKey]
+        _ = Self.keychainWrite(auth, account: keychainAccount)
+    }
+
+    private static func writeCookieFile(
+        _ cookies: [String: String], to url: URL
+    ) {
+        if let data = try? JSONEncoder().encode(cookies) {
+            try? data.write(to: url, options: .atomic)
+            excludeFromBackup(url)
+        }
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    // MARK: - Keychain (auth cookies, this-device only)
+
+    private static let keychainService =
+        "im.missuo.Kite.netease-client"
+
+    private static func keychainRead(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(
+                query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func keychainWrite(
+        _ auth: [String: String], account: String
+    ) -> Bool {
+        guard let data = try? JSONEncoder().encode(auth) else {
+            return false
+        }
+        let identity: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(
+            identity as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var query = identity
+        query[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        query[kSecValueData as String] = data
+        return SecItemAdd(query as CFDictionary, nil)
+            == errSecSuccess
     }
 
     private func cookieHeader(extra: [String: String], overrides: [String: String] = [:]) -> String {

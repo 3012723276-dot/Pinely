@@ -50,31 +50,51 @@ extension SettingsManager {
          Keys.mainWindowAmbientBackgroundIntensity: .number(mainWindowAmbientBackgroundIntensity)]
     }
 
-    func applySyncPreferences(_ preferences: SyncedPreferences) throws {
-        // Validate the entire known projection before any setter runs its side effects.
-        for (key, edit) in preferences.fields {
+    /// Drop known fields whose value is invalid (wrong type or out
+    /// of range) instead of failing the whole sync round forever:
+    /// one poisoned field from another device must not block every
+    /// other preference, nor be re-published by this device.
+    /// Unknown fields (newer app) pass through untouched.
+    func sanitizedSyncPreferences(
+        _ preferences: SyncedPreferences
+    ) -> SyncedPreferences {
+        var result = preferences
+        result.fields = preferences.fields.filter { key, edit in
             switch (key, edit.value) {
             case (Keys.quality, .string(let value)):
-                guard AudioQuality(rawValue: value) != nil else { throw SyncError.invalidRecord }
+                return AudioQuality(rawValue: value) != nil
             case (Keys.appearance, .string(let value)):
-                guard AppAppearance(rawValue: value) != nil else { throw SyncError.invalidRecord }
+                return AppAppearance(rawValue: value) != nil
             case (Keys.annotation, .string(let value)):
-                guard LyricsAnnotation(rawValue: value) != nil else { throw SyncError.invalidRecord }
-            case (Keys.mainWindowAmbientBackgroundIntensity, .number(let value)):
-                guard value.isFinite, Self.mainWindowAmbientBackgroundIntensityRange.contains(value) else {
-                    throw SyncError.invalidRecord
-                }
-            case (Keys.showTranslation, .boolean), (Keys.verbatimLyrics, .boolean),
-                 (Keys.unblock, .boolean), (Keys.mainWindowAmbientBackground, .boolean),
-                 (Keys.unblockSources, .strings): break
-            case (Keys.quality, _), (Keys.appearance, _), (Keys.annotation, _),
-                 (Keys.mainWindowAmbientBackgroundIntensity, _), (Keys.showTranslation, _),
-                 (Keys.verbatimLyrics, _), (Keys.unblock, _),
-                 (Keys.mainWindowAmbientBackground, _), (Keys.unblockSources, _):
-                throw SyncError.invalidRecord
-            default: break
+                return LyricsAnnotation(rawValue: value) != nil
+            case (Keys.mainWindowAmbientBackgroundIntensity,
+                  .number(let value)):
+                return value.isFinite
+                    && Self.mainWindowAmbientBackgroundIntensityRange
+                        .contains(value)
+            case (Keys.showTranslation, .boolean),
+                 (Keys.verbatimLyrics, .boolean),
+                 (Keys.unblock, .boolean),
+                 (Keys.mainWindowAmbientBackground, .boolean),
+                 (Keys.unblockSources, .strings):
+                return true
+            case (Keys.quality, _), (Keys.appearance, _),
+                 (Keys.annotation, _),
+                 (Keys.mainWindowAmbientBackgroundIntensity, _),
+                 (Keys.showTranslation, _), (Keys.verbatimLyrics, _),
+                 (Keys.unblock, _),
+                 (Keys.mainWindowAmbientBackground, _),
+                 (Keys.unblockSources, _):
+                return false
+            default:
+                return true
             }
         }
+        return result
+    }
+
+    func applySyncPreferences(_ preferences: SyncedPreferences) {
+        let preferences = sanitizedSyncPreferences(preferences)
         let current = syncPreferences
         for (key, edit) in preferences.fields where current[key] != edit.value {
             switch (key, edit.value) {

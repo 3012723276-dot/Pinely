@@ -94,6 +94,7 @@ struct ChangelogView: View {
         var heading = ""
         var items: [String] = []
         var keepSection = false
+        var reachedAndroid = false
 
         func flushSection() {
             if !items.isEmpty { sections.append((heading, items)) }
@@ -118,7 +119,14 @@ struct ChangelogView: View {
                 version = Self.formalVersion(fromHeading: headingVersion)
                 heading = ""
                 keepSection = false
+                reachedAndroid = false
+            } else if version != nil, line == "---" {
+                flushSection(); reachedAndroid = false; keepSection = false
             } else if version != nil, line.hasPrefix("### ") {
+                // GitHub 日志同页含安卓段，iOS 应用内只显示 iOS 段
+                if line.contains("Android") || line.contains("安卓") {
+                    flushSection(); reachedAndroid = true; keepSection = false
+                } else if !reachedAndroid {
                 flushSection()
                 // 「### **新增**」/「### Added / 新增」→ 新增
                 let raw = String(line.dropFirst(4))
@@ -131,6 +139,7 @@ struct ChangelogView: View {
                 } else {
                     heading = ""
                     keepSection = false
+                }
                 }
             } else if version != nil, keepSection {
                 var item: String?

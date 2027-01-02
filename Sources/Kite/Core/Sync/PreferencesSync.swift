@@ -30,7 +30,17 @@ final class PreferencesSync {
 
     func restore() throws {
         guard let data = defaults.data(forKey: Self.preferencesDefaultsKey) else { return }
-        let restoredPreferences = try JSONDecoder().decode(LocalPreferences.self, from: data)
+        let restoredPreferences: LocalPreferences
+        do {
+            restoredPreferences = try JSONDecoder().decode(LocalPreferences.self, from: data)
+        } catch {
+            // A corrupt local snapshot must not brick sync forever:
+            // quarantine it under a backup key and start clean; the
+            // remote merge re-supplies the fields.
+            defaults.set(data, forKey: Self.preferencesDefaultsKey + ".corrupt")
+            defaults.removeObject(forKey: Self.preferencesDefaultsKey)
+            return
+        }
         localPreferences = restoredPreferences
         persistedPreferences = restoredPreferences
     }
@@ -63,8 +73,12 @@ final class PreferencesSync {
             for record in records {
                 if let incomingPreferences = record.payload { mergedPreferences.merge(incomingPreferences) }
             }
-            try settingsManager.applySyncPreferences(mergedPreferences)
-            localPreferences.mergedPreferences = mergedPreferences
+            // Per-field tolerance: invalid known fields are dropped,
+            // valid ones still apply and publish this round.
+            let sanitized = settingsManager
+                .sanitizedSyncPreferences(mergedPreferences)
+            settingsManager.applySyncPreferences(sanitized)
+            localPreferences.mergedPreferences = sanitized
             localPreferences.lastObservedValues = settingsManager.syncPreferences
             lastPublishedPreferences = records.lazy.filter { $0.id == clock.deviceID }.max { $0.revision < $1.revision }?.payload
             needsInitialRead = false

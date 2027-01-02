@@ -109,4 +109,26 @@ struct PlatformPlaylistSyncTests {
         #expect(result.playlist.entries.first?.track.platformRef?.trackID == "m1")
         #expect(store.playlists.count == 2)
     }
+
+    @Test("Batch add dedupes, skips existing, keeps order")
+    func batchAddAll() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kite-batch-tests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalAggregatePlaylistStore(directory: directory)
+        let target = store.create(name: "目标")
+        func qq(_ id: String) -> Track {
+            Track(platformRef: PlatformTrackRef(
+                platformID: "qqmusic", trackID: id, title: id,
+                artist: "歌手"))
+        }
+        #expect(store.add(qq("a"), to: target.id))
+        let result = store.addAll([qq("a"), qq("b"), qq("b"), qq("c")],
+                                  to: target.id)
+        #expect(result.added == 2)
+        #expect(result.skipped == 2)
+        #expect(store.playlist(id: target.id)?.entries
+            .map { $0.track.platformRef?.trackID } == ["a", "b", "c"])
+    }
 }

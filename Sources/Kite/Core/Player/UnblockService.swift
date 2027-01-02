@@ -68,6 +68,14 @@ enum UnblockService {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             if let resolved = await race(task, timeout: remaining) {
+                // A trial fragment is never a playable version,
+                // whichever builtin source produced it (酷狗/酷我
+                // hand back bare URLs with no trial metadata, so
+                // the URL itself is checked here for every leg).
+                if isLikelyTrialURL(resolved.url) {
+                    log.error("source=\(sourceID.rawValue, privacy: .public) rejected trial-marked URL")
+                    continue
+                }
                 return Resolution(
                     source: resolved,
                     attemptedSources: newlyAttemptedSources
@@ -150,6 +158,10 @@ enum UnblockService {
                 quality: UserDefaults.standard.string(
                     forKey: SettingsManager.Keys.quality) ?? "standard")
             : try await SodaMusicClient.playbackURL(ref: ref)
+        // QQ vkey / 汽水直出 can hand a non-VIP account a
+        // preview URL with no error; never pass it on as a
+        // full track.
+        guard !isLikelyTrialURL(url) else { return nil }
         return ResolvedAudioSource(
             id: source, displayName: source.displayName, url: url)
     }
@@ -188,7 +200,110 @@ enum UnblockService {
         guard let url = URL(string: urlValue.replacingOccurrences(of: "http://", with: "https://")) else {
             throw AudioSourceProviderError.invalidURL
         }
+        // pyncmd mirrors NetEase answers, trial included: a
+        // freeTrialInfo payload or a declared duration far
+        // below the track's is a preview, not a full track.
+        guard !hasTrialMarker(object), !isLikelyTrialURL(url),
+              !isTrialDuration(trackDurationMS: track.durationMS,
+                               declaredMS: declaredDurationMS(object))
+        else { throw AudioSourceProviderError.missingStreamURL }
         return ResolvedAudioSource(id: .pyncmd, displayName: AudioSourceID.pyncmd.displayName, url: url)
+    }
+
+    // MARK: - Trial / preview rejection
+
+    /// URL path/query markers of a preview stream. Only whole
+    /// path segments and query keys/values are scanned, so a
+    /// random signed token containing "trial" cannot reject a
+    /// full track (same rule as the plugin preview detector).
+    static func isLikelyTrialURL(_ url: URL) -> Bool {
+        let markers: Set<String> = [
+            "preview", "trial", "audition", "tryout", "shiting",
+            "try-listen", "trylisten", "free-trial", "freetrial",
+            "free_trial", "ispreview", "istrial",
+        ]
+        let segments = url.pathComponents.map { $0.lowercased() }
+        if segments.contains(where: { segment in
+            markers.contains(segment)
+                || markers.contains(where: {
+                    segment.hasPrefix($0 + "-")
+                        || segment.hasPrefix($0 + "_")
+                        || segment.hasPrefix($0 + ".")
+                })
+        }) { return true }
+        if let items = URLComponents(url: url,
+                                     resolvingAgainstBaseURL: false)?
+            .queryItems {
+            for item in items {
+                let name = item.name.lowercased()
+                    .replacingOccurrences(of: "_", with: "")
+                    .replacingOccurrences(of: "-", with: "")
+                if ["ispreview", "preview", "istrial", "trial",
+                    "freetrial", "isfreetrial", "trylisten",
+                    "audition", "isaudition"].contains(name),
+                   let value = item.value?.lowercased(),
+                   ["1", "true", "yes"].contains(value) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Trial flags in a JSON payload (freeTrialInfo & friends),
+    /// searched recursively. A present-but-null/empty value is
+    /// not a marker.
+    static func hasTrialMarker(_ object: Any) -> Bool {
+        if let dict = object as? [String: Any] {
+            for (key, value) in dict {
+                let name = key.lowercased()
+                    .replacingOccurrences(of: "_", with: "")
+                    .replacingOccurrences(of: "-", with: "")
+                if ["freetrialinfo", "istrial", "trialonly",
+                    "ispreview", "previewonly", "isfreetrial"]
+                    .contains(name),
+                   !(value is NSNull) {
+                    if let flag = value as? Bool { if flag { return true } }
+                    else if let text = value as? String {
+                        if !text.isEmpty, text != "0",
+                           text.lowercased() != "false" { return true }
+                    } else { return true }
+                }
+                if hasTrialMarker(value) { return true }
+            }
+        } else if let array = object as? [Any] {
+            return array.contains(where: hasTrialMarker)
+        }
+        return false
+    }
+
+    /// Declared stream duration in ms from common payload keys
+    /// (`time`/`duration` may be seconds or ms; values under
+    /// 3600 are read as seconds).
+    static func declaredDurationMS(_ object: [String: Any]) -> Int? {
+        for key in ["durationMs", "durationMS", "time", "duration",
+                    "length", "interval"] {
+            if let value = object[key] as? Int, value > 0 {
+                return value < 3600 ? value * 1000 : value
+            }
+            if let value = object[key] as? Double, value > 0 {
+                let int = Int(value)
+                return int < 3600 ? int * 1000 : int
+            }
+        }
+        return nil
+    }
+
+    /// A declared/actual stream far shorter than the track
+    /// (30/60 s preview of a full-length song). Conservative:
+    /// only long tracks with a clearly fragment-length stream.
+    static func isTrialDuration(trackDurationMS: Int,
+                                declaredMS: Int?) -> Bool {
+        guard let declaredMS, trackDurationMS >= 120_000 else {
+            return false
+        }
+        return declaredMS <= 70_000
+            && declaredMS * 5 < trackDurationMS * 3
     }
 
     private static func logFailure(source: AudioSourceID, operation: String, error: Error) {

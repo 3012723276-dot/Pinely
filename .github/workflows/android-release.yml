@@ -1,29 +1,119 @@
 name: Android APK Release
 
-# 上游 Yuxin-Qiao/kumone 安卓版（Compose + Rust 核心 UniFFI）的发布。
-# 只构建 android/ 目录，不动 iOS / macOS / README。
+# Formal Android release. The APK joins the SAME GitHub Release page as
+# the iOS IPA/TIPA: tag v<version> (e.g. v0.2.0), never a separate
+# android-v* page. Whichever platform workflow runs first creates the
+# page pinned to its build commit (--target); the other uploads its
+# asset onto that page. Uploads never use --clobber: an existing asset
+# of the same name fails the run instead of being silently replaced,
+# so a same-version fix needs the old asset deleted by hand (or a new
+# version) before re-running.
+#
+# versionCode is epoch seconds at build start: monotonic across every
+# workflow (test + release), far above Beta14's run-number code (22),
+# and a same-version rebuild always gets a larger code than the build
+# it replaces. Valid until epoch seconds pass Android's 2100000000 cap
+# (year 2036).
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Android version, e.g. 0.1.0 (without android-v prefix)"
+        description: "Android formal version, e.g. 0.1.0 (no leading v, no -Beta suffix)"
         required: true
-        default: "0.1.0"
+      release_version:
+        description: "Shared release page version, e.g. 0.2.0 for the iOS v0.2.0 page"
+        required: true
+      notes:
+        description: "Release notes (only used if this run creates the shared v<version> page)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+# One formal Android release at a time; queued, never cancelled, so a
+# publish step cannot be interrupted halfway or race another version
+# for the Latest flag.
+concurrency:
+  group: pinely-android-release
+  cancel-in-progress: false
+
 jobs:
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate inputs and derive versionCode
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          # Formal releases only: strict x.y.z. Beta/internal builds go
+          # through android-test-build.yml and never touch a release page.
+          # The value arrives via env, never interpolated into the script,
+          # so a crafted input cannot inject shell.
+          if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::version must be a formal x.y.z version without a leading v or -Beta suffix, got: $INPUT_VERSION"
+            exit 1
+          fi
+          if ! printf '%s' "$INPUT_RELEASE_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::release_version must be a formal x.y.z version without a leading v, got: $INPUT_RELEASE_VERSION"
+            exit 1
+          fi
+          VERSION_CODE="$(date -u +%s)"
+          if [ "$VERSION_CODE" -le 22 ] || [ "$VERSION_CODE" -gt 2100000000 ]; then
+            echo "::error::derived versionCode $VERSION_CODE is out of range (must be > 22 and <= 2100000000)"
+            exit 1
+          fi
+          {
+            echo "VERSION=$INPUT_VERSION"
+            echo "TAG=v$INPUT_RELEASE_VERSION"
+            echo "RELEASE_VERSION=$INPUT_RELEASE_VERSION"
+            echo "VERSION_CODE=$VERSION_CODE"
+            echo "APK_NAME=Pinely-Android-$INPUT_VERSION.apk"
+          } >> "$GITHUB_ENV"
+          echo "Releasing Pinely Android $INPUT_VERSION on shared page v$INPUT_RELEASE_VERSION (versionCode $VERSION_CODE, commit $GITHUB_SHA)"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: "17"
           distribution: "temurin"
+
+      - name: Verify signing secrets and decode stable keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # All four or nothing: a partial set must fail here, before any
+          # build, never fall back to a per-runner debug signature (that
+          # breaks overlay installs and wipes user data).
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing signing secret(s):$missing. Create the stable keystore once and add all four ANDROID_* secrets; a formal release is never signed with an ephemeral key."
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/pinely-release.keystore"
+          test -s "$RUNNER_TEMP/pinely-release.keystore"
+          # Prove store password + alias actually open the keystore now,
+          # not after a 30-minute Rust build. Passwords go through env
+          # references so they never appear in the process list.
+          keytool -list \
+            -keystore "$RUNNER_TEMP/pinely-release.keystore" \
+            -storetype PKCS12 \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "Stable signing keystore verified for alias $ANDROID_KEY_ALIAS"
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
@@ -74,20 +164,163 @@ jobs:
           test -f app/build/generated/uniffi/jniLibs/x86/libkumone_ffi.so
           test -f app/build/generated/uniffi/jniLibs/x86_64/libkumone_ffi.so
 
-      - name: Build Debug APK
+      - name: Build release APK (non-debuggable, R8-minified)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/pinely-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle -p android :app:assembleDebug \
-            -PkumoneVersion="${{ inputs.version }}" \
-            -PkumoneVersionCode="${{ github.run_number }}"
+          set -euo pipefail
+          gradle -p android :app:assembleRelease \
+            -PkumoneVersion="$VERSION" \
+            -PkumoneVersionCode="$VERSION_CODE"
+          mkdir -p dist
+          # Exactly one release APK, and never an unsigned one: an
+          # *-unsigned.apk here means signing silently dropped out.
+          mapfile -t apks < <(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one release APK, found ${#apks[@]}: ${apks[*]:-none}"
+            exit 1
+          fi
+          case "${apks[0]}" in
+            *-unsigned.apk)
+              echo "::error::release APK is unsigned: ${apks[0]}"
+              exit 1
+              ;;
+          esac
+          cp "${apks[0]}" "dist/$APK_NAME"
+          ls -lh "dist/$APK_NAME"
 
-      - name: Publish release
+      - name: Verify APK identity, signature and non-debuggable
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          APK="dist/$APK_NAME"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          test -x "$APKSIGNER"
+          test -x "$AAPT2"
+
+          # Signature must verify and be the stable keystore's cert, so
+          # the APK overlay-installs over every earlier stable-signed
+          # build without data loss.
+          "$APKSIGNER" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/apksigner.txt"
+          cat "$RUNNER_TEMP/apksigner.txt"
+          apk_cert="$(grep -Eo 'Signer #1 certificate SHA-256 digest: [0-9a-fA-F]+' "$RUNNER_TEMP/apksigner.txt" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')"
+          keytool -list -v \
+            -keystore "$RUNNER_TEMP/pinely-release.keystore" \
+            -storetype PKCS12 \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" > "$RUNNER_TEMP/keytool.txt"
+          key_cert="$(grep -E 'SHA256:' "$RUNNER_TEMP/keytool.txt" | head -n 1 | sed 's/.*SHA256://' | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$apk_cert" ] || [ -z "$key_cert" ] || [ "$apk_cert" != "$key_cert" ]; then
+            echo "::error::APK signing certificate does not match the stable keystore (apk=$apk_cert keystore=$key_cert)"
+            exit 1
+          fi
+          echo "Signing certificate matches stable keystore: $apk_cert"
+
+          # Package name, versionCode and versionName must be exactly
+          # what this run derived; a mismatch means the wrong artifact
+          # is about to be published under this version.
+          "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/badging.txt"
+          head -n 5 "$RUNNER_TEMP/badging.txt"
+          grep -Fq "package: name='sb.moe.pinely' versionCode='$VERSION_CODE' versionName='$VERSION'" "$RUNNER_TEMP/badging.txt" || {
+            echo "::error::APK package/version mismatch, expected sb.moe.pinely versionCode=$VERSION_CODE versionName=$VERSION"
+            exit 1
+          }
+          # Formal builds are never debuggable (assembleDebug was the
+          # old bug: a debuggable APK on the public release page).
+          if grep -Fq "application-debuggable" "$RUNNER_TEMP/badging.txt"; then
+            echo "::error::APK is debuggable; formal releases must be assembleRelease"
+            exit 1
+          fi
+          # UniFFI native library must be present for every ABI.
+          unzip -l "$APK" > "$RUNNER_TEMP/apk-contents.txt"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            grep -Fq "lib/$abi/libkumone_ffi.so" "$RUNNER_TEMP/apk-contents.txt" || {
+              echo "::error::APK is missing lib/$abi/libkumone_ffi.so"
+              exit 1
+            }
+          done
+          sha256sum "$APK"
+
+      - name: Publish APK onto the shared v<version> release page
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK="dist/$APK_NAME"
+
+          # If the tag already exists (iOS workflow created the page, or
+          # the tag was pushed to trigger it), it must point at this
+          # exact build commit. Attaching an APK built from a different
+          # commit to the iOS page would ship mismatched platforms
+          # under one version; re-dispatch from the tag instead.
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)"
+          if [ -n "$tag_sha" ]; then
+            tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type')"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.object.sha')"
+            fi
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG points at $tag_sha, but this APK was built from $GITHUB_SHA. Re-run this workflow from the $TAG ref so iOS and Android ship the same commit."
+              exit 1
+            fi
+          fi
+
+          if gh release view "$TAG" --json isDraft,isPrerelease,assets > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            # Page exists (iOS got there first): join it, never clobber.
+            if [ "$(jq -r '.isDraft' "$RUNNER_TEMP/release.json")" != "false" ] || \
+               [ "$(jq -r '.isPrerelease' "$RUNNER_TEMP/release.json")" != "false" ]; then
+              echo "::error::release $TAG exists but is a draft/prerelease; refusing to attach the formal APK to it"
+              exit 1
+            fi
+            if jq -e --arg name "$APK_NAME" '.assets[] | select(.name == $name)' "$RUNNER_TEMP/release.json" > /dev/null; then
+              echo "::error::$APK_NAME already exists on release $TAG; refusing to clobber it. Delete that asset by hand or bump the version, then re-run."
+              exit 1
+            fi
+            gh release upload "$TAG" "$APK"
+          else
+            # First platform here creates the shared page, pinned to
+            # this build commit. No upload --clobber fallback: if
+            # creation races the iOS workflow and loses, this run fails
+            # loudly and a re-run takes the upload path above.
+            NOTES="$RELEASE_NOTES"
+            if [ -z "$NOTES" ]; then
+              NOTES="Pinely $RELEASE_VERSION — iOS IPA/TIPA and Android APK on this page."
+            fi
+            gh release create "$TAG" "$APK" \
+              --target "$GITHUB_SHA" \
+              --latest \
+              --title "Pinely $RELEASE_VERSION" \
+              --notes "$NOTES"
+          fi
+
+      - name: Verify published asset size and digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK=$(find android/app/build/outputs/apk/debug -name '*.apk' -type f -print -quit)
-          test -n "$APK"
-          ls -lh "$APK"
-          gh release create "android-v${{ inputs.version }}" "$APK" \
-            --title "Kite Android ${{ inputs.version }}" \
-            --notes "Kite Android ${{ inputs.version }} (upstream Android source, renamed to Kite)" \
-          || gh release upload "android-v${{ inputs.version }}" "$APK" --clobber
+          set -euo pipefail
+          APK="dist/$APK_NAME"
+          local_size="$(stat -c %s "$APK")"
+          local_sha="$(sha256sum "$APK" | awk '{print $1}')"
+          # The in-app updater requires GitHub's asset digest; make sure
+          # what landed on the page is byte-identical to what we built.
+          for attempt in 1 2 3 4 5 6; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+            remote_size="$(jq -r --arg name "$APK_NAME" '.assets[] | select(.name == $name) | .size' "$RUNNER_TEMP/release.json")"
+            remote_digest="$(jq -r --arg name "$APK_NAME" '.assets[] | select(.name == $name) | .digest // ""' "$RUNNER_TEMP/release.json")"
+            if [ "$remote_size" = "$local_size" ] && [ "$remote_digest" = "sha256:$local_sha" ]; then
+              echo "Published $APK_NAME verified: size=$local_size sha256=$local_sha"
+              exit 0
+            fi
+            echo "attempt $attempt: remote size=$remote_size digest=$remote_digest, waiting"
+            sleep 5
+          done
+          echo "::error::published asset does not match local APK (size $local_size, sha256 $local_sha)"
+          exit 1

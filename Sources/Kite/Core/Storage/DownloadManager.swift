@@ -137,7 +137,7 @@ final class DownloadManager: ObservableObject {
     private let resolver: Resolver
     private let metadataFetcher: MetadataFetcher
     private let metadataReader: (Int, String) async -> Track?
-    private let cachedTracks: () async -> Set<Int>
+    private let cachedTracks: (String?) async -> Set<Int>
     private let retrySleep: (Duration) async throws -> Void
     private var catalog = DownloadCatalog()
     private var networkRetries: [UUID: Int] = [:]
@@ -154,6 +154,11 @@ final class DownloadManager: ObservableObject {
     /// the scan's snapshot, so the scan keeps them when it publishes.
     private var libraryMergedTrackIDs: Set<Int> = []
     private var batchOperations = 0
+    /// Catalog changed in memory but the last save failed: starting
+    /// new transfers would create state a restart cannot see (and
+    /// cancelled jobs would revive), so scheduling waits for a
+    /// successful persist.
+    private var catalogUnpersisted = false
     private var preparationSuspended = false
     private var foregroundObserver: NSObjectProtocol?
     /// Weak so an entry dies with the last row showing it; the view that asked
@@ -166,7 +171,7 @@ final class DownloadManager: ObservableObject {
          resolver: @escaping Resolver = { try await NeteaseAPI.songDownloadResource(track: $0, level: $1, accountScope: $2) },
          metadataFetcher: MetadataFetcher? = nil,
          metadataReader: ((Int, String) async -> Track?)? = nil,
-         cachedTracks: @escaping () async -> Set<Int> = { await DownloadManager.platformCachedTrackIDs() },
+         cachedTracks: @escaping (String?) async -> Set<Int> = { await DownloadManager.platformCachedTrackIDs(accountScope: $0) },
          retrySleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.store = store
         self.metadata = metadata
@@ -275,6 +280,9 @@ final class DownloadManager: ObservableObject {
         libraryMergedTrackIDs = []
         accountScope = scope
         offlineTracks = []
+        // Cached-track marks belong to the previous account
+        // until the scoped rescan lands; never carry them over.
+        cachedTrackIDs = []
         for job in catalog.jobs where job.accountScope != scope {
             displayWorkers.removeValue(forKey: job.id)?.task.cancel()
         }
@@ -299,6 +307,11 @@ final class DownloadManager: ObservableObject {
             defer { batchOperations -= 1; schedule() }
             guard accountScope == scope else { return }
             await reconcileCompletedAssets()
+            // Finished downloads that arrived while another account
+            // was active were kept on disk; handle them now.
+            if let receipts = try? transport.completedDownloads() {
+                for receipt in receipts { await handle(.finished(receipt)) }
+            }
             guard accountScope == scope else { return }
             publish()
             try? await persist()
@@ -354,11 +367,14 @@ final class DownloadManager: ObservableObject {
             }
         }
         // Attach every owner before restarting shared jobs, so the scheduler
-        // always sees the complete collection request.
-        await resumeJobs(resumableIDs, allowsMetered: allowsMetered, restartingActive: true)
+        // always sees the complete collection request. Persist first:
+        // a job that only exists in memory must not start downloading.
         publish()
-        do { try await persist(); errorMessage = nil; schedule(); return true }
+        do { try await persist(); errorMessage = nil }
         catch { errorMessage = String(localized: "无法保存下载任务"); return false }
+        await resumeJobs(resumableIDs, allowsMetered: allowsMetered, restartingActive: true)
+        schedule()
+        return true
     }
 
     func pause(_ id: UUID) async {
@@ -493,7 +509,13 @@ final class DownloadManager: ObservableObject {
         progress.values = progress.values.filter { !cancelledIDs.contains($0.key) }
         if !deletingTracks.isEmpty { offlineTracks.removeAll { deletingTracks.contains($0.id) } }
         publish()
-        try? await persist()
+        do { try await persist() }
+        catch {
+            // Cancellation is not durable yet: deleting files now
+            // would leave a revived job pointing at nothing.
+            errorMessage = String(localized: "无法保存下载任务")
+            return false
+        }
         for job in cancelled {
             if let token = job.token { await store.releaseDownloadReservation(token: token) }
             if deletingTracks.isEmpty {
@@ -609,7 +631,8 @@ final class DownloadManager: ObservableObject {
     }
 
     private func schedule() {
-        guard isReady, batchOperations == 0, !preparationSuspended else { return }
+        guard isReady, batchOperations == 0, !preparationSuspended,
+              !catalogUnpersisted else { return }
         var running = catalog.jobs.filter { $0.accountScope == accountScope && ($0.status.isWorking || ($0.status == .waitingNetwork && $0.attempt != nil && network.permits($0))) }.count
         let limit = network.expensive ? 1 : 2
         var changed = false
@@ -734,6 +757,14 @@ final class DownloadManager: ObservableObject {
             publish()
             try? await persist()
         case let .finished(receipt):
+            // Another account's finished download: keep the receipt
+            // file untouched (acknowledge deletes it) and replay it
+            // when that account becomes active again.
+            if let i = index(token: receipt.token),
+               catalog.jobs[i].accountScope != accountScope,
+               !catalog.jobs[i].owners.isEmpty {
+                return
+            }
             guard let i = index(token: receipt.token), catalog.jobs[i].accountScope == accountScope,
                   !catalog.jobs[i].owners.isEmpty, let descriptor = catalog.jobs[i].descriptor else {
                 transport.acknowledge(receipt)
@@ -760,10 +791,23 @@ final class DownloadManager: ObservableObject {
             progress.values[job.id] = .init(received: descriptor.byteCount, expected: descriptor.byteCount)
             publish()
             try? await persist()
-            guard current(job) else { transport.acknowledge(receipt); return }
+            guard current(job) else {
+                // Account switched mid-verify: keep the receipt for
+                // replay instead of deleting the finished file.
+                if let i = index(job.id),
+                   catalog.jobs[i].accountScope != accountScope,
+                   !catalog.jobs[i].owners.isEmpty { return }
+                transport.acknowledge(receipt); return
+            }
             do {
                 try await store.importDownload(at: transport.inbox.appendingPathComponent(receipt.fileName), descriptor: descriptor)
                 if current(job) { await complete(job: job, descriptor: descriptor) }
+                else if let i = index(job.id),
+                        catalog.jobs[i].accountScope != accountScope,
+                        !catalog.jobs[i].owners.isEmpty {
+                    // Imported asset stays; reconcile on re-activate.
+                    return
+                }
                 else { try? await store.remove(id: descriptor.identity.id) }
             } catch { await fail(job: job, error: error) }
             transport.acknowledge(receipt)
@@ -985,18 +1029,29 @@ final class DownloadManager: ObservableObject {
     }
 
     func refreshCachedTracks() async {
-        let ids = await cachedTracks()
+        // The cache answer is scoped to the account that was
+        // active when the scan started; a switch mid-scan
+        // discards it instead of dressing the new account in
+        // the old account's cached (possibly VIP) tracks.
+        let scope = accountScope
+        let ids = await cachedTracks(scope)
+        guard accountScope == scope else { return }
         guard ids != cachedTrackIDs else { return }
         cachedTrackIDs = ids
         refreshTrackStates()
     }
 
-    static func platformCachedTrackIDs() async -> Set<Int> {
+    static func platformCachedTrackIDs(accountScope: String?) async -> Set<Int> {
         #if os(macOS)
+        // EngineAudioCache carries no account scope yet (Mac
+        // player untouched in this pass), so this stays
+        // unscoped there; iOS below is exact.
         return await EngineAudioCache.shared.cachedTrackIDs()
         #else
         guard SettingsManager.shared.enableAudioCache else { return [] }
-        return (try? await AudioCache.shared.cachedTrackIDs(allowsUnblock: SettingsManager.shared.canResolveUnblockedTracks)) ?? []
+        return (try? await AudioCache.shared.cachedTrackIDs(
+            allowsUnblock: SettingsManager.shared.canResolveUnblockedTracks,
+            accountScope: accountScope)) ?? []
         #endif
     }
 
@@ -1112,7 +1167,13 @@ final class DownloadManager: ObservableObject {
     }
     private func persist() async throws {
         catalog.revision += 1
-        try await persistence.save(catalog)
+        do {
+            try await persistence.save(catalog)
+            catalogUnpersisted = false
+        } catch {
+            catalogUnpersisted = true
+            throw error
+        }
     }
 }
 

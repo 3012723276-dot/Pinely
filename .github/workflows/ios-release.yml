@@ -42,7 +42,7 @@ jobs:
           if bash Scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md" 2>/dev/null; then
             echo "Using CHANGELOG section for $VERSION"
           else
-            printf 'Kite iOS %s\n\nUnsigned IPA for iOS 16+. Install with AltStore, SideStore, Sideloadly or Xcode using your own Apple ID.\n' "$VERSION" > "$RUNNER_TEMP/notes.md"
+            printf 'Pinely iOS %s\n\nUnsigned IPA for iOS 16+. Install with AltStore, SideStore, Sideloadly or Xcode using your own Apple ID.\n' "$VERSION" > "$RUNNER_TEMP/notes.md"
           fi
           cat "$RUNNER_TEMP/notes.md"
 
@@ -59,6 +59,10 @@ jobs:
         run: |
           cp -R Sources/Kite/Resources/*.lproj \
             "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app/"
+          mkdir -p "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app/qishui"
+          cp Sources/Kite/Resources/qishui/*.js \
+            "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app/qishui/"
+          ls "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app/qishui/"
           ls "$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KiteIOS.app/" | grep lproj
 
       - name: Package IPA
@@ -84,7 +88,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "v$VERSION" \
-            --title "Kite iOS $VERSION" \
+            --title "Pinely iOS $VERSION" \
+            --latest \
             --target "${{ github.sha }}" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             "dist/Kite-iOS-$VERSION.ipa" \
@@ -93,4 +98,4 @@ jobs:
           || gh release upload "v$VERSION" \
             "dist/Kite-iOS-$VERSION.ipa" \
             "dist/Kite-iOS-$VERSION.tipa" \
-            dist/altstore.json
+            dist/altstore.json --clobber

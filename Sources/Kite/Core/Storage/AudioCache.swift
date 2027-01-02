@@ -14,6 +14,14 @@ enum AudioCacheSource: Codable, Equatable, Sendable {
 
 struct AudioCacheMetadata: Codable, Equatable, Sendable {
     let trackID: Int
+    /// Account scope that fetched this copy (see
+    /// `AccountStore.offlineScope`). A VIP stream cached under
+    /// one account must never be served to another account (or
+    /// to guest) just because the track id matches. Optional so
+    /// pre-isolation entries still decode; they carry nil and
+    /// therefore only match a nil scope, i.e. they are
+    /// effectively invalidated for every signed-in account.
+    let accountScope: String?
     let requestedQuality: String
     let servedQuality: String?
     let source: AudioCacheSource
@@ -36,6 +44,7 @@ struct AudioCacheWriteSession: Sendable {
     let requestedQuality: String
     let servedQuality: String?
     let source: AudioCacheSource
+    let accountScope: String?
 }
 
 enum AudioCacheCommitResult: Sendable {
@@ -98,17 +107,21 @@ actor AudioCache {
     func entry(
         for trackID: Int,
         requestedQuality: String,
-        allowsUnblock: Bool
+        allowsUnblock: Bool,
+        accountScope: String? = nil
     ) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
+        guard entry.metadata.accountScope == accountScope else { return nil }
         guard entry.metadata.requestedQuality == requestedQuality else { return nil }
         guard allowsUnblock || !entry.metadata.source.requiresUnblockEnabled else { return nil }
         try touch(entry.fileURL)
         return entry
     }
 
-    func fallbackEntry(for trackID: Int, allowsUnblock: Bool) throws -> AudioCacheEntry? {
+    func fallbackEntry(for trackID: Int, allowsUnblock: Bool,
+                       accountScope: String? = nil) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
+        guard entry.metadata.accountScope == accountScope else { return nil }
         guard allowsUnblock || !entry.metadata.source.requiresUnblockEnabled else { return nil }
         try touch(entry.fileURL)
         return entry
@@ -116,10 +129,30 @@ actor AudioCache {
 
     /// Tracks with a complete cached copy this player may use, for offline
     /// availability; the same rule as `fallbackEntry`.
-    func cachedTrackIDs(allowsUnblock: Bool) throws -> Set<Int> {
+    func cachedTrackIDs(allowsUnblock: Bool,
+                        accountScope: String? = nil) throws -> Set<Int> {
         Set(try completedEntries()
+            .filter { $0.metadata.accountScope == accountScope }
             .filter { allowsUnblock || !$0.metadata.source.requiresUnblockEnabled }
             .map(\.metadata.trackID))
+    }
+
+    /// Drops one track's cached copy (trial fragment, corrupt
+    /// file, wrong account). A leased (playing) file is removed
+    /// once its lease is released, like `clear()`.
+    func invalidate(trackID: Int) throws {
+        guard let entry = try loadEntry(trackID: trackID) else { return }
+        if leases.values.contains(entry.fileURL) {
+            clearAfterRelease.insert(entry.fileURL)
+            // Metadata goes now so no new lookup can hit it;
+            // the file itself follows on release.
+            let metadataURL = metadataURL(for: trackID)
+            if fileManager.fileExists(atPath: metadataURL.path) {
+                try fileManager.removeItem(at: metadataURL)
+            }
+        } else {
+            try removeEntry(entry)
+        }
     }
 
     func retain(_ entry: AudioCacheEntry) -> UUID {
@@ -142,7 +175,8 @@ actor AudioCache {
         servedQuality: String?,
         source: AudioCacheSource,
         fileExtension: String,
-        maximumSizeMB: Int
+        maximumSizeMB: Int,
+        accountScope: String? = nil
     ) throws -> AudioCacheWriteSession {
         self.maximumSizeMB = max(maximumSizeMB, 0)
         try ensureDirectories()
@@ -162,7 +196,8 @@ actor AudioCache {
             trackID: trackID,
             requestedQuality: requestedQuality,
             servedQuality: servedQuality,
-            source: source
+            source: source,
+            accountScope: accountScope
         )
         activeWrites[id] = session
         return session
@@ -199,6 +234,7 @@ actor AudioCache {
         try fileManager.moveItem(at: session.partialFileURL, to: finalFileURL)
         let metadata = AudioCacheMetadata(
             trackID: session.trackID,
+            accountScope: session.accountScope,
             requestedQuality: session.requestedQuality,
             servedQuality: session.servedQuality,
             source: session.source,

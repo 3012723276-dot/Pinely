@@ -188,13 +188,20 @@ final class LocalAggregatePlaylistStore: ObservableObject {
 
     private let directory: URL
     private var indexURL: URL { directory.appendingPathComponent("playlists.json") }
+    private var safeToPersist = true
 
     init(directory: URL? = nil) {
         self.directory = directory
             ?? KitePaths.applicationSupport
                 .appendingPathComponent("LocalPlaylists", isDirectory: true)
-        playlists = Self.load(from: self.directory
-            .appendingPathComponent("playlists.json"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let loaded = ResilientJSON.loadArray(
+            LocalAggregatePlaylist.self,
+            from: self.directory.appendingPathComponent("playlists.json"),
+            decoder: decoder)
+        playlists = loaded.elements
+        safeToPersist = loaded.safeToPersist
     }
 
     func playlist(id: UUID) -> LocalAggregatePlaylist? {
@@ -246,6 +253,31 @@ final class LocalAggregatePlaylistStore: ObservableObject {
         playlists[index].updatedAt = Date()
         persist()
         return true
+    }
+
+    /// Batch append （批量添加到歌单）: one mutate + one persist for
+    /// the whole selection. In-batch duplicates, tracks already in
+    /// the playlist and non-restorable tracks are skipped; order is
+    /// preserved. Returns the real added/skipped counts.
+    @discardableResult
+    func addAll(_ tracks: [Track], to playlistID: UUID)
+        -> (added: Int, skipped: Int) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlistID })
+        else { return (0, tracks.count) }
+        var seen = Set(playlists[index].entries.map(\.identityKey))
+        var added = 0
+        for track in tracks {
+            let entry = LocalPlaylistEntry(track: track)
+            guard entry.isRestorable,
+                  seen.insert(entry.identityKey).inserted else { continue }
+            playlists[index].entries.append(entry)
+            added += 1
+        }
+        if added > 0 {
+            playlists[index].updatedAt = Date()
+            persist()
+        }
+        return (added, tracks.count - added)
     }
 
     /// Copies a synced platform playlist into a new local aggregate
@@ -337,14 +369,8 @@ final class LocalAggregatePlaylistStore: ObservableObject {
         persist()
     }
 
-    private static func load(from url: URL) -> [LocalAggregatePlaylist] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([LocalAggregatePlaylist].self, from: data)) ?? []
-    }
-
     private func persist() {
+        guard safeToPersist else { return }
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)

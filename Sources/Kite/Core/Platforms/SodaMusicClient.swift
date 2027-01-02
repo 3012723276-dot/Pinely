@@ -869,6 +869,12 @@ enum SodaMusicClient {
         url: URL, anonymous: Bool, trackID: String,
         expectedDurationMS: Int
     ) async -> (url: URL?, isPreview: Bool, reason: String) {
+        // Snapshot the account this leg speaks for: decrypted
+        // files are cached under it, and a switch mid-leg
+        // discards the result instead of playing one
+        // account's VIP full track under another.
+        let accountID = anonymous
+            ? nil : PlatformAccountStore.activeQishuiAccountID
         let data: Data
         do {
             data = anonymous
@@ -880,6 +886,11 @@ enum SodaMusicClient {
         let marker = h5PreviewMarker(data)
         guard let playerInfo = parsePlayerInfoURL(data) else {
             if let direct = parsePlayableURL(data) {
+                if !anonymous,
+                   PlatformAccountStore.activeQishuiAccountID
+                       != accountID {
+                    return (nil, false, "账号已切换")
+                }
                 return (direct, marker,
                         marker ? "直出试听地址" : "直出整曲地址")
             }
@@ -905,7 +916,13 @@ enum SodaMusicClient {
             // ciphertext; materialize decrypts to a local
             // file. Plain previews pass through as URLs.
             let resolved = try await materialize(
-                stream, trackID: trackID, userAgent: nil)
+                stream, trackID: trackID, userAgent: nil,
+                accountID: accountID)
+            if !anonymous,
+               PlatformAccountStore.activeQishuiAccountID
+                   != accountID {
+                return (nil, false, "账号已切换")
+            }
             return (resolved, preview,
                     preview ? "只有试听片段（\(detail)）"
                             : "整曲（\(detail)"
@@ -996,8 +1013,12 @@ enum SodaMusicClient {
         return PCDevice(id: id, install: install)
     }
 
-    static func pcDevice() async throws -> PCDevice {
-        if let stored = storedPCDevice { return stored }
+    /// [forceNew] registers a fresh PC device instead of
+    /// reusing the persisted one — the explicit 2046 retry,
+    /// in case the challenge is bound to the stored
+    /// device_id. The new identity replaces the stored one.
+    static func pcDevice(forceNew: Bool = false) async throws -> PCDevice {
+        if !forceNew, let stored = storedPCDevice { return stored }
         var components = URLComponents(
             string: "https://api.qishui.com/service/2/"
                 + "desktop/device_register/")!
@@ -1173,7 +1194,9 @@ enum SodaMusicClient {
         let (data, response) = try await pcLoginSession.data(
             for: request)
         guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode)
+              (200..<300).contains(http.statusCode),
+              http.url.map(PlatformAccountStore.isTrustedSodaURL)
+                  ?? false
         else { throw ClientError.badResponse }
         return data
     }
@@ -1272,7 +1295,7 @@ enum SodaMusicClient {
             // redirect chain instead of Set-Cookie here.
             if let redirect = parsed.redirect,
                let url = URL(string: redirect),
-               url.scheme == "https" {
+               PlatformAccountStore.isTrustedSodaURL(url) {
                 _ = try? await pcLoginSession.data(from: url)
                 if let header = pcSessionHeader() {
                     return .confirmed(header)
@@ -1343,6 +1366,9 @@ enum SodaMusicClient {
     private static func pcAttempt(
         ref: PlatformTrackRef, mediaType: String
     ) async -> (url: URL?, isPreview: Bool, reason: String) {
+        // Same account snapshot rule as h5Attempt: decrypted
+        // cache is scoped to it, a mid-leg switch discards.
+        let accountID = PlatformAccountStore.activeQishuiAccountID
         let shapes: [(String, String, [URLQueryItem])] = [
             ("pc/track", "https://api.qishui.com/luna/track", [
                 .init(name: "aid", value: "386088"),
@@ -1402,7 +1428,13 @@ enum SodaMusicClient {
                         let resolved = try await materialize(
                             stream, trackID: ref.trackID,
                             userAgent:
-                                "LunaPC/\(pcClientVersion)(452316191)")
+                                "LunaPC/\(pcClientVersion)(452316191)",
+                            accountID: accountID)
+                        if PlatformAccountStore
+                            .activeQishuiAccountID != accountID {
+                            reasons.append("\(label)账号已切换")
+                            continue
+                        }
                         if !isPreview {
                             return (resolved, false,
                                     "\(label)整曲（\(detail)"
@@ -1421,6 +1453,11 @@ enum SodaMusicClient {
                         + error.localizedDescription)
                 }
             } else if let direct = parsePlayableURL(data) {
+                if PlatformAccountStore.activeQishuiAccountID
+                    != accountID {
+                    reasons.append("\(label)账号已切换")
+                    continue
+                }
                 if !marker {
                     return (direct, false, "\(label)直出整曲地址")
                 }
@@ -1955,8 +1992,11 @@ enum SodaMusicClient {
     /// renewed it. Returns the refreshed credential and
     /// persists it into the active account slot.
     static func renewCarCredential(
-        fields: [String: String], existing: CarCredential
+        fields: [String: String], existing: CarCredential,
+        expectedAccountID: String? = nil
     ) async -> CarCredential? {
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
         guard let access = fields["luna_access_code"] else {
             return nil
         }
@@ -1994,7 +2034,8 @@ enum SodaMusicClient {
         if let expires = text("expires_time") {
             persist["luna_expires_at"] = expires
         }
-        PlatformAccountStore.updateQishuiCookie(refreshed: persist)
+        PlatformAccountStore.updateQishuiCookie(
+            refreshed: persist, expectedAccountID: accountID)
         await logInfo("汽水车机票据已续期，账号 id 已刷新")
         return updated
     }
@@ -2078,6 +2119,11 @@ enum SodaMusicClient {
     static func fetchCar(
         _ request: URLRequest
     ) async throws -> (Data, HTTPURLResponse) {
+        // Payload-supplied URLs (url_player_info) included:
+        // only https on a Soda/Douyin host is ever fetched.
+        guard let url = request.url,
+              PlatformAccountStore.isTrustedSodaURL(url)
+        else { throw ClientError.badResponse }
         var request = request
         request.timeoutInterval = 15
         request.setValue("LunaOpenSDK/1.0.10",
@@ -2090,7 +2136,9 @@ enum SodaMusicClient {
         // 车机通道用无 cookie 存储的 ephemeral 会话。
         let (data, response) = try await carSession.data(
             for: request)
-        guard let http = response as? HTTPURLResponse else {
+        guard let http = response as? HTTPURLResponse,
+              http.url.map(PlatformAccountStore.isTrustedSodaURL)
+                  ?? false else {
             throw ClientError.badResponse
         }
         if !(200..<300).contains(http.statusCode) {
@@ -2131,9 +2179,11 @@ enum SodaMusicClient {
             if let openID { payload["open_id"] = openID }
             request.httpBody = try? JSONSerialization.data(
                 withJSONObject: payload)
-            guard let (data, response) = try? await URLSession.shared
-                    .data(for: request),
-                  let http = response as? HTTPURLResponse else { continue }
+            guard let (data, response) = try? await PlatformAccountStore
+                    .cookieFreeSession().data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  http.url.map(PlatformAccountStore.isTrustedSodaURL)
+                      ?? false else { continue }
             var fields: [String: String] = [:]
             for field in QQQRLoginClient.setCookieFields(
                 from: http.allHeaderFields, url: url)
@@ -2195,6 +2245,7 @@ enum SodaMusicClient {
                                artist: String = "",
                                expectedDurationMS: Int = 0)
         async -> (url: URL, isPreview: Bool)? {
+        let accountID = PlatformAccountStore.activeQishuiAccountID
         let fields = PlatformAccountStore.cookieFields(
             PlatformAccountStore.storedQishuiCookie ?? "")
         var credential = CarCredential(fields: fields)
@@ -2207,7 +2258,8 @@ enum SodaMusicClient {
                 userID = fresh.first
                 credential?.userID = fresh.first
             } else if let renewed = await renewCarCredential(
-                        fields: fields, existing: current) {
+                        fields: fields, existing: current,
+                        expectedAccountID: accountID) {
                 credential = renewed
                 userID = renewed.userID
                 userIDs = renewed.userID.map { [$0] } ?? userIDs
@@ -2400,7 +2452,8 @@ enum SodaMusicClient {
             guard let full = result.full else { return nil }
             if let uid, uid != fields["luna_user_id"] {
                 PlatformAccountStore.updateQishuiCookie(
-                    refreshed: ["luna_user_id": uid])
+                    refreshed: ["luna_user_id": uid],
+                    expectedAccountID: accountID)
             }
             return full
         }
@@ -3339,7 +3392,9 @@ enum SodaMusicClient {
     /// nothing usable this throws `playlistSyncUnavailable` so the UI
     /// can say so plainly instead of showing fake playlists.
     static func userPlaylists() async throws -> [PlatformPlaylistRef] {
-        guard let cookie = PlatformAccountStore.storedQishuiCookie
+        guard let cookie = PlatformAccountStore.storedQishuiCookie,
+              let accountID = PlatformAccountStore
+                  .activeQishuiAccountID
         else { throw ClientError.playlistSyncUnavailable }
         // Beta14, from public signed-in measurements (Yinxe/
         // qishui-api APP_ENDPOINTS, probed 2026-10-17..19; Luna PC
@@ -3359,7 +3414,9 @@ enum SodaMusicClient {
             let session = await exchangeSession(
                 accessCode: access, openID: fields["luna_open_id"])
             if !session.isEmpty {
-                PlatformAccountStore.updateQishuiCookie(refreshed: session)
+                PlatformAccountStore.updateQishuiCookie(
+                    refreshed: session,
+                    expectedAccountID: accountID)
                 fields.merge(session) { _, new in new }
             }
         }
@@ -3391,6 +3448,9 @@ enum SodaMusicClient {
             else { continue }
             if let playlists = try? parseUserPlaylists(data),
                !playlists.isEmpty {
+                guard PlatformAccountStore
+                        .activeQishuiAccountID == accountID
+                else { throw ClientError.playlistSyncUnavailable }
                 return playlists
             }
             await logFailure(
@@ -3420,7 +3480,9 @@ enum SodaMusicClient {
         ]
         guard let data = try? await fetchPreferringWeb(components.url!),
               let playlists = try? parseUserPlaylists(data),
-              !playlists.isEmpty else {
+              !playlists.isEmpty,
+              PlatformAccountStore.activeQishuiAccountID == accountID
+        else {
             await logFailure("汽水歌单同步不可用：pc/user/playlist 未返回可用歌单")
             throw ClientError.playlistSyncUnavailable
         }
@@ -3477,7 +3539,9 @@ enum SodaMusicClient {
     /// candidate answers with nothing usable this returns a
     /// placeholder account (no badge) instead of fake data.
     static func accountProfile() async throws -> PlatformAccountInfo {
-        guard PlatformAccountStore.storedQishuiCookie != nil else {
+        guard PlatformAccountStore.storedQishuiCookie != nil,
+              let accountID = PlatformAccountStore
+                  .activeQishuiAccountID else {
             throw ClientError.playlistSyncUnavailable
         }
         for path in ["pc/me", "me/profile", "pc/user/profile",
@@ -3486,16 +3550,20 @@ enum SodaMusicClient {
                 string: "https://api.qishui.com/luna/\(path)")!
             components.queryItems = baseQueryItems()
             guard let url = components.url,
-                  let data = try? await fetch(url),
-                  let info = parseAccountProfile(data) else { continue }
+                  let data = try? await fetch(
+                      url, expectedAccountID: accountID),
+                  var info = parseAccountProfile(data)
+            else { continue }
+            guard PlatformAccountStore.activeQishuiAccountID
+                    == accountID
+            else { throw ClientError.playlistSyncUnavailable }
+            info.accountID = accountID
             return info
         }
-        return PlatformAccountInfo(
-            platformID: platformID,
-            nickname: String(localized: "汽水音乐账号"),
-            avatarURL: nil,
-            membership: nil,
-            signature: nil)
+        // No usable profile: throw so the caller keeps the
+        // cached real profile instead of overwriting it
+        // with a placeholder nickname/no-avatar/no-badge.
+        throw ClientError.playlistSyncUnavailable
     }
 
     /// Tolerant profile parser: first nickname/avatar-shaped fields
@@ -3645,7 +3713,9 @@ enum SodaMusicClient {
     /// aggregated listening report.
     static func recentPlayCounts() async throws
         -> [(ref: PlatformTrackRef, plays: Int)] {
-        guard PlatformAccountStore.storedQishuiCookie != nil else {
+        guard PlatformAccountStore.storedQishuiCookie != nil,
+              let accountID = PlatformAccountStore
+                  .activeQishuiAccountID else {
             throw ClientError.playlistSyncUnavailable
         }
         // Real table is the non-pc /luna/me/recently-played
@@ -3668,7 +3738,9 @@ enum SodaMusicClient {
             throw ClientError.playlistSyncUnavailable
         }
         let rows = parseRecentPlayCounts(data)
-        guard !rows.isEmpty else {
+        guard !rows.isEmpty,
+              PlatformAccountStore.activeQishuiAccountID == accountID
+        else {
             await logFailure(
                 "汽水听歌同步不可用：最近播放未返回带次数的行（status_code \(statusCode(data).map(String.init) ?? "无")），报告显示本机统计")
             throw ClientError.playlistSyncUnavailable
@@ -3683,7 +3755,9 @@ enum SodaMusicClient {
     /// they belong to this week and are left to 所有时间.
     static func recentPlays(week: Bool) async throws
         -> [(ref: PlatformTrackRef, plays: Int?)] {
-        guard PlatformAccountStore.storedQishuiCookie != nil else {
+        guard PlatformAccountStore.storedQishuiCookie != nil,
+              let accountID = PlatformAccountStore
+                  .activeQishuiAccountID else {
             throw ClientError.playlistSyncUnavailable
         }
         var components = URLComponents(
@@ -3697,7 +3771,9 @@ enum SodaMusicClient {
         }
         let data = try await fetchPreferringWeb(url)
         let rows = parseRecentPlays(data)
-        guard !rows.isEmpty else {
+        guard !rows.isEmpty,
+              PlatformAccountStore.activeQishuiAccountID == accountID
+        else {
             throw ClientError.playlistSyncUnavailable
         }
         guard week else { return rows.map { ($0.ref, $0.plays) } }
@@ -3709,7 +3785,9 @@ enum SodaMusicClient {
     /// Latest plays first, keeping played-at when present.
     static func latestPlays() async throws
         -> [(ref: PlatformTrackRef, plays: Int?, playedAt: Date?)] {
-        guard PlatformAccountStore.storedQishuiCookie != nil else {
+        guard PlatformAccountStore.storedQishuiCookie != nil,
+              let accountID = PlatformAccountStore
+                  .activeQishuiAccountID else {
             throw ClientError.playlistSyncUnavailable
         }
         var components = URLComponents(
@@ -3723,7 +3801,9 @@ enum SodaMusicClient {
         }
         let data = try await fetchPreferringWeb(url)
         let rows = parseRecentPlays(data)
-        guard !rows.isEmpty else {
+        guard !rows.isEmpty,
+              PlatformAccountStore.activeQishuiAccountID == accountID
+        else {
             throw ClientError.playlistSyncUnavailable
         }
         return rows.enumerated().sorted { a, b in
@@ -3833,26 +3913,33 @@ enum SodaMusicClient {
     ///    2026-12-25), so a 200 here is logged as sent,
     ///    never as counted — whether Soda credits the play
     ///    is only visible in the Soda app.
-    private nonisolated(unsafe) static var lastSodaReport: (trackID: String,
-                                        at: Date)?
+    private nonisolated(unsafe) static var lastSodaReport:
+        (trackID: String, accountID: String?, at: Date)?
     private static let sodaReportLock = NSLock()
 
-    static func reportPlayStart(ref: PlatformTrackRef) async {
+    static func reportPlayStart(
+        ref: PlatformTrackRef,
+        expectedAccountID: String? = nil
+    ) async {
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
         // Three channels in parallel: the recently-played flush
         // does a write plus a readback (and may chew through a
         // backed-up outbox), and running it first delayed the
         // audio_play applog past short plays — the finish events
         // could land before the start event.
         async let recent: Void = enqueueSodaReport(
-            trackID: ref.trackID, seconds: 0)
+            trackID: ref.trackID, seconds: 0,
+            expectedAccountID: accountID)
         async let applog: Void = sendSodaApplog(
             events: [applogEvent("audio_play",
                                  trackID: ref.trackID,
                                  params: [:])],
             isPlaying: true,
-            label: "开播", trackID: ref.trackID, seconds: 0)
+            label: "开播", trackID: ref.trackID, seconds: 0,
+            expectedAccountID: accountID)
         async let action: Void = reportSodaPlayAction(
-            trackID: ref.trackID)
+            trackID: ref.trackID, expectedAccountID: accountID)
         _ = await (recent, applog, action)
     }
 
@@ -3867,16 +3954,22 @@ enum SodaMusicClient {
         /// `sodaReportMaxAttempts` it is dropped with one
         /// final warning instead of spamming forever.
         var attempts: Int = 0
+        /// Account that earned this play. Nil only in
+        /// outboxes written before account stamping; those
+        /// are stamped with the then-active account on
+        /// first flush (one-time legacy migration).
+        var accountID: String? = nil
 
         private enum CodingKeys: String, CodingKey {
-            case id, trackID, seconds, attempts
+            case id, trackID, seconds, attempts, accountID
         }
         init(id: UUID = UUID(), trackID: String, seconds: Int,
-             attempts: Int = 0) {
+             attempts: Int = 0, accountID: String? = nil) {
             self.id = id
             self.trackID = trackID
             self.seconds = seconds
             self.attempts = attempts
+            self.accountID = accountID
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3884,16 +3977,21 @@ enum SodaMusicClient {
             trackID = try c.decode(String.self, forKey: .trackID)
             seconds = (try? c.decode(Int.self, forKey: .seconds)) ?? 0
             attempts = (try? c.decode(Int.self, forKey: .attempts)) ?? 0
+            accountID = try? c.decode(String.self, forKey: .accountID)
         }
     }
     static let sodaReportMaxAttempts = 3
     private static let sodaOutboxKey = "sodaPlayReportOutbox.v1"
     private static let sodaOutboxLock = NSLock()
 
-    static func reportPlayFinish(ref: PlatformTrackRef,
-                                 seconds: Int,
-                                 completed: Bool = false) async {
+    static func reportPlayFinish(
+        ref: PlatformTrackRef, seconds: Int,
+        completed: Bool = false,
+        expectedAccountID: String? = nil
+    ) async {
         guard seconds >= 5, !ref.trackID.isEmpty else { return }
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
         // Duration applog fires on every finish, start
         // write or not — it is the only channel carrying
         // listened seconds. A skip is not a finish: it
@@ -3931,7 +4029,8 @@ enum SodaMusicClient {
         }
         await sendSodaApplog(events: events,
                              isPlaying: false, label: "时长",
-                             trackID: ref.trackID, seconds: seconds)
+                             trackID: ref.trackID, seconds: seconds,
+                             expectedAccountID: accountID)
         // Recently-played: start already wrote this play; a
         // finish write would just re-head the same row.
         // Only backfill when the start write never happened
@@ -3940,12 +4039,14 @@ enum SodaMusicClient {
         let last = lastSodaReport
         sodaReportLock.unlock()
         if let last, last.trackID == ref.trackID,
+           last.accountID == accountID,
            Date().timeIntervalSince(last.at) < 3600 {
             await flushSodaReportOutbox()
             return
         }
         await enqueueSodaReport(trackID: ref.trackID,
-                                seconds: seconds)
+                                seconds: seconds,
+                                expectedAccountID: accountID)
     }
 
     // MARK: Applog (listening duration)
@@ -4039,10 +4140,15 @@ enum SodaMusicClient {
 
     /// Account user_id for applog identity, from pc/me,
     /// cached per signed-in account.
-    private static func sodaUserID() async -> String {
-        guard let cookie = PlatformAccountStore.storedQishuiCookie
+    private static func sodaUserID(
+        expectedAccountID: String? = nil
+    ) async -> String {
+        let account = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
+        guard let account,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: account) != nil
         else { return "" }
-        let account = PlatformAccountStore.qishuiAccountID(cookie)
         sodaReportLock.lock()
         let cached = cachedSodaUserID
         sodaReportLock.unlock()
@@ -4053,7 +4159,8 @@ enum SodaMusicClient {
             string: "https://api.qishui.com/luna/pc/me")!
         components.queryItems = baseQueryItems()
         guard let url = components.url,
-              let data = try? await fetch(url),
+              let data = try? await fetch(
+                  url, expectedAccountID: account),
               let userID = parseUserID(data), !userID.isEmpty
         else { return "" }
         sodaReportLock.lock()
@@ -4076,11 +4183,17 @@ enum SodaMusicClient {
 
     private static func sendSodaApplog(
         events: [[String: Any]], isPlaying: Bool, label: String,
-        trackID: String, seconds: Int
+        trackID: String, seconds: Int,
+        expectedAccountID: String? = nil
     ) async {
-        guard PlatformAccountStore.storedQishuiCookie != nil
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
+        guard let accountID,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: accountID) != nil
         else { return }
-        let userID = await sodaUserID()
+        let userID = await sodaUserID(
+            expectedAccountID: accountID)
         if userID.isEmpty {
             // Without user_id the envelope cannot be
             // credited to the account; still send (device
@@ -4106,8 +4219,8 @@ enum SodaMusicClient {
             .map { String(format: "%02X", $0) }.joined()
         request.setValue(stub, forHTTPHeaderField: "X-SS-STUB")
         do {
-            let (_, response) = try await URLSession.shared
-                .data(for: request)
+            let (_, response) = try await PlatformAccountStore
+                .cookieFreeSession().data(for: request)
             let http = (response as? HTTPURLResponse)?.statusCode
             if let http, (200..<300).contains(http) {
                 await logInfo(
@@ -4128,14 +4241,19 @@ enum SodaMusicClient {
     }
 
     private static func reportSodaPlayAction(
-        trackID: String
+        trackID: String, expectedAccountID: String? = nil
     ) async {
-        guard PlatformAccountStore.storedQishuiCookie != nil,
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
+        guard let accountID,
+              PlatformAccountStore.qishuiCookie(
+                  accountID: accountID) != nil,
               !trackID.isEmpty else { return }
         do {
             let data = try await post(
                 path: "pc/action",
-                body: playActionBody(trackID: trackID))
+                body: playActionBody(trackID: trackID),
+                expectedAccountID: accountID)
             if let code = statusCode(data), code != 0 {
                 await logFailure(
                     "汽水播放计数上报被拒 pc/action "
@@ -4157,10 +4275,15 @@ enum SodaMusicClient {
     }
 
     private static func enqueueSodaReport(
-        trackID: String, seconds: Int
+        trackID: String, seconds: Int,
+        expectedAccountID: String? = nil
     ) async {
         guard !trackID.isEmpty else { return }
-        guard let cookie = PlatformAccountStore.storedQishuiCookie
+        let accountID = expectedAccountID
+            ?? PlatformAccountStore.activeQishuiAccountID
+        guard let accountID,
+              let cookie = PlatformAccountStore.qishuiCookie(
+                  accountID: accountID)
         else {
             await logFailure("汽水最近播放上报跳过：未登录 track=\(trackID)")
             return
@@ -4172,10 +4295,14 @@ enum SodaMusicClient {
                 + "接口必回1000016，请扫码登录重登")
         }
         let entry = SodaReportEntry(trackID: trackID,
-                                    seconds: seconds)
+                                    seconds: seconds,
+                                    accountID: accountID)
         sodaOutboxLock.lock()
         var entries = loadSodaOutbox()
-            .filter { $0.trackID != trackID }
+            .filter {
+                !($0.trackID == trackID
+                    && $0.accountID == accountID)
+            }
         entries.append(entry)
         if entries.count > 500 {
             entries.removeFirst(entries.count - 500)
@@ -4188,7 +4315,7 @@ enum SodaMusicClient {
         // write was rejected or dropped after retries.
         if await flushSodaReportOutbox().contains(entry.id) {
             sodaReportLock.lock()
-            lastSodaReport = (trackID, Date())
+            lastSodaReport = (trackID, accountID, Date())
             sodaReportLock.unlock()
         }
     }
@@ -4219,15 +4346,35 @@ enum SodaMusicClient {
 
     @discardableResult
     static func flushSodaReportOutbox() async -> Set<UUID> {
-        guard PlatformAccountStore.storedQishuiCookie != nil
-        else { return [] }
         sodaOutboxLock.lock()
         if sodaFlushing {
             sodaOutboxLock.unlock()
             return []
         }
         sodaFlushing = true
-        let entries = loadSodaOutbox()
+        var entries = loadSodaOutbox()
+        // Legacy entries carry no account: stamp them with
+        // the active account once (they were queued under
+        // it in the overwhelmingly common case) so every
+        // entry from here on is account-scoped. Entries
+        // whose account slot was deleted are dropped —
+        // never reported as the current account.
+        var stamped = false
+        for index in entries.indices
+        where entries[index].accountID == nil {
+            entries[index].accountID =
+                PlatformAccountStore.activeQishuiAccountID
+            stamped = true
+        }
+        let before = entries.count
+        entries.removeAll {
+            guard let accountID = $0.accountID else { return true }
+            return PlatformAccountStore.qishuiCookie(
+                accountID: accountID) == nil
+        }
+        if stamped || entries.count != before {
+            saveSodaOutbox(entries)
+        }
         sodaOutboxLock.unlock()
         defer {
             sodaOutboxLock.lock()
@@ -4238,11 +4385,15 @@ enum SodaMusicClient {
         var done = Set<UUID>()
         var bumped: [UUID: Int] = [:]
         for entry in entries {
+            guard let entryAccountID = entry.accountID else {
+                continue
+            }
             do {
                 let data = try await post(
                     path: "me/recently-played",
                     body: recentlyPlayedBody(trackID: entry.trackID,
-                                             seconds: entry.seconds))
+                                             seconds: entry.seconds),
+                    expectedAccountID: entryAccountID)
                 let code = statusCode(data)
                 guard code == nil || code == 0 else {
                     bumped[entry.id] = entry.attempts + 1
@@ -4258,7 +4409,8 @@ enum SodaMusicClient {
                 // back natively with the same PC identity
                 // (the web bridge can answer from a stale
                 // page session).
-                let rows = await recentPlayedTrackIDsNative()
+                let rows = await recentPlayedTrackIDsNative(
+                    expectedAccountID: entryAccountID)
                 guard rows.contains(entry.trackID) else {
                     let attempts = entry.attempts + 1
                     bumped[entry.id] = attempts
@@ -4311,8 +4463,9 @@ enum SodaMusicClient {
 
     /// Native readback of recently-played track ids with the
     /// PC client identity (report verification only).
-    private static func recentPlayedTrackIDsNative() async
-        -> [String] {
+    private static func recentPlayedTrackIDsNative(
+        expectedAccountID: String? = nil
+    ) async -> [String] {
         var components = URLComponents(
             string: "https://api.qishui.com/luna/me/recently-played")!
         components.queryItems = pcClientQueryItems() + [
@@ -4324,14 +4477,18 @@ enum SodaMusicClient {
         request.setValue(
             "LunaPC/\(pcClientVersion)(452316191)",
             forHTTPHeaderField: "User-Agent")
-        guard let data = try? await fetch(request) else {
+        guard let data = try? await fetch(
+            request, expectedAccountID: expectedAccountID)
+        else {
             return []
         }
         return parseRecentPlays(data).map { $0.ref.trackID }
     }
 
-    private static func post(path: String,
-                             body: [String: Any]) async throws -> Data {
+    private static func post(
+        path: String, body: [String: Any],
+        expectedAccountID: String? = nil
+    ) async throws -> Data {
         var components = URLComponents(
             string: "https://api.qishui.com/luna/\(path)")!
         // Beta32: PC client identity, not the empty-device
@@ -4348,7 +4505,8 @@ enum SodaMusicClient {
         request.setValue(
             "LunaPC/\(pcClientVersion)(452316191)",
             forHTTPHeaderField: "User-Agent")
-        return try await fetch(request)
+        return try await fetch(
+            request, expectedAccountID: expectedAccountID)
     }
 
     private static func baseQueryItems() -> [URLQueryItem] {
@@ -4409,6 +4567,8 @@ enum SodaMusicClient {
     /// Cookie-free GET for the h5 playback paths: same web
     /// shape, but the stored session never rides along.
     private static func fetchAnonymous(_ url: URL) async throws -> Data {
+        guard PlatformAccountStore.isTrustedSodaURL(url)
+        else { throw ClientError.badResponse }
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         request.setValue("https://qishui.douyin.com/",
@@ -4425,9 +4585,13 @@ enum SodaMusicClient {
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         let (data, response) = try await URLSession(
-            configuration: config).data(for: request)
+            configuration: config,
+            delegate: nil, delegateQueue: nil).data(for: request)
         if let http = response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
+           !(200..<300).contains(http.statusCode)
+               || !(http.url.map(
+                    PlatformAccountStore.isTrustedSodaURL)
+                    ?? false) {
             throw ClientError.badResponse
         }
         if data.isEmpty { throw ClientError.emptyResponse }
@@ -4455,32 +4619,44 @@ enum SodaMusicClient {
     /// Rotates the stored session against the Luna web client
     /// and merges any refreshed cookies back into the Keychain.
     static func refreshSession() async {
-        guard let cookie = PlatformAccountStore.storedQishuiCookie
+        guard let accountID = PlatformAccountStore
+                .activeQishuiAccountID,
+              let cookie = PlatformAccountStore.qishuiCookie(
+                  accountID: accountID),
+              let header = PlatformAccountStore
+                  .sodaSessionCookieHeader(cookie)
         else { return }
         var request = URLRequest(
             url: URL(string: "https://www.qishui.com/")!)
         request.timeoutInterval = 10
-        request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        if request.value(forHTTPHeaderField: "User-Agent") == nil {
-            request.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    + "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    + "Chrome/120.0 Safari/537.36",
-                forHTTPHeaderField: "User-Agent")
-        }
-        guard let (_, response) = try? await URLSession.shared
-                .data(for: request),
+        // Filtered session only: luna_* car credential
+        // fields (guard private key included) never leave
+        // the device, and the cookie-free session cannot
+        // plant or leak jar cookies.
+        request.setValue(header, forHTTPHeaderField: "Cookie")
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                + "AppleWebKit/537.36 (KHTML, like Gecko) "
+                + "Chrome/120.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent")
+        guard let (_, response) = try? await PlatformAccountStore
+                .cookieFreeSession().data(for: request),
               let http = response as? HTTPURLResponse,
-              let url = http.url else { return }
+              let url = http.url,
+              PlatformAccountStore.isTrustedSodaURL(url)
+        else { return }
         let fields = QQQRLoginClient.setCookieFields(
             from: http.allHeaderFields, url: url)
         var refreshed: [String: String] = [:]
-        for field in fields where !field.value.isEmpty {
+        for field in fields
+        where !field.value.isEmpty
+            && !field.name.hasPrefix("luna_") {
             refreshed[field.name] = field.value
         }
         if !refreshed.isEmpty {
             PlatformAccountStore.updateQishuiCookie(
-                refreshed: refreshed)
+                refreshed: refreshed,
+                expectedAccountID: accountID)
             await logInfo(
                 "汽水登录态已刷新 cookie 名：\(refreshed.keys.sorted().joined(separator: ","))")
         }
@@ -4522,13 +4698,30 @@ enum SodaMusicClient {
 
     // MARK: - Transport
 
-    private static func fetch(_ url: URL) async throws -> Data {
-        try await fetch(URLRequest(url: url))
+    private static func fetch(
+        _ url: URL, expectedAccountID: String? = nil
+    ) async throws -> Data {
+        try await fetch(URLRequest(url: url),
+                        expectedAccountID: expectedAccountID)
     }
 
-    private static func fetch(_ request: URLRequest,
-                              logsFailure: Bool = true) async throws -> Data {
+    /// Cookie-free session: the shared jar could attach a
+    /// stale web-login session to any host and plant
+    /// cookies from any response.
+    private static let transportSession =
+        PlatformAccountStore.cookieFreeSession()
+
+    private static func fetch(
+        _ request: URLRequest, logsFailure: Bool = true,
+        expectedAccountID: String? = nil
+    ) async throws -> Data {
         var request = request
+        // Session cookie only ever goes to https on a
+        // Soda/Douyin host — payload-supplied URLs
+        // (url_player_info) included.
+        guard let url = request.url,
+              PlatformAccountStore.isTrustedSodaURL(url)
+        else { throw ClientError.badResponse }
         request.timeoutInterval = 10 // Beta9: fail faster on a hung platform request
         request.setValue("https://qishui.douyin.com/",
                          forHTTPHeaderField: "Referer")
@@ -4539,24 +4732,33 @@ enum SodaMusicClient {
                     + "Chrome/120.0 Safari/537.36",
                 forHTTPHeaderField: "User-Agent")
         }
-        if let cookie = PlatformAccountStore.storedQishuiCookie {
-            // luna_* fields are the car ticket credential, not
-            // cookies — never send them as a Cookie header.
-            let session = PlatformAccountStore.cookieFields(cookie)
-                .filter { !$0.key.hasPrefix("luna_") }
-            if !session.isEmpty {
-                request.setValue(
-                    session.keys.sorted()
-                        .map { "\($0)=\(session[$0] ?? "")" }
-                        .joined(separator: "; "),
-                    forHTTPHeaderField: "Cookie")
-            }
+        request.httpShouldHandleCookies = false
+        let cookie = expectedAccountID.flatMap {
+            PlatformAccountStore.qishuiCookie(accountID: $0)
+        } ?? (expectedAccountID == nil
+            ? PlatformAccountStore.storedQishuiCookie : nil)
+        if expectedAccountID != nil, cookie == nil {
+            // The account this request speaks for is gone;
+            // never fall back to the active one.
+            throw ClientError.badResponse
+        }
+        if let cookie,
+           let header = PlatformAccountStore
+               .sodaSessionCookieHeader(cookie) {
+            request.setValue(header, forHTTPHeaderField: "Cookie")
+        } else {
+            // Signed out, or a luna_*-only slot with no web
+            // session fields: send no Cookie header at all.
+            request.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         do {
-            let (data, response) = try await URLSession.shared.data(
-                for: request)
+            let (data, response) = try await transportSession
+                .data(for: request)
             if let http = response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode) {
+               !(200..<300).contains(http.statusCode)
+                   || !(http.url.map(
+                        PlatformAccountStore.isTrustedSodaURL)
+                        ?? false) {
                 throw ClientError.badResponse
             }
             if data.isEmpty { throw ClientError.emptyResponse }
@@ -5100,13 +5302,44 @@ enum SodaMusicClient {
         return best?.stream
     }
 
+    /// Decrypted-file cache directory for one account
+    /// (nil = anonymous). The account id itself never lands
+    /// in a path — only its hash — and one account's files
+    /// are never even candidates for another account: a VIP
+    /// full track decrypted under account A must not be
+    /// replayable after switching to non-VIP account B,
+    /// and B's preview must not poison A's cache either.
+    static func decryptedCacheDirectory(
+        accountID: String?
+    ) -> URL {
+        let scope = accountID.map { "qishui:\($0)" } ?? "anonymous"
+        let digest = SHA256.hash(data: Data(scope.utf8))
+        let stamp = digest.map { String(format: "%02x", $0) }
+            .joined().prefix(16)
+        return FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PinelySodaDecrypted",
+                                    isDirectory: true)
+            .appendingPathComponent(String(stamp),
+                                    isDirectory: true)
+    }
+
+    /// Drops one account's decrypted files (account deleted
+    /// or signed out). Other accounts' directories and the
+    /// anonymous bucket stay untouched.
+    static func purgeDecryptedCache(accountID: String) {
+        try? FileManager.default.removeItem(
+            at: decryptedCacheDirectory(accountID: accountID))
+    }
+
     /// Turns a resolved stream into something AVPlayer can
     /// play: plain streams pass through; CENC streams are
     /// downloaded, decrypted with their PlayAuth, and cached
-    /// as a local .m4a (reused while the signed URL matches).
+    /// as a local .m4a under `accountID`'s directory (reused
+    /// while the signed URL matches, for that account only).
     static func materialize(
         _ stream: PlayableStream, trackID: String,
-        userAgent: String?
+        userAgent: String?, accountID: String?
     ) async throws -> URL {
         guard let playAuth = stream.playAuth else {
             return stream.url
@@ -5122,17 +5355,29 @@ enum SodaMusicClient {
                 + " 长度\(playAuth.count)")
             throw SodaAudioDecryptor.DecryptError.badPlayAuth
         }
+        let scope = accountID.map { "qishui:\($0)" } ?? "anonymous"
         let digest = SHA256.hash(
-            data: Data((stream.url.absoluteString + playAuth)
-                .utf8))
+            data: Data((scope + "|" + stream.url.absoluteString
+                        + playAuth).utf8))
         let stamp = digest.map { String(format: "%02x", $0) }
             .joined().prefix(16)
-        let directory = FileManager.default.urls(
-            for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("PinelySodaDecrypted",
-                                    isDirectory: true)
+        let directory = decryptedCacheDirectory(
+            accountID: accountID)
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
+        // Pre-isolation builds cached decrypted files flat in
+        // the parent directory with no account attached; any
+        // of them could be a VIP full track, so they are
+        // deleted rather than adopted into a scope.
+        let parent = directory.deletingLastPathComponent()
+        if let legacy = try? FileManager.default
+            .contentsOfDirectory(
+                at: parent, includingPropertiesForKeys: nil) {
+            for file in legacy
+            where file.pathExtension.lowercased() == "m4a" {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         let file = directory.appendingPathComponent(
             "\(trackID)-\(stamp).m4a")
         if let attributes = try? FileManager.default
@@ -5150,8 +5395,11 @@ enum SodaMusicClient {
                 + "10_15_7) AppleWebKit/537.36 (KHTML, like "
                 + "Gecko) Chrome/120.0 Safari/537.36",
             forHTTPHeaderField: "User-Agent")
-        let (encrypted, response) = try await URLSession.shared
-            .data(for: request)
+        guard stream.url.scheme == "https" else {
+            throw ClientError.badResponse
+        }
+        let (encrypted, response) = try await PlatformAccountStore
+            .cookieFreeSession().data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw ClientError.badResponse

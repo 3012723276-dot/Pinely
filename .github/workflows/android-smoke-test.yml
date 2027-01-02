@@ -1,22 +1,44 @@
 name: Android Smoke Test
 
-# 在 GitHub runner 的安卓模拟器上装 APK、启动、截图，验证能不能打开。
+# 在 GitHub runner 的安卓模拟器上装正式版 APK、启动、截图，验证能不能打开。
+# The formal APK lives on the shared v<version> release page (same page
+# as the iOS IPA/TIPA) as Pinely-Android-<version>.apk. Internal Beta
+# builds are workflow artifacts, not releases, so they cannot be
+# smoke-tested from here.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Android release version to test, e.g. 0.1.0 (without android-v prefix)"
+        description: "Formal version on the shared release page, e.g. 0.2.0 (no leading v; type it explicitly, there is no default)"
         required: true
-        default: "0.1.0"
 
 permissions:
   contents: read
 
+concurrency:
+  group: pinely-android-smoke-${{ inputs.version }}
+  cancel-in-progress: false
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::version must be a formal x.y.z version without a leading v, got: $INPUT_VERSION"
+            exit 1
+          fi
+          {
+            echo "VERSION=$INPUT_VERSION"
+            echo "APK_NAME=Pinely-Android-$INPUT_VERSION.apk"
+          } >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -24,14 +46,16 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
-      - name: Download APK from release
+      - name: Download APK from the shared v<version> release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "android-v${{ inputs.version }}" \
-            --repo "${{ github.repository }}" \
-            --pattern "app-debug.apk" \
+          set -euo pipefail
+          gh release download "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$APK_NAME" \
             --dir /tmp/apk
+          test -s "/tmp/apk/$APK_NAME"
           ls -lh /tmp/apk/
 
       - name: Run emulator and smoke test
@@ -42,8 +66,8 @@ jobs:
           arch: x86_64
           profile: pixel_6
           script: |
-            adb install /tmp/apk/app-debug.apk
-            adb shell am start -n dev.yuxinqiao.kumone/.MainActivity
+            adb install /tmp/apk/Pinely-Android-*.apk
+            adb shell am start -n sb.moe.pinely/dev.yuxinqiao.kumone.MainActivity
             sleep 25
             adb shell screencap -p /sdcard/screen.png
             adb pull /sdcard/screen.png /tmp/screen.png
@@ -56,3 +80,4 @@ jobs:
         with:
           name: android-smoke-screenshot
           path: /tmp/screen.png
+          if-no-files-found: ignore

@@ -53,7 +53,8 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
         )
         guard let text = String(data: body, encoding: .utf8),
               let range = text.range(of: #"http[^\s$"]+"#, options: .regularExpression),
-              let url = URL(string: String(text[range]))
+              let url = URL(string: String(text[range])),
+              !UnblockService.isLikelyTrialURL(url)
         else { throw AudioSourceProviderError.invalidURL }
 
         return ResolvedAudioSource(id: id, displayName: displayName, url: url)

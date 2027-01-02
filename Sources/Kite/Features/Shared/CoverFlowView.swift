@@ -114,10 +114,15 @@ struct CoverFlowView: View {
             // the switcher above / chrome below in landscape.
             let coverSize = min(230, max(120, (geo.size.height - 56) / 1.34))
             let stride = CoverFlowMath.stride(coverSize: coverSize)
+            // Items can shrink under a scrolled position (deletes,
+            // platform sync): clamp for display so the wall never
+            // renders blank past the new end.
+            let clampedPosition = min(
+                max(position, 0), Double(max(items.count - 1, 0)))
             ZStack {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     let distance = CoverFlowMath.distance(
-                        index: index, centredPosition: position)
+                        index: index, centredPosition: clampedPosition)
                     if abs(distance) <= 4.5 {
                         cover(item, index: index, size: coverSize, distance: distance)
                             .offset(x: CGFloat(distance * stride))
@@ -131,6 +136,15 @@ struct CoverFlowView: View {
             .gesture(dragGesture(coverSize: coverSize))
             .accessibilityElement(children: .contain)
             .accessibilityLabel("封面流")
+        }
+        .onChange(of: items.count) { count in
+            let clamped = min(max(position, 0),
+                              Double(max(count - 1, 0)))
+            if clamped != position {
+                position = clamped
+                dragStartPosition = nil
+                lastHapticIndex = Int(clamped.rounded())
+            }
         }
     }
 
@@ -271,14 +285,30 @@ struct CoverFlowView: View {
     }
 }
 
-/// Playlist covers: 网易云 + QQ音乐 + 汽水音乐 created/subscribed
-/// and liked lists. Platform rows load async; not logged in / sync
-/// failure shows nothing for that platform.
+/// Playlist covers: 本地创建歌单 pinned first (mirroring the
+/// portrait「创建的歌单」section and 我的歌单), then 网易云 +
+/// QQ音乐 + 汽水音乐 created/subscribed and liked lists.
+/// Platform rows load async; not logged in / sync failure shows
+/// nothing for that platform.
 struct PlaylistCoverFlowPage: View {
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localPlaylists =
+        LocalAggregatePlaylistStore.shared
     @State private var platformItems: [CoverFlowItem] = []
 
     var items: [CoverFlowItem] {
+        let localItems = localPlaylists.playlists.map { playlist in
+            CoverFlowItem(
+                id: "local:\(playlist.id.uuidString)",
+                platformID: String(localized: "本地歌单"),
+                title: playlist.name,
+                subtitle: String(localized: "\(playlist.entries.count) 首"),
+                coverURL: playlist.entries.first?.track.album.picUrl?
+                    .resizedImageURL(512),
+                coverData: playlist.coverData,
+                destination: .localPlaylist(playlist.id)
+            )
+        }
         var seen = Set<Int>()
         var playlists: [PlaylistSummary] = []
         let ordered = [account.likedSongsPlaylist].compactMap { $0 }
@@ -286,7 +316,7 @@ struct PlaylistCoverFlowPage: View {
         for playlist in ordered where seen.insert(playlist.id).inserted {
             playlists.append(playlist)
         }
-        return playlists.map { playlist in
+        return localItems + playlists.map { playlist in
             CoverFlowItem(
                 id: "netease:\(playlist.id)",
                 platformID: "netease",

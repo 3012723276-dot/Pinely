@@ -7,6 +7,88 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.2.0 - 2027-01-02
+
+### iOS
+
+### **Added**
+
+·Added many unknown bugs.
+·Added batch add to local playlists only.
+·Added playlist subpages when adding songs to a local playlist, returning to the previous scroll position.
+
+### **Fixed**
+
+·Fixed local playlists missing from Library landscape Cover Flow.
+·Fixed NetEase liked music missing from My Playlists.
+·Fixed silent playback after switching to the next track or in the background.
+·Fixed playback stopping after the queue finished; sequential and shuffle playback now restart automatically.
+·Fixed Qishui Music QR login failing with error 2046 by loading the official verification component.
+
+### **Improved**
+
+·Improved the default audio-source order to match Android, with Xinghai above Dialen.
+
+### Android 0.1.0
+
+### **Added**
+
+·Added the first Android formal release.
+·Added in-app updates that preserve data.
+·Added adjustable bottom-bar lift from 0dp to 15dp, defaulting to 8dp.
+
+### **Fixed**
+
+·Fixed truncated account names on the My page.
+·Fixed playback stopping after the queue finished; sequential and shuffle playback now restart automatically.
+
+### **Improved**
+
+·Improved adding songs from playlists with subpages and restored scroll position.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### iOS版
+
+### **新增**
+
+·新增许多未知Bug。
+·新增批量添加歌曲到本地歌单，只能添加到本地歌单。
+·新增本地歌单添加歌曲时进入对应歌单子页，返回后停在原滚动位置。
+
+### **修复**
+
+·修复资料库横屏封面流没有本地创建的歌单。
+·修复我的歌单没有网易云我喜欢的音乐。
+·修复切到下一首和后台播放时有时没有声音。
+·修复播放列表播完后暂停的问题，顺序和随机播放都会自动重新播放。
+·修复汽水音乐扫码登录报2046错误，接入官方验证组件完成验证后继续登录。
+
+### **改进**
+
+·改进查看音源默认顺序，与安卓版一致，星海音乐源排在Dialen音源上方。
+
+### 安卓版 0.1.0
+
+### **新增**
+
+·新增安卓第一个正式版。
+·新增应用内更新，覆盖安装保留数据。
+·新增底栏上移距离调节，范围0dp到15dp，默认8dp。
+
+### **修复**
+
+·修复我的页面账号名字显示不全。
+·修复播放列表播完后暂停的问题，顺序和随机播放都会自动重新播放。
+
+### **改进**
+
+·改进本地歌单添加歌曲，点击歌单进入对应子页，返回后停在原滚动位置。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ## iOS 0.1.9 - 2026-12-29
 
 ### **Added**

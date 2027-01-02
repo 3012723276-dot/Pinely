@@ -14,9 +14,9 @@
 
 **网易云音乐、QQ音乐、汽水音乐，一个软件听完。**
 
-Pinely 是为 iPhone 和 iPad 写的原生 SwiftUI 音乐客户端。三个平台的账号可以同时登录，歌单、我喜欢的音乐、搜索、漫游和听歌报告都收在一起——不用再为了听一首歌，在三个软件之间来回跳。
+Pinely 是为 iPhone、iPad 和安卓手机写的音乐客户端，iOS 版原生 SwiftUI，安卓版与 iOS 版功能对齐。三个平台的账号可以同时登录，歌单、我喜欢的音乐、搜索、漫游和听歌报告都收在一起——不用再为了听一首歌，在三个软件之间来回跳。
 
-[![Platform](https://img.shields.io/badge/platform-iOS%2016%2B-blue?logo=apple)](#安装)
+[![Platform](https://img.shields.io/badge/platform-iOS%2016%2B%20%7C%20Android-blue)](#安装)
 [![Swift](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](Package.swift)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-orange)](LICENSE)
 
@@ -91,7 +91,7 @@ Pinely 原名 Kite。
 
 ## 安装
 
-Pinely 是非官方客户端，不上架 App Store，也没有 TestFlight。iOS 版以**未签名 IPA** 形式发布（iOS 16+），用自己的 Apple ID 通过侧载工具签名安装：
+iOS 版以**未签名 IPA** 形式发布（iOS 16+），用自己的 Apple ID 通过侧载工具签名安装：
 
 - [AltStore](https://altstore.io) / [SideStore](https://sidestore.io)
 - [Sideloadly](https://sideloadly.io)
@@ -99,7 +99,9 @@ Pinely 是非官方客户端，不上架 App Store，也没有 TestFlight。iOS 
 
 更新时下载新 IPA 用同一工具重装即可，登录态、歌单和统计都会保留。
 
-当前处于测试版快速迭代阶段，功能以真机反馈为准逐轮修复，欢迎提 Issue。
+安卓版以 **APK** 形式发布，在正式版发布页下载安装即可；之后可在应用内更新，覆盖安装保留登录态、歌单和设置。
+
+功能以真机反馈为准逐轮修复，欢迎提 Issue。
 
 ## 从源码构建
 

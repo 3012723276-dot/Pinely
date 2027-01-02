@@ -19,6 +19,12 @@ targets:
       - KiteIOS
       - path: ../Sources/Kite/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # React 17 UMD for the official 汽水 2046 verify
+      # component (it externalises React); folder reference
+      # so Bundle.main finds qishui/*.js.
+      - path: ../Sources/Kite/Resources/qishui
+        type: folder
+        buildPhase: resources
     configFiles:
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig

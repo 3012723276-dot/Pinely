@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -26,6 +28,16 @@ jobs:
 
       # Same invocation as release.yml, minus signing / notarization: the
       # script's own ad-hoc signature is all an unsigned build gets.
+      # iOS gate: swift build/test above are macOS-only and never
+      # compile the iOS target, so iOS-only breakage reached main.
+      - name: Build iOS app (unsigned)
+        run: |
+          xcodebuild -workspace ios/KiteIOS.xcworkspace -scheme KiteIOS \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
+
       - name: Build app (universal, unsigned)
         run: |
           ARCHES="arm64 x86_64" FETCH_MLX_METALLIB=1 \

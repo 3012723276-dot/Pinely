@@ -49,8 +49,15 @@ final class PluginManager: ObservableObject {
             ?? KitePaths.applicationSupport.appendingPathComponent("Plugins", isDirectory: true)
         self.directory = directory
         self.isDefaultDirectory = isDefaultDirectory
+        var seenIDs = Set<String>()
         self.plugins = Self.loadIndex(
             from: directory.appendingPathComponent("index.json"))
+            .compactMap { plugin -> InstalledPlugin? in
+                guard seenIDs.insert(plugin.id).inserted else { return nil }
+                var repaired = plugin
+                repaired.fileName = "\(plugin.id).js"
+                return repaired
+            }
             .filter { FileManager.default.fileExists(
                 atPath: directory.appendingPathComponent($0.fileName).path) }
         // Beta26: seed the bundled lx sources once (default
@@ -108,37 +115,49 @@ final class PluginManager: ObservableObject {
     }
 
     private func seedBundledAudioSourcesIfNeeded() {
-        // New key for the 2026-12-27 replacement set so
-        // existing installs (seeded with the old six) seed
-        // the replacement once; manual removal afterwards
-        // does not resurrect it. Key unchanged for the
-        // 2026-12-28 Dialen-only set for the same reason.
-        let key = "settings.bundledAudioSourcesSeeded20261227"
-        if !UserDefaults.standard.bool(forKey: key) {
-            for entry in BundledAudioSources.all
-            where plugin(id: entry.id) == nil {
-                guard let script = entry.script else { continue }
+        // Dialen is governed by the 2026-12-27 key, 星海 by
+        // its own 2026-12-28 key (see git history): bumping a
+        // shared key would resurrect a source the user
+        // manually removed.
+        reconcileBundledAudioSource(
+            id: "bundled-dialen",
+            seededKey: "settings.bundledAudioSourcesSeeded20261227")
+        reconcileBundledAudioSource(
+            id: "bundled-xinghai-qs",
+            seededKey: "settings.bundledXinghaiSeeded20261228")
+    }
+
+    /// Seeds one bundled source once, then keeps it current:
+    /// if the app update ships a newer bundled script, the
+    /// installed copy is replaced (enabled state preserved)
+    /// instead of running the first-seeded script forever.
+    /// The seeded marker is written only after a verified
+    /// install, so a failed seed retries next launch instead
+    /// of being marked done. A manually removed source is
+    /// not resurrected once its marker is set.
+    private func reconcileBundledAudioSource(id: String, seededKey: String) {
+        guard let entry = BundledAudioSources.all.first(where: { $0.id == id }),
+              let script = entry.script else { return }
+        if let existing = plugin(id: id) {
+            if scriptSource(for: existing) != script
+                || existing.manifest.name != entry.name {
                 _ = try? install(script: script, idOverride: entry.id,
                                  nameOverride: entry.name)
             }
-            UserDefaults.standard.set(true, forKey: key)
+            // Present and current (or just updated): the
+            // seed has demonstrably happened.
+            if let current = plugin(id: id),
+               scriptSource(for: current) == script {
+                UserDefaults.standard.set(true, forKey: seededKey)
+            }
+            return
         }
-        // 2026-12-28: 星海音乐源 joined the bundled set after
-        // existing installs had already seeded (key above set),
-        // so it gets its own one-time seed. Targeted at this
-        // entry only: bumping the shared key would resurrect a
-        // Dialen the user had manually removed.
-        let xinghaiKey = "settings.bundledXinghaiSeeded20261228"
-        guard !UserDefaults.standard.bool(forKey: xinghaiKey)
-        else { return }
-        if let entry = BundledAudioSources.all.first(
-            where: { $0.id == "bundled-xinghai-qs" }),
-           plugin(id: entry.id) == nil,
-           let script = entry.script {
-            _ = try? install(script: script, idOverride: entry.id,
-                             nameOverride: entry.name)
-        }
-        UserDefaults.standard.set(true, forKey: xinghaiKey)
+        guard !UserDefaults.standard.bool(forKey: seededKey) else { return }
+        guard (try? install(script: script, idOverride: entry.id,
+                            nameOverride: entry.name)) != nil,
+              let installed = plugin(id: id),
+              scriptSource(for: installed) == script else { return }
+        UserDefaults.standard.set(true, forKey: seededKey)
     }
 
     /// Beta28 (user request): bundled plugin sources default
@@ -149,10 +168,9 @@ final class PluginManager: ObservableObject {
     /// also default ON once on existing installs.
     private func enableBundledAudioSourcesOnce() {
         let key = "settings.bundledAudioSourcesDefaultOn20261227"
-        if !UserDefaults.standard.bool(forKey: key) {
-            for entry in BundledAudioSources.all {
-                setEnabled(true, pluginID: entry.id)
-            }
+        if !UserDefaults.standard.bool(forKey: key),
+           plugin(id: "bundled-dialen") != nil {
+            setEnabled(true, pluginID: "bundled-dialen")
             UserDefaults.standard.set(true, forKey: key)
         }
         // 2026-12-28: 星海 defaults ON once on existing
@@ -161,8 +179,8 @@ final class PluginManager: ObservableObject {
         // toggles of 星海 stick the same way.
         let xinghaiKey =
             "settings.bundledXinghaiDefaultOn20261228"
-        guard !UserDefaults.standard.bool(forKey: xinghaiKey)
-        else { return }
+        guard !UserDefaults.standard.bool(forKey: xinghaiKey),
+              plugin(id: "bundled-xinghai-qs") != nil else { return }
         setEnabled(true, pluginID: "bundled-xinghai-qs")
         UserDefaults.standard.set(true, forKey: xinghaiKey)
     }
@@ -206,14 +224,24 @@ final class PluginManager: ObservableObject {
             throw PluginError.missingManifest
         }
         var manifest = parsed
-        if let idOverride { manifest.id = idOverride }
+        if let idOverride {
+            manifest.id = idOverride
+        } else if BundledAudioSources.isReservedID(manifest.id) {
+            // A user import claiming a bundled id would
+            // overwrite the seeded built-in and vanish from
+            // the 插件 page. Rename it to a visible import;
+            // reinstalling the same import replaces itself.
+            manifest.id = PluginManifest.sanitizedID(
+                "\(manifest.id)-imported", fallbackName: manifest.name)
+        }
         if let nameOverride { manifest.name = nameOverride }
         let fileName = "\(manifest.id).js"
+        let scriptURL = directory.appendingPathComponent(fileName)
+        let previousScriptData = try? Data(contentsOf: scriptURL)
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)
-            try Data(script.utf8).write(
-                to: directory.appendingPathComponent(fileName), options: .atomic)
+            try Data(script.utf8).write(to: scriptURL, options: .atomic)
         } catch {
             throw PluginError.unreadableScript
         }
@@ -225,12 +253,24 @@ final class PluginManager: ObservableObject {
             isEnabled: previous?.isEnabled ?? false,
             installedAt: previous?.installedAt ?? Date()
         )
+        let previousPlugins = plugins
         if let index = plugins.firstIndex(where: { $0.id == manifest.id }) {
             plugins[index] = installed
         } else {
             plugins.append(installed)
         }
-        persistIndex()
+        guard persistIndex() else {
+            // Index did not reach disk: roll back so callers
+            // (bundled seeding especially) do not record a
+            // success that vanishes next launch.
+            plugins = previousPlugins
+            if let previousScriptData {
+                try? previousScriptData.write(to: scriptURL, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: scriptURL)
+            }
+            throw PluginError.unreadableScript
+        }
         syncAudioSourceOrder()
         PluginRuntime.shared.invalidate(pluginID: manifest.id)
         RunLogStore.shared.log(
@@ -246,7 +286,10 @@ final class PluginManager: ObservableObject {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(
+                upToCount: Self.maximumScriptBytes + 1) ?? Data()
         } catch {
             throw PluginError.unreadableScript
         }
@@ -275,21 +318,26 @@ final class PluginManager: ObservableObject {
         guard let plugin = plugin(id: pluginID) else { return }
         plugins.removeAll { $0.id == pluginID }
         try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(plugin.fileName))
+            at: directory.appendingPathComponent("\(plugin.id).js"))
         persistIndex()
         syncAudioSourceOrder()
         PluginRuntime.shared.invalidate(pluginID: pluginID)
         RunLogStore.shared.log("插件已删除：\(plugin.manifest.name)", category: "plugin")
     }
 
+    /// Offsets are into `visiblePlugins` (what the 插件 page
+    /// lists), not the full registry with hidden built-ins.
     func remove(atOffsets offsets: IndexSet) {
-        let ids = offsets.map { plugins[$0].id }
+        let visible = visiblePlugins
+        let ids = offsets.compactMap {
+            visible.indices.contains($0) ? visible[$0].id : nil
+        }
         ids.forEach { remove(pluginID: $0) }
     }
 
     /// The stored script text, or nil when the file vanished.
     func scriptSource(for plugin: InstalledPlugin) -> String? {
-        let url = directory.appendingPathComponent(plugin.fileName)
+        let url = directory.appendingPathComponent("\(plugin.id).js")
         guard let data = try? Data(contentsOf: url),
               data.count <= Self.maximumScriptBytes else { return nil }
         return String(data: data, encoding: .utf8)
@@ -302,16 +350,19 @@ final class PluginManager: ObservableObject {
         return decoded
     }
 
-    private func persistIndex() {
+    @discardableResult
+    private func persistIndex() -> Bool {
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(plugins)
             try data.write(to: indexURL, options: .atomic)
+            return true
         } catch {
             RunLogStore.shared.log(
                 "插件索引保存失败：\(error.localizedDescription)",
                 level: .warning, category: "plugin")
+            return false
         }
     }
 }

@@ -14,8 +14,9 @@ import Foundation
 /// plus 1010 / 七零喵 seeded copies on launch. Later the same
 /// day 星海音乐源 (v3.2.23, declares qs) was added back as
 /// a second bundled source under a new id (`bundled-xinghai-qs`,
-/// distinct from the retired old-six `bundled-xinghai`), after
-/// Dialen in the default order.
+/// distinct from the retired old-six `bundled-xinghai`).
+/// 2027-01-02: 星海 sits before Dialen in the default
+/// 查看音源 order, matching Android.
 /// 2026-12-28 (user request): a source the author adds here is a
 /// built-in audio source, not a plugin the user installed, so it
 /// does not show on the 插件 page (nor in 平台账号 → 插件平台) —
@@ -34,10 +35,20 @@ enum BundledAudioSources {
     }
 
     /// True when `id` is a bundled source that must stay off the
-    /// 插件 page. User-imported scripts never carry a bundled id,
-    /// so an imported copy of the same script still shows.
+    /// 插件 page. Only the seeded built-in carries a bundled
+    /// id: `PluginManager.install` renames user imports that
+    /// claim a reserved id, so an imported copy still shows.
     static func isHiddenFromPluginsPage(id: String) -> Bool {
         all.contains { $0.id == id && !$0.showsInPluginsPage }
+    }
+
+    /// Ids a user import may never claim: current bundled ids
+    /// plus the whole `bundled-` prefix, so an imported script
+    /// cannot impersonate a built-in (vanishing from the
+    /// 插件 page and overwriting the seeded script) or squat
+    /// a future bundled id.
+    static func isReservedID(_ id: String) -> Bool {
+        id.hasPrefix("bundled-") || all.contains { $0.id == id }
     }
     static let all: [Entry] = [
         Entry(id: "bundled-dialen", name: "Dialen音源", base64:

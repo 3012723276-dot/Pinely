@@ -105,6 +105,21 @@ struct LocalPlaylistsView: View {
             && !coverFlowItems.isEmpty
     }
 
+    /// 网易云「我喜欢的音乐」不在 createdPlaylists 里（那里
+    /// 故意排除 specialType 5），我的歌单竖屏/横屏都要单独
+    /// 把它拼回网易云区首位，和 QQ/汽水我喜欢置顶一致。
+    /// 只认 isLikedSongsList，不用 likedSongsPlaylist 的
+    /// 「没有就拿第一个」兜底，免得把普通歌单冒充我喜欢。
+    private var neteaseLikedPlaylist: PlaylistSummary? {
+        account.userPlaylists.first(where: \.isLikedSongsList)
+    }
+
+    private var neteaseSubscribedPlaylists: [PlaylistSummary] {
+        account.subscribedPlaylists.filter {
+            $0.id != neteaseLikedPlaylist?.id
+        }
+    }
+
     private var coverFlowItems: [CoverFlowItem] {
         var items: [CoverFlowItem] = store.playlists.map { playlist in
             CoverFlowItem(
@@ -144,11 +159,16 @@ struct LocalPlaylistsView: View {
                 }
             default:
                 guard account.isLoggedIn else { continue }
-                items += account.createdPlaylists.map { playlist in
+                let neteaseCreated = [neteaseLikedPlaylist]
+                    .compactMap { $0 } + account.createdPlaylists
+                items += neteaseCreated.map { playlist in
                     CoverFlowItem(
                         id: "netease:created:\(playlist.id)",
                         platformID: "netease",
-                        title: playlist.name,
+                        title: playlist.isLikedSongsList
+                            ? AppLanguageBundle.localizedString(
+                                "我喜欢的音乐")
+                            : playlist.name,
                         subtitle: String(localized: "\(playlist.trackCount) 首")
                             + " · " + String(localized: "创建的歌单"),
                         coverURL: playlist.coverURL?.resizedImageURL(512),
@@ -157,7 +177,7 @@ struct LocalPlaylistsView: View {
                         destination: .playlist(playlist.id)
                     )
                 }
-                items += account.subscribedPlaylists.map { playlist in
+                items += neteaseSubscribedPlaylists.map { playlist in
                     CoverFlowItem(
                         id: "netease:subscribed:\(playlist.id)",
                         platformID: "netease",
@@ -374,14 +394,19 @@ struct LocalPlaylistsView: View {
     private var neteaseSection: some View {
         Section {
             if account.isLoggedIn {
-                if account.createdPlaylists.isEmpty
-                    && account.subscribedPlaylists.isEmpty {
+                if neteaseLikedPlaylist == nil
+                    && account.createdPlaylists.isEmpty
+                    && neteaseSubscribedPlaylists.isEmpty {
                     syncHint("暂无同步到的歌单，下拉刷新试试")
+                }
+                if let neteaseLikedPlaylist {
+                    neteaseRow(neteaseLikedPlaylist,
+                               kind: "创建的歌单")
                 }
                 ForEach(account.createdPlaylists) { playlist in
                     neteaseRow(playlist, kind: "创建的歌单")
                 }
-                ForEach(account.subscribedPlaylists) { playlist in
+                ForEach(neteaseSubscribedPlaylists) { playlist in
                     neteaseRow(playlist, kind: "收藏的歌单")
                 }
             } else {
@@ -546,7 +571,10 @@ struct LocalPlaylistsView: View {
                         cornerRadius: Theme.Radius.standard,
                         style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(playlist.name)
+                    Text(playlist.isLikedSongsList
+                         ? AppLanguageBundle.localizedString(
+                            "我喜欢的音乐")
+                         : playlist.name)
                         .font(.system(size: 15, weight: .medium))
                         .lineLimit(1)
                     HStack(spacing: 6) {
@@ -825,6 +853,10 @@ struct LocalPlaylistDetailView: View {
     @State private var filter = ""
     @State private var showSearch = false
     @State private var searchFocused = false
+    /// 批量添加到歌单多选：目标只能是别的本地歌单。
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
+    @State private var showBatchPicker = false
 
     private var isFiltering: Bool {
         showSearch
@@ -851,7 +883,7 @@ struct LocalPlaylistDetailView: View {
     /// Cover Flow as 我喜欢/平台歌单 (was still a list).
     private var showsTrackCoverFlow: Bool {
         settings.coverFlowEnabled && verticalSizeClass == .compact
-            && !showSearch
+            && !showSearch && !batchSelecting
     }
 
     var body: some View {
@@ -872,7 +904,7 @@ struct LocalPlaylistDetailView: View {
                 .navigationTitle(playlist.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    if !showsTrackCoverFlow {
+                    if !showsTrackCoverFlow && !batchSelecting {
                         ToolbarItem(placement: .topBarTrailing) {
                             EditButton()
                         }
@@ -887,6 +919,12 @@ struct LocalPlaylistDetailView: View {
                             } label: {
                                 Label("在歌单内查找",
                                       systemImage: "magnifyingglass")
+                            }
+                            Button {
+                                batchSelectedKeys = []
+                                batchSelecting = true
+                            } label: {
+                                Label("批量添加", systemImage: "checklist")
                             }
                             Button {
                                 showEditor = true
@@ -909,6 +947,24 @@ struct LocalPlaylistDetailView: View {
                 }
                 .sheet(isPresented: $showAddSongs) {
                     AddSongsToLocalPlaylistSheet(playlistID: playlistID)
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if batchSelecting {
+                        BatchAddSelectionBar(
+                            selectedCount: batchSelectedKeys.count,
+                            allSelected: batchAllShownSelected(playlist),
+                            onToggleSelectAll: {
+                                toggleBatchSelectAll(playlist)
+                            },
+                            onAdd: { showBatchPicker = true },
+                            onDone: endBatchSelecting)
+                    }
+                }
+                .sheet(isPresented: $showBatchPicker) {
+                    BatchAddLocalPlaylistPickerSheet(
+                        tracks: batchSelectedTracks(playlist),
+                        excludingID: playlistID,
+                        onFinished: endBatchSelecting)
                 }
                 .task(id: playlist.updatedAt) {
                     prepareExport(playlist)
@@ -982,23 +1038,35 @@ struct LocalPlaylistDetailView: View {
                         }
                         ForEach(entries) { entry in
                             Button {
-                                player.play(
-                                    tracks: entries.map(\.track),
-                                    source: .none,
-                                    startAt: entry.track,
-                                    preserveTrackSources: true)
+                                if batchSelecting {
+                                    toggleBatchSelection(entry)
+                                } else {
+                                    player.play(
+                                        tracks: entries.map(\.track),
+                                        source: .none,
+                                        startAt: entry.track,
+                                        preserveTrackSources: true)
+                                }
                             } label: {
-                                entryRow(entry)
+                                HStack(spacing: 0) {
+                                    if batchSelecting {
+                                        BatchSelectionCircle(
+                                            selected: batchSelectedKeys
+                                                .contains(entry.identityKey))
+                                            .frame(width: 36)
+                                    }
+                                    entryRow(entry)
+                                }
                             }
                             .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets(
                                 top: 2, leading: 16,
                                 bottom: 2, trailing: 16))
                             .listRowSeparator(.hidden)
-                            .moveDisabled(isFiltering)
+                            .moveDisabled(isFiltering || batchSelecting)
                         }
                         .onMove { offsets, destination in
-                            guard !isFiltering else { return }
+                            guard !isFiltering, !batchSelecting else { return }
                             store.moveEntries(in: playlistID,
                                               fromOffsets: offsets,
                                               toOffset: destination)
@@ -1021,6 +1089,44 @@ struct LocalPlaylistDetailView: View {
                     }
                 }
                 .listStyle(.plain)
+    }
+
+    private func toggleBatchSelection(_ entry: LocalPlaylistEntry) {
+        if batchSelectedKeys.contains(entry.identityKey) {
+            batchSelectedKeys.remove(entry.identityKey)
+        } else {
+            batchSelectedKeys.insert(entry.identityKey)
+        }
+    }
+
+    private func batchSelectedTracks(
+        _ playlist: LocalAggregatePlaylist) -> [Track] {
+        playlist.entries
+            .filter { batchSelectedKeys.contains($0.identityKey) }
+            .map(\.track)
+    }
+
+    private func batchAllShownSelected(
+        _ playlist: LocalAggregatePlaylist) -> Bool {
+        let shown = filteredEntries(playlist)
+        return !shown.isEmpty && shown.allSatisfy {
+            batchSelectedKeys.contains($0.identityKey)
+        }
+    }
+
+    private func toggleBatchSelectAll(
+        _ playlist: LocalAggregatePlaylist) {
+        let shownKeys = filteredEntries(playlist).map(\.identityKey)
+        if batchAllShownSelected(playlist) {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
     }
 
     private func header(_ playlist: LocalAggregatePlaylist) -> some View {
@@ -1198,31 +1304,26 @@ struct AddSongsToLocalPlaylistSheet: View {
     @State private var query = ""
     @State private var tracks: [Track] = []
     @State private var sourceTitle: LocalizedStringKey?
-    /// Beta14: when the tracks below come from a liked/playlist
-    /// source (not the global search), offer an in-playlist filter.
-    @State private var isPlaylistSource = false
-    @State private var playlistFilter = ""
+    /// 2027-01-02: tapping a liked/playlist source pushes its own
+    /// add-songs subpage instead of loading tracks below the source
+    /// list, so returning lands back at the same scroll position
+    /// instead of forcing another scroll down to the loaded tracks.
+    @State private var selectedSource: AddSongsSource?
     @State private var isLoading = false
     @State private var errorMessage: String?
     /// Beta14: QQ音乐/汽水音乐 playlists for 已有歌单, loaded on
     /// appear; empty when signed out or sync fails.
     @State private var qqPlaylists: [PlatformPlaylistRef] = []
     @State private var sodaPlaylists: [PlatformPlaylistRef] = []
+    /// 批量添加多选：直接加进当前本地歌单（照安卓）。
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
 
     private var existingKeys: Set<String> {
         Set(store.playlist(id: playlistID)?.entries.map(\.identityKey) ?? [])
     }
 
-    private var filteredTracks: [Track] {
-        let keyword = playlistFilter
-            .trimmingCharacters(in: .whitespaces)
-        guard isPlaylistSource, !keyword.isEmpty else { return tracks }
-        return tracks.filter {
-            TrackSearchMatcher.matches(
-                query: keyword,
-                fields: [$0.name, $0.artistNames, $0.album.name])
-        }
-    }
+    private var filteredTracks: [Track] { tracks }
 
     var body: some View {
         NavigationStack {
@@ -1230,13 +1331,13 @@ struct AddSongsToLocalPlaylistSheet: View {
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
                     Section("我喜欢的音乐") {
                         sourceRow("网易云音乐", icon: "heart.fill") {
-                            await loadNeteaseLiked()
+                            selectedSource = .neteaseLiked
                         }
                         sourceRow("QQ音乐", icon: "heart.fill") {
-                            await loadPlatformLiked(qq: true)
+                            selectedSource = .qqLiked
                         }
                         sourceRow("汽水音乐", icon: "heart.fill") {
-                            await loadPlatformLiked(qq: false)
+                            selectedSource = .sodaLiked
                         }
                     }
                     Section("已有歌单") {
@@ -1247,8 +1348,7 @@ struct AddSongsToLocalPlaylistSheet: View {
                                       icon: "music.note.list",
                                       badge: "本地歌单",
                                       localPlaylist: playlist) {
-                                show(playlist.entries.map(\.track),
-                                     title: LocalizedStringKey(playlist.name))
+                                selectedSource = .local(playlist)
                             }
                         }
                         ForEach(account.createdPlaylists
@@ -1261,7 +1361,7 @@ struct AddSongsToLocalPlaylistSheet: View {
                                       likedCoverPlatformID: playlist.isLikedSongsList
                                         ? "netease" : nil,
                                       showsPlaylistCover: true) {
-                                await loadNeteasePlaylist(playlist)
+                                selectedSource = .netease(playlist)
                             }
                         }
                         ForEach(qqPlaylists + sodaPlaylists) { ref in
@@ -1273,7 +1373,7 @@ struct AddSongsToLocalPlaylistSheet: View {
                                       likedCoverPlatformID: LikedCoverStore
                                         .coverPlatformID(for: ref),
                                       showsPlaylistCover: true) {
-                                await loadPlatformPlaylist(ref)
+                                selectedSource = .platform(ref)
                             }
                         }
                     }
@@ -1290,25 +1390,15 @@ struct AddSongsToLocalPlaylistSheet: View {
                 }
                 if !tracks.isEmpty {
                     Section {
-                        if isPlaylistSource {
-                            HStack(spacing: 8) {
-                                Image(systemName: "magnifyingglass")
-                                    .foregroundStyle(.secondary)
-                                TextField("搜索歌单内歌曲",
-                                          text: $playlistFilter)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                if !playlistFilter.isEmpty {
-                                    Button {
-                                        playlistFilter = ""
-                                    } label: {
-                                        Image(systemName:
-                                                "xmark.circle.fill")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                        HStack {
+                            Spacer()
+                            Button(batchSelecting ? "取消批量添加"
+                                   : "批量添加") {
+                                batchSelecting.toggle()
+                                batchSelectedKeys = []
                             }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                         }
                         if filteredTracks.isEmpty {
                             Text("没有找到相关结果")
@@ -1325,9 +1415,22 @@ struct AddSongsToLocalPlaylistSheet: View {
                 }
             }
             .listStyle(.plain)
+            .safeAreaInset(edge: .bottom) {
+                if batchSelecting {
+                    BatchAddSelectionBar(
+                        selectedCount: batchSelectedKeys.count,
+                        allSelected: batchAllShownSelected,
+                        onToggleSelectAll: toggleBatchSelectAll,
+                        onAdd: addBatchSelected,
+                        onDone: endBatchSelecting)
+                }
+            }
             .navigationTitle("添加歌曲")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索歌曲、歌手")
+            .navigationDestination(item: $selectedSource) { source in
+                AddSongsSourcePage(playlistID: playlistID, source: source)
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -1352,10 +1455,8 @@ struct AddSongsToLocalPlaylistSheet: View {
                            likedCoverPlatformID: String? = nil,
                            localPlaylist: LocalAggregatePlaylist? = nil,
                            showsPlaylistCover: Bool = false,
-                           action: @escaping () async -> Void) -> some View {
-        Button {
-            Task { await action() }
-        } label: {
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 12) {
                 if let localPlaylist {
                     LocalPlaylistCoverView(playlist: localPlaylist,
@@ -1412,13 +1513,186 @@ struct AddSongsToLocalPlaylistSheet: View {
     }
 
     private func trackRow(_ track: Track) -> some View {
+        AddSongTrackRow(track: track, queue: filteredTracks,
+                        playlistID: playlistID,
+                        existingKeys: existingKeys,
+                        batchSelecting: batchSelecting,
+                        batchSelected: batchSelectedKeys.contains(
+                            LocalPlaylistEntry.identityKey(for: track)),
+                        onToggleBatch: { toggleBatchSelection(track) })
+    }
+
+    private func toggleBatchSelection(_ track: Track) {
+        let key = LocalPlaylistEntry.identityKey(for: track)
+        if batchSelectedKeys.contains(key) {
+            batchSelectedKeys.remove(key)
+        } else {
+            batchSelectedKeys.insert(key)
+        }
+    }
+
+    private var batchAllShownSelected: Bool {
+        !filteredTracks.isEmpty && filteredTracks.allSatisfy {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private func toggleBatchSelectAll() {
+        let shownKeys = filteredTracks.map {
+            LocalPlaylistEntry.identityKey(for: $0)
+        }
+        if batchAllShownSelected {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
+    }
+
+    /// Batch-add straight into the current local playlist.
+    private func addBatchSelected() {
+        let selected = tracks.filter {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+        let result = store.addAll(selected, to: playlistID)
+        BatchAddLocalPlaylistPickerSheet.toast(
+            added: result.added, skipped: result.skipped,
+            targetName: store.playlist(id: playlistID)?.name ?? "")
+        endBatchSelecting()
+    }
+
+    private func show(_ newTracks: [Track], title: LocalizedStringKey) {
+        var seen = Set<String>()
+        tracks = newTracks.filter {
+            seen.insert(LocalPlaylistEntry.identityKey(for: $0)).inserted
+        }
+        sourceTitle = title
+        batchSelecting = false
+        batchSelectedKeys = []
+        errorMessage = tracks.isEmpty
+            ? String(localized: "这里还没有歌曲") : nil
+    }
+
+    private func beginLoading() {
+        isLoading = true
+        errorMessage = nil
+    }
+
+    private func search() async {
+        let keyword = query.trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled else { return }
+        beginLoading()
+        defer { isLoading = false }
+        async let netease = try? NeteaseAPI.search(keyword, type: .songs,
+                                                  limit: 30)
+        async let groups = AggregatePlatformService.search(
+            keyword: keyword, includeQQ: true, includeSoda: true,
+            includePlugins: false)
+        var results = await netease?.songs ?? []
+        for group in await groups {
+            results += group.tracks.map { Track(platformRef: $0) }
+        }
+        guard !Task.isCancelled else { return }
+        show(results, title: "搜索结果")
+    }
+
+    /// QQ created + subscribed and Soda account playlists for
+    /// 已有歌单; failures just leave those rows out.
+    private func loadPlatformPlaylists() async {
+        async let qq: [PlatformPlaylistRef] = {
+            guard PlatformAccountStore.storedQQUin != nil,
+                  let playlists = try? await QQMusicClient.userPlaylists()
+            else { return [] }
+            var seen = Set<String>()
+            return (playlists.created + playlists.subscribed)
+                .filter { seen.insert($0.id).inserted }
+        }()
+        async let soda: [PlatformPlaylistRef] = {
+            guard PlatformAccountStore.storedQishuiCookie != nil,
+                  let playlists = try? await SodaMusicClient.userPlaylists()
+            else { return [] }
+            return playlists
+        }()
+        qqPlaylists = await qq
+        sodaPlaylists = await soda
+    }
+}
+
+/// A liked/playlist source on the add-songs page. Tapping one
+/// pushes `AddSongsSourcePage`; the source list underneath keeps
+/// its scroll position, so returning needs no re-scrolling.
+private enum AddSongsSource: Hashable, Identifiable {
+    case neteaseLiked
+    case qqLiked
+    case sodaLiked
+    case local(LocalAggregatePlaylist)
+    case netease(PlaylistSummary)
+    case platform(PlatformPlaylistRef)
+
+    var id: String {
+        switch self {
+        case .neteaseLiked: return "liked-netease"
+        case .qqLiked: return "liked-qq"
+        case .sodaLiked: return "liked-soda"
+        case .local(let playlist): return "local-\(playlist.id)"
+        case .netease(let playlist): return "netease-\(playlist.id)"
+        case .platform(let ref): return "platform-\(ref.id)"
+        }
+    }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .neteaseLiked: return "网易云音乐 · 我喜欢的音乐"
+        case .qqLiked: return "QQ音乐 · 我喜欢的音乐"
+        case .sodaLiked: return "汽水音乐 · 我喜欢的音乐"
+        case .local(let playlist):
+            return LocalizedStringKey(playlist.name)
+        case .netease(let playlist):
+            return LocalizedStringKey(playlist.name)
+        case .platform(let ref):
+            return LocalizedStringKey(ref.title)
+        }
+    }
+}
+
+/// One addable track row, shared by the add-songs search results
+/// and the per-playlist subpage. Tapping plays it (keeping its own
+/// platform); the plus adds it to the target local playlist;
+/// already-added tracks show 已添加. In batch mode tapping
+/// toggles selection instead.
+private struct AddSongTrackRow: View {
+    let track: Track
+    let queue: [Track]
+    let playlistID: UUID
+    let existingKeys: Set<String>
+    let batchSelecting: Bool
+    let batchSelected: Bool
+    let onToggleBatch: () -> Void
+
+    @ObservedObject private var store = LocalAggregatePlaylistStore.shared
+    @EnvironmentObject private var player: PlayerService
+
+    var body: some View {
         HStack(spacing: 10) {
-            // Tapping the row plays it (keeping its own platform);
-            // the plus on the right still adds to the target playlist.
+            if batchSelecting {
+                BatchSelectionCircle(selected: batchSelected)
+            }
             Button {
-                player.play(tracks: filteredTracks, source: .none,
-                            startAt: track,
-                            preserveTrackSources: true)
+                if batchSelecting {
+                    onToggleBatch()
+                } else {
+                    player.play(tracks: queue, source: .none,
+                                startAt: track,
+                                preserveTrackSources: true)
+                }
             } label: {
                 HStack(spacing: 10) {
                     CachedAsyncImage(
@@ -1448,7 +1722,9 @@ struct AddSongsToLocalPlaylistSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if existingKeys.contains(
+            if batchSelecting {
+                EmptyView()
+            } else if existingKeys.contains(
                 LocalPlaylistEntry.identityKey(for: track)) {
                 Text("已添加")
                     .font(.caption)
@@ -1467,92 +1743,216 @@ struct AddSongsToLocalPlaylistSheet: View {
         }
         .padding(.vertical, 4)
     }
+}
 
-    private func show(_ newTracks: [Track], title: LocalizedStringKey,
-                      isPlaylist: Bool = true) {
+/// Subpage for one liked/playlist source: loads that playlist's
+/// tracks here (loading spinner and errors stay on this page),
+/// with in-playlist search and batch add into the target local
+/// playlist. Back returns to the add-songs source list at its
+/// previous scroll position.
+private struct AddSongsSourcePage: View {
+    let playlistID: UUID
+    let source: AddSongsSource
+
+    @ObservedObject private var store = LocalAggregatePlaylistStore.shared
+    @ObservedObject private var account = AccountStore.shared
+    @State private var tracks: [Track] = []
+    @State private var playlistFilter = ""
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
+
+    private var existingKeys: Set<String> {
+        Set(store.playlist(id: playlistID)?.entries.map(\.identityKey) ?? [])
+    }
+
+    private var filteredTracks: [Track] {
+        let keyword = playlistFilter
+            .trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return tracks }
+        return tracks.filter {
+            TrackSearchMatcher.matches(
+                query: keyword,
+                fields: [$0.name, $0.artistNames, $0.album.name])
+        }
+    }
+
+    var body: some View {
+        List {
+            if isLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载…").foregroundStyle(.secondary)
+                }
+            } else if let errorMessage {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Section {
+                    HStack {
+                        Spacer()
+                        Button(batchSelecting ? "取消批量添加"
+                               : "批量添加") {
+                            batchSelecting.toggle()
+                            batchSelectedKeys = []
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    }
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("搜索歌单内歌曲",
+                                  text: $playlistFilter)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !playlistFilter.isEmpty {
+                            Button {
+                                playlistFilter = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if filteredTracks.isEmpty {
+                        Text("没有找到相关结果")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(filteredTracks,
+                            id: \.identityKeyForAddSongs) { track in
+                        AddSongTrackRow(
+                            track: track, queue: filteredTracks,
+                            playlistID: playlistID,
+                            existingKeys: existingKeys,
+                            batchSelecting: batchSelecting,
+                            batchSelected: batchSelectedKeys.contains(
+                                LocalPlaylistEntry.identityKey(for: track)),
+                            onToggleBatch: {
+                                toggleBatchSelection(track)
+                            })
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .safeAreaInset(edge: .bottom) {
+            if batchSelecting {
+                BatchAddSelectionBar(
+                    selectedCount: batchSelectedKeys.count,
+                    allSelected: batchAllShownSelected,
+                    onToggleSelectAll: toggleBatchSelectAll,
+                    onAdd: addBatchSelected,
+                    onDone: endBatchSelecting)
+            }
+        }
+        .navigationTitle(source.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func toggleBatchSelection(_ track: Track) {
+        let key = LocalPlaylistEntry.identityKey(for: track)
+        if batchSelectedKeys.contains(key) {
+            batchSelectedKeys.remove(key)
+        } else {
+            batchSelectedKeys.insert(key)
+        }
+    }
+
+    private var batchAllShownSelected: Bool {
+        !filteredTracks.isEmpty && filteredTracks.allSatisfy {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private func toggleBatchSelectAll() {
+        let shownKeys = filteredTracks.map {
+            LocalPlaylistEntry.identityKey(for: $0)
+        }
+        if batchAllShownSelected {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
+    }
+
+    /// Batch-add straight into the target local playlist.
+    private func addBatchSelected() {
+        let selected = tracks.filter {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+        let result = store.addAll(selected, to: playlistID)
+        BatchAddLocalPlaylistPickerSheet.toast(
+            added: result.added, skipped: result.skipped,
+            targetName: store.playlist(id: playlistID)?.name ?? "")
+        endBatchSelecting()
+    }
+
+    private func show(_ newTracks: [Track]) {
         var seen = Set<String>()
         tracks = newTracks.filter {
             seen.insert(LocalPlaylistEntry.identityKey(for: $0)).inserted
         }
-        sourceTitle = title
-        isPlaylistSource = isPlaylist
-        playlistFilter = ""
         errorMessage = tracks.isEmpty
             ? String(localized: "这里还没有歌曲") : nil
     }
 
-    private func beginLoading() {
+    private func load() async {
         isLoading = true
         errorMessage = nil
-    }
-
-    private func search() async {
-        let keyword = query.trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty else { return }
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        guard !Task.isCancelled else { return }
-        beginLoading()
         defer { isLoading = false }
-        async let netease = try? NeteaseAPI.search(keyword, type: .songs,
-                                                  limit: 30)
-        async let groups = AggregatePlatformService.search(
-            keyword: keyword, includeQQ: true, includeSoda: true,
-            includePlugins: false)
-        var results = await netease?.songs ?? []
-        for group in await groups {
-            results += group.tracks.map { Track(platformRef: $0) }
+        switch source {
+        case .local(let playlist):
+            // Read the live store copy so edits since the source
+            // list was built are reflected.
+            let live = store.playlist(id: playlist.id) ?? playlist
+            show(live.entries.map(\.track))
+        case .neteaseLiked:
+            // Only the real liked list (specialType 5): the
+            // likedSongsPlaylist "first playlist" fallback would
+            // pass an ordinary playlist off as 我喜欢.
+            guard let playlist = account.userPlaylists
+                .first(where: \.isLikedSongsList) else {
+                errorMessage = String(localized: "未登录网易云音乐")
+                return
+            }
+            await loadNeteasePlaylist(playlist)
+        case .netease(let playlist):
+            await loadNeteasePlaylist(playlist)
+        case .qqLiked:
+            await loadPlatformLiked(qq: true)
+        case .sodaLiked:
+            await loadPlatformLiked(qq: false)
+        case .platform(let ref):
+            await loadPlatformPlaylist(ref)
         }
-        guard !Task.isCancelled else { return }
-        show(results, title: "搜索结果", isPlaylist: false)
     }
 
-    private func loadNeteaseLiked() async {
-        guard let playlist = account.likedSongsPlaylist else {
-            errorMessage = String(localized: "未登录网易云音乐")
-            return
-        }
-        await loadNeteasePlaylist(playlist, title: "我喜欢的音乐")
-    }
-
-    private func loadNeteasePlaylist(_ playlist: PlaylistSummary,
-                                     title: LocalizedStringKey? = nil) async {
-        beginLoading()
-        defer { isLoading = false }
+    private func loadNeteasePlaylist(_ playlist: PlaylistSummary) async {
         let content = PlaylistContent(playlistID: playlist.id)
         await content.load(summary: playlist)
-        show(content.tracks,
-             title: title ?? LocalizedStringKey(playlist.name))
-    }
-
-    /// QQ created + subscribed and Soda account playlists for
-    /// 已有歌单; failures just leave those rows out.
-    private func loadPlatformPlaylists() async {
-        async let qq: [PlatformPlaylistRef] = {
-            guard PlatformAccountStore.storedQQUin != nil,
-                  let playlists = try? await QQMusicClient.userPlaylists()
-            else { return [] }
-            var seen = Set<String>()
-            return (playlists.created + playlists.subscribed)
-                .filter { seen.insert($0.id).inserted }
-        }()
-        async let soda: [PlatformPlaylistRef] = {
-            guard PlatformAccountStore.storedQishuiCookie != nil,
-                  let playlists = try? await SodaMusicClient.userPlaylists()
-            else { return [] }
-            return playlists
-        }()
-        qqPlaylists = await qq
-        sodaPlaylists = await soda
+        guard !Task.isCancelled else { return }
+        show(content.tracks)
     }
 
     private func loadPlatformPlaylist(_ ref: PlatformPlaylistRef) async {
-        beginLoading()
-        defer { isLoading = false }
         do {
             let result = try await AggregatePlatformService
                 .playlistDetail(ref: ref)
-            show(result.tracks.map { Track(platformRef: $0) },
-                 title: LocalizedStringKey(ref.title))
+            guard !Task.isCancelled else { return }
+            show(result.tracks.map { Track(platformRef: $0) })
         } catch is CancellationError {
             return
         } catch {
@@ -1562,8 +1962,6 @@ struct AddSongsToLocalPlaylistSheet: View {
     }
 
     private func loadPlatformLiked(qq: Bool) async {
-        beginLoading()
-        defer { isLoading = false }
         do {
             let ref: PlatformPlaylistRef?
             if qq {
@@ -1580,8 +1978,8 @@ struct AddSongsToLocalPlaylistSheet: View {
             }
             let result = try await AggregatePlatformService
                 .playlistDetail(ref: ref)
-            show(result.tracks.map { Track(platformRef: $0) },
-                 title: "我喜欢的音乐")
+            guard !Task.isCancelled else { return }
+            show(result.tracks.map { Track(platformRef: $0) })
         } catch is CancellationError {
             return
         } catch {

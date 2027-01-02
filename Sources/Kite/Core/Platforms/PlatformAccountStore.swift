@@ -71,10 +71,16 @@ final class PlatformAccountStore: ObservableObject {
         key: String, legacyKey: String,
         identify: (String) -> String
     ) -> [SavedAccount] {
-        if let raw = keychainRead(account: key),
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(
-               [SavedAccount].self, from: data) {
+        if let raw = keychainRead(account: key) {
+            // The multi-account slot exists: a decode failure
+            // must never fall through to the legacy single
+            // slot, which would overwrite every saved account
+            // with that one stale login. Surface as empty and
+            // leave both Keychain items untouched.
+            guard let data = raw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(
+                      [SavedAccount].self, from: data)
+            else { return [] }
             return decoded
         }
         // Migrate the pre-Beta18 single slot.
@@ -186,24 +192,42 @@ final class PlatformAccountStore: ObservableObject {
         return true
     }
 
-    func activateQQAccount(id: String) {
-        guard Self.qqAccounts().contains(where: { $0.id == id })
-        else { return }
+    /// Switching verifies the slot's cookie actually belongs
+    /// to that slot id — a planted/mismatched cookie must not
+    /// become the active identity under another account's id.
+    @discardableResult
+    func activateQQAccount(id: String) -> Bool {
+        guard let slot = Self.qqAccounts().first(
+            where: { $0.id == id }),
+              Self.isPlausibleQQCookie(slot.cookie),
+              Self.parseUin(slot.cookie).map({ $0 == id }) ?? true
+        else { return false }
         Self.setActiveID(id, platform: "qqmusic")
         syncPublished()
+        return true
     }
 
-    func activateQishuiAccount(id: String) {
-        guard Self.qishuiAccounts().contains(where: { $0.id == id })
-        else { return }
+    @discardableResult
+    func activateQishuiAccount(id: String) -> Bool {
+        guard let slot = Self.qishuiAccounts().first(
+            where: { $0.id == id }),
+              Self.isPlausibleQishuiCookie(slot.cookie),
+              Self.qishuiAccountID(slot.cookie) == id
+        else { return false }
         Self.setActiveID(id, platform: "qishui")
         syncPublished()
+        return true
     }
 
-    func removeQQAccount(id: String) {
+    /// False when the Keychain write failed: active id and
+    /// published state stay as they were instead of faking
+    /// a deletion that never persisted.
+    @discardableResult
+    func removeQQAccount(id: String) -> Bool {
         var list = Self.qqAccounts()
         list.removeAll { $0.id == id }
-        _ = Self.saveAccounts(list, key: Self.qqAccountsAccount)
+        guard Self.saveAccounts(list, key: Self.qqAccountsAccount)
+        else { syncPublished(); return false }
         if Self.activeID(platform: "qqmusic") == id {
             Self.setActiveID(list.first?.id, platform: "qqmusic")
         }
@@ -211,32 +235,54 @@ final class PlatformAccountStore: ObservableObject {
             Self.keychainDelete(account: Self.qqCookieAccount)
         }
         syncPublished()
+        return true
     }
 
-    func removeQishuiAccount(id: String) {
+    @discardableResult
+    func removeQishuiAccount(id: String) -> Bool {
         var list = Self.qishuiAccounts()
         list.removeAll { $0.id == id }
-        _ = Self.saveAccounts(list, key: Self.qishuiAccountsAccount)
+        guard Self.saveAccounts(
+            list, key: Self.qishuiAccountsAccount)
+        else { syncPublished(); return false }
         if Self.activeID(platform: "qishui") == id {
             Self.setActiveID(list.first?.id, platform: "qishui")
         }
         if list.isEmpty {
             Self.keychainDelete(account: Self.qishuiCookieAccount)
         }
+        // The deleted account's decrypted full tracks go
+        // with it; they were only ever its entitlement.
+        SodaMusicClient.purgeDecryptedCache(accountID: id)
         syncPublished()
+        #if os(iOS)
+        Task { @MainActor in await SodaWebBridge.clearSession() }
+        #endif
+        return true
     }
 
     /// NetEase saved slots: cookie is the JSON auth-cookie dict.
-    func saveNeteaseAccount(userID: Int, cookies: [String: String]) {
+    @discardableResult
+    func saveNeteaseAccount(
+        userID: Int, cookies: [String: String]
+    ) -> Bool {
+        // Only a real auth cookie may occupy a slot; an empty
+        // MUSIC_U snapshot would fake a signed-in account.
         guard userID > 0,
-              let data = try? JSONEncoder().encode(cookies),
+              cookies["MUSIC_U"]?.isEmpty == false,
+              let data = try? JSONEncoder().encode(
+                  cookies.filter {
+                      ["MUSIC_U", "__csrf"].contains($0.key)
+                  }),
               let raw = String(data: data, encoding: .utf8)
-        else { return }
-        _ = Self.upsert(id: String(userID), cookie: raw,
-                        key: Self.neteaseAccountsAccount,
-                        accounts: Self.neteaseAccounts(),
-                        platform: "netease")
+        else { return false }
+        let saved = Self.upsert(
+            id: String(userID), cookie: raw,
+            key: Self.neteaseAccountsAccount,
+            accounts: Self.neteaseAccounts(),
+            platform: "netease")
         syncPublished()
+        return saved
     }
 
     func neteaseCookies(userID: Int) -> [String: String]? {
@@ -248,11 +294,18 @@ final class PlatformAccountStore: ObservableObject {
             [String: String].self, from: data)
     }
 
-    func removeNeteaseAccount(userID: Int) {
+    @discardableResult
+    func removeNeteaseAccount(userID: Int) -> Bool {
         var list = Self.neteaseAccounts()
         list.removeAll { $0.id == String(userID) }
-        _ = Self.saveAccounts(list, key: Self.neteaseAccountsAccount)
+        let saved = Self.saveAccounts(
+            list, key: Self.neteaseAccountsAccount)
+        if saved,
+           Self.activeID(platform: "netease") == String(userID) {
+            Self.setActiveID(list.first?.id, platform: "netease")
+        }
         syncPublished()
+        return saved
     }
 
     /// The raw cookie for `QQMusicClient` only. Read fresh from the
@@ -269,6 +322,35 @@ final class PlatformAccountStore: ObservableObject {
 
     nonisolated static var storedQQUin: String? {
         storedQQCookie.flatMap(parseUin)
+    }
+
+    /// Cookie for one specific slot, so a queued report can
+    /// still speak for the account that earned it after the
+    /// user switches to another account. Nil when the slot
+    /// is gone (deleted) or its cookie does not belong to it.
+    nonisolated static func qqCookie(
+        accountID: String
+    ) -> String? {
+        guard let slot = qqAccounts().first(
+            where: { $0.id == accountID }),
+              parseUin(slot.cookie).map({ $0 == accountID })
+                  ?? true
+        else { return nil }
+        return slot.cookie
+    }
+
+    nonisolated static func qishuiCookie(
+        accountID: String
+    ) -> String? {
+        guard let slot = qishuiAccounts().first(
+            where: { $0.id == accountID })
+        else { return nil }
+        let fields = cookieFields(slot.cookie)
+        if fields["uid_tt"] != nil || fields["uid_tt_ss"] != nil,
+           qishuiAccountID(slot.cookie) != accountID {
+            return nil
+        }
+        return slot.cookie
     }
 
     enum AccountError: LocalizedError {
@@ -291,8 +373,11 @@ final class PlatformAccountStore: ObservableObject {
         guard Self.isPlausibleQQCookie(cookie) else {
             throw AccountError.invalidCookie
         }
+        guard let uin = Self.parseUin(cookie) else {
+            throw AccountError.invalidCookie
+        }
         guard Self.upsert(
-            id: Self.parseUin(cookie) ?? Self.stableID(cookie),
+            id: uin,
             cookie: cookie, key: Self.qqAccountsAccount,
             accounts: Self.qqAccounts(), platform: "qqmusic")
         else { throw AccountError.keychainFailed }
@@ -300,11 +385,13 @@ final class PlatformAccountStore: ObservableObject {
         RunLogStore.shared.log("QQ音乐账号已扫码登录", category: "qqmusic")
     }
 
-    func clearQQCookie() {
+    @discardableResult
+    func clearQQCookie() -> Bool {
         if let id = Self.activeQQAccountID {
-            removeQQAccount(id: id)
+            guard removeQQAccount(id: id) else { return false }
         }
         RunLogStore.shared.log("QQ音乐账号已退出", category: "qqmusic")
+        return true
     }
 
     /// A usable QQ web cookie carries the account id plus a session key.
@@ -374,27 +461,73 @@ final class PlatformAccountStore: ObservableObject {
             .joined(separator: "; ")
     }
 
+    /// Merges refreshed fields into the slot they were
+    /// fetched for. `expectedAccountID` is the snapshot taken
+    /// before the network round-trip: if the user switched
+    /// accounts meanwhile, the refresh is dropped instead of
+    /// landing in (and re-activating) the wrong slot. A
+    /// refresh that changes uid_tt is a different identity
+    /// and is likewise refused.
     nonisolated static func updateQishuiCookie(
-        refreshed: [String: String]
+        refreshed: [String: String],
+        expectedAccountID: String? = nil
     ) {
-        guard let existing = storedQishuiCookie, !refreshed.isEmpty
+        // Target the slot the refresh was fetched for, even
+        // if another account is active now; writing it
+        // directly never flips the active id.
+        guard !refreshed.isEmpty,
+              let targetID = expectedAccountID
+                  ?? activeAccount(qishuiAccounts(),
+                                   platform: "qishui")?.id,
+              let active = qishuiAccounts().first(
+                  where: { $0.id == targetID })
         else { return }
-        let merged = mergedQishuiCookie(existing: existing,
+        let existingFields = cookieFields(active.cookie)
+        for key in ["uid_tt", "uid_tt_ss", "luna_user_id"] {
+            if let old = existingFields[key],
+               let new = refreshed[key], old != new {
+                return
+            }
+        }
+        let merged = mergedQishuiCookie(existing: active.cookie,
                                         refreshed: refreshed)
-        guard isPlausibleQishuiCookie(merged),
-              let active = activeAccount(qishuiAccounts(),
-                                         platform: "qishui")
-        else { return }
-        _ = upsert(id: active.id, cookie: merged,
-                   key: qishuiAccountsAccount,
-                   accounts: qishuiAccounts(), platform: "qishui")
+        guard isPlausibleQishuiCookie(merged) else { return }
+        // Write the slot directly: upsert would also flip the
+        // active id, which a background refresh must not do.
+        // A slot created before uid_tt was known carries a
+        // hash id; once a refresh reveals the real uid the
+        // slot id migrates to it (collapsing any duplicate),
+        // so slot id and cookie identity never drift apart.
+        var list = qishuiAccounts()
+        guard let index = list.firstIndex(
+            where: { $0.id == active.id }) else { return }
+        let identity = qishuiAccountID(merged)
+        let mergedFields = cookieFields(merged)
+        let identityKnown = mergedFields["uid_tt"] != nil
+            || mergedFields["uid_tt_ss"] != nil
+        if identityKnown, identity != active.id {
+            list.removeAll { $0.id == identity }
+            guard let moved = list.firstIndex(
+                where: { $0.id == active.id }) else { return }
+            list[moved] = SavedAccount(id: identity,
+                                       cookie: merged)
+            if saveAccounts(list, key: qishuiAccountsAccount),
+               activeID(platform: "qishui") == active.id {
+                setActiveID(identity, platform: "qishui")
+            }
+            return
+        }
+        list[index].cookie = merged
+        _ = saveAccounts(list, key: qishuiAccountsAccount)
     }
 
-    func clearQishuiCookie() {
+    @discardableResult
+    func clearQishuiCookie() -> Bool {
         if let id = Self.activeQishuiAccountID {
-            removeQishuiAccount(id: id)
+            guard removeQishuiAccount(id: id) else { return false }
         }
         RunLogStore.shared.log("汽水音乐账号已退出", category: "qishui")
+        return true
     }
 
     /// A signed-in Douyin/汽水 web session carries a session id cookie.
@@ -416,12 +549,72 @@ final class PlatformAccountStore: ObservableObject {
         var fields: [String: String] = [:]
         for cookie in cookies.sorted(by: { $0.domain.count < $1.domain.count })
         where !cookie.value.isEmpty
-            && domains.contains(where: { cookie.domain.hasSuffix($0) }) {
+            && !cookie.name.hasPrefix("luna_")
+            && domains.contains(where: {
+                domainMatches(host: cookie.domain, domain: $0)
+            }) {
             fields[cookie.name] = cookie.value
         }
         return fields.keys.sorted()
             .map { "\($0)=\(fields[$0] ?? "")" }
             .joined(separator: "; ")
+    }
+
+    // MARK: - Host / cookie hygiene
+
+    /// Exact-or-subdomain match: `evildouyin.com` and
+    /// `douyin.com.evil.com` never match `douyin.com`
+    /// (a bare hasSuffix check let both through).
+    nonisolated static func domainMatches(
+        host: String, domain: String
+    ) -> Bool {
+        var host = host.lowercased()
+        if host.hasPrefix(".") { host.removeFirst() }
+        let domain = domain.lowercased()
+        return host == domain || host.hasSuffix("." + domain)
+    }
+
+    nonisolated static func isTrustedSodaURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host
+        else { return false }
+        return ["qishui.com", "douyin.com", "iesdouyin.com",
+                "snssdk.com"].contains {
+            domainMatches(host: host, domain: $0)
+        }
+    }
+
+    nonisolated static func isTrustedQQURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host
+        else { return false }
+        return domainMatches(host: host, domain: "qq.com")
+            || domainMatches(host: host, domain: "weixin.qq.com")
+    }
+
+    /// Outbound 汽水 session header: luna_* car-credential
+    /// fields (incl. the guard private key) are local-only
+    /// signing material and never ride a Cookie header.
+    nonisolated static func sodaSessionCookieHeader(
+        _ cookie: String
+    ) -> String? {
+        let session = cookieFields(cookie)
+            .filter { !$0.key.hasPrefix("luna_") }
+        guard !session.isEmpty else { return nil }
+        return session.keys.sorted()
+            .map { "\($0)=\(session[$0] ?? "")" }
+            .joined(separator: "; ")
+    }
+
+    /// A URLSession that can neither read nor plant cookies
+    /// in the shared jar; callers attach the stored session
+    /// explicitly, only to allowlisted hosts.
+    nonisolated static func cookieFreeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: config,
+                          delegate: CredentialRedirectGuard(),
+                          delegateQueue: nil)
     }
 
     // MARK: - Keychain (generic password, this-device only)
@@ -443,14 +636,27 @@ final class PlatformAccountStore: ObservableObject {
     @discardableResult
     private nonisolated static func keychainWrite(_ value: String,
                                                   account: String) -> Bool {
-        keychainDelete(account: account)
-        let query: [String: Any] = [
+        // Update in place first: delete-then-add lost the
+        // whole platform slot list whenever the add failed
+        // after the delete had already landed.
+        let identity: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: Data(value.utf8),
         ]
+        let update: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(
+            identity as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
+        var query = identity
+        query[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        query[kSecValueData as String] = Data(value.utf8)
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
@@ -461,5 +667,31 @@ final class PlatformAccountStore: ObservableObject {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+}
+
+
+/// Strips credential headers when a redirect crosses to a
+/// different host, so a 302 off an allowlisted API host
+/// cannot carry the session cookie / access token to an
+/// arbitrary server. Same-host redirects keep headers.
+private final class CredentialRedirectGuard: NSObject,
+    URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var request = request
+        let fromHost = response.url?.host?.lowercased()
+        let toHost = request.url?.host?.lowercased()
+        if fromHost != toHost {
+            for header in ["Cookie", "access-token",
+                           "Authorization"] {
+                request.setValue(nil, forHTTPHeaderField: header)
+            }
+        }
+        completionHandler(request)
     }
 }

@@ -374,26 +374,33 @@ struct AccountSwitcherHeader: View {
     /// Beta18: tapping any saved account makes it that
     /// platform's active login; other accounts stay signed in.
     private func select(_ info: PlatformAccountInfo) {
-        profileStore.select(info: info)
         if info.platformID == "netease",
            account.profile.map({ String($0.userId) })
-               != info.accountID,
-           let userID = Int(info.accountID),
-           let cookies = platformAccounts.neteaseCookies(
-               userID: userID) {
+               != info.accountID {
+            guard let userID = Int(info.accountID) else {
+                ToastCenter.shared.show(
+                    String(localized: "切换账号失败，请重试"))
+                return
+            }
+            // Verify the slot's MUSIC_U really belongs to this
+            // account before the header face moves to it; a
+            // refused switch keeps the old account everywhere.
             Task {
                 do {
-                    try NeteaseClient.shared.replaceAuthentication(
-                        with: cookies)
-                    await account.bootstrap()
+                    try await account.switchNeteaseAccount(
+                        userID: userID)
+                    profileStore.select(info: info)
                     await profileStore.refresh()
                 } catch {
                     ToastCenter.shared.show(
                         error.localizedDescription)
                 }
             }
-        } else {
+        } else if profileStore.select(info: info) {
             Task { await profileStore.refresh() }
+        } else {
+            ToastCenter.shared.show(
+                String(localized: "切换账号失败，请重试"))
         }
     }
 
@@ -401,11 +408,24 @@ struct AccountSwitcherHeader: View {
 
     private func delete(_ info: PlatformAccountInfo) {
         Task {
+            // A failed Keychain save means the slot is still
+            // there: say so and keep the row, never toast a
+            // deletion that did not persist.
+            var removed = false
+            var partialFailure: String?
             switch info.platformID {
             case "netease":
-                if let userID = Int(info.accountID) {
-                    platformAccounts.removeNeteaseAccount(
-                        userID: userID)
+                guard let userID = Int(info.accountID) else {
+                    ToastCenter.shared.show(
+                        String(localized: "删除账号失败，请重试"))
+                    return
+                }
+                removed = platformAccounts.removeNeteaseAccount(
+                    userID: userID)
+                guard removed else {
+                    ToastCenter.shared.show(
+                        String(localized: "删除账号失败，请重试"))
+                    return
                 }
                 if account.profile.map({ String($0.userId) })
                     == info.accountID {
@@ -417,24 +437,35 @@ struct AccountSwitcherHeader: View {
                         return
                     }
                     // Fall through to another saved NetEase
-                    // account instead of signed-out.
+                    // account instead of signed-out. The next
+                    // slot's MUSIC_U is verified the same way
+                    // as a manual switch; a refused slot is
+                    // reported, not silently signed into.
                     if let nextID = platformAccounts
                         .neteaseAccountIDs.first,
-                       let next = Int(nextID),
-                       let cookies = platformAccounts
-                           .neteaseCookies(userID: next) {
-                        try? NeteaseClient.shared
-                            .replaceAuthentication(with: cookies)
-                        await account.bootstrap()
+                       let next = Int(nextID) {
+                        do {
+                            try await account
+                                .switchNeteaseAccount(userID: next)
+                        } catch {
+                            partialFailure = String(localized:
+                                "已删除该账号，但切换到下一个网易云账号失败：\(error.localizedDescription)")
+                        }
                     }
                 }
             case QQMusicClient.platformID:
-                platformAccounts.removeQQAccount(id: info.accountID)
+                removed = platformAccounts.removeQQAccount(
+                    id: info.accountID)
             case SodaMusicClient.platformID:
-                platformAccounts.removeQishuiAccount(
+                removed = platformAccounts.removeQishuiAccount(
                     id: info.accountID)
             default:
-                break
+                removed = false
+            }
+            guard removed else {
+                ToastCenter.shared.show(
+                    String(localized: "删除账号失败，请重试"))
+                return
             }
             profileStore.remove(
                 platformID: info.id,
@@ -442,8 +473,8 @@ struct AccountSwitcherHeader: View {
             if profileStore.accounts().isEmpty {
                 expanded = false
             }
-            ToastCenter.shared.show(
-                String(localized: "已删除\(info.platformDisplayName)账号"))
+            ToastCenter.shared.show(partialFailure
+                ?? String(localized: "已删除\(info.platformDisplayName)账号"))
         }
     }
 }

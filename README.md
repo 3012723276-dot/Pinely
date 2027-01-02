@@ -14,9 +14,9 @@
 
 **NetEase Cloud Music, QQ Music and Soda Music — one app for all three.**
 
-Pinely is a native SwiftUI music client for iPhone and iPad. Sign in to all three platforms at once and keep your playlists, liked songs, search, roaming and listening report in a single place, instead of jumping between three apps to hear one song.
+Pinely is a music client for iPhone, iPad and Android phones — native SwiftUI on iOS, with the Android build matching its features. Sign in to all three platforms at once and keep your playlists, liked songs, search, roaming and listening report in a single place, instead of jumping between three apps to hear one song.
 
-[![Platform](https://img.shields.io/badge/platform-iOS%2016%2B-blue?logo=apple)](#installation)
+[![Platform](https://img.shields.io/badge/platform-iOS%2016%2B%20%7C%20Android-blue)](#installation)
 [![Swift](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](Package.swift)
 [![License](https://img.shields.io/badge/license-LGPL--3.0--only-orange)](LICENSE)
 
@@ -91,7 +91,7 @@ Pinely was formerly called Kite.
 
 ## Installation
 
-Pinely is an unofficial client. It is not on the App Store and has no TestFlight. The iOS build ships as an **unsigned IPA** (iOS 16+); sign it with your own Apple ID using a sideloading tool:
+The iOS build ships as an **unsigned IPA** (iOS 16+); sign it with your own Apple ID using a sideloading tool:
 
 - [AltStore](https://altstore.io) / [SideStore](https://sidestore.io)
 - [Sideloadly](https://sideloadly.io)
@@ -99,7 +99,9 @@ Pinely is an unofficial client. It is not on the App Store and has no TestFlight
 
 To update, download the new IPA and reinstall with the same tool — sign-in state, playlists and statistics are kept.
 
-Pinely is in fast-moving beta iteration, fixed round by round from on-device feedback. Issues are welcome.
+The Android build ships as an **APK** on the same release page; after installing, updates can be done in-app, preserving sign-in state, playlists and settings.
+
+Pinely is fixed round by round from on-device feedback. Issues are welcome.
 
 ## Building from source
 

@@ -114,7 +114,7 @@ final class QueuePrefetcher {
             visitedTrackIDs.insert(track.id)
             if isDownloaded(track.id) { continue }
             do {
-                if let cached = try await cache.entry(for: track.id, requestedQuality: request.quality, allowsUnblock: request.allowsUnblock) {
+                if let cached = try await cache.entry(for: track.id, requestedQuality: request.quality, allowsUnblock: request.allowsUnblock, accountScope: request.scope) {
                     guard isCurrent(ticket) else { return }
                     guard cached.metadata.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
                     windowBytes += cached.metadata.byteCount
@@ -130,7 +130,7 @@ final class QueuePrefetcher {
                 // has no room for ends the window.
                 guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
                 guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
-                let stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB, ticket: ticket)
+                let stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB, ticket: ticket, accountScope: request.scope)
                 guard isCurrent(ticket) else { return }
                 guard let stored else { continue }
                 windowBytes += stored
@@ -148,7 +148,7 @@ final class QueuePrefetcher {
     /// Downloads one song into the cache. Returns its byte count, or nil when
     /// the cache would not keep it: too large for the limit, cleared meanwhile,
     /// or of a type it cannot name.
-    private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int, ticket: Int) async throws -> Int64? {
+    private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int, ticket: Int, accountScope: String?) async throws -> Int64? {
         var urlRequest = URLRequest(url: NeteaseCDNHost.preferred(for: source.url))
         urlRequest.allowsExpensiveNetworkAccess = false
         urlRequest.allowsConstrainedNetworkAccess = false
@@ -166,7 +166,8 @@ final class QueuePrefetcher {
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
-                                                 source: .netease, fileExtension: fileExtension, maximumSizeMB: limitMB)
+                                                 source: .netease, fileExtension: fileExtension, maximumSizeMB: limitMB,
+                                                 accountScope: accountScope)
         do {
             try fileManager.removeItem(at: session.partialFileURL)
             try fileManager.moveItem(at: temporary, to: session.partialFileURL)
@@ -213,8 +214,13 @@ final class QueuePrefetcher {
     /// are left to playback, which knows how to fall back.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         guard let data = try await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality(rawValue: quality)?.neteaseLevel ?? quality).first,
-              data.freeTrialInfo == nil, let string = data.url,
-              let url = URL(string: string.replacingOccurrences(of: "http://", with: "https://")) else { return nil }
+              data.freeTrialInfo == nil,
+              !UnblockService.isTrialDuration(
+                trackDurationMS: track.durationMS,
+                declaredMS: data.time > 0 ? data.time : nil),
+              let string = data.url,
+              let url = URL(string: string.replacingOccurrences(of: "http://", with: "https://")),
+              !UnblockService.isLikelyTrialURL(url) else { return nil }
         return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
     }
 

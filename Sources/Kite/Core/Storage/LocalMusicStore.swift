@@ -41,6 +41,7 @@ final class LocalMusicStore: ObservableObject {
     }
 
     @Published private(set) var items: [Item] = []
+    private var safeToPersist = true
 
     private let directory: URL
 
@@ -58,7 +59,15 @@ final class LocalMusicStore: ObservableObject {
     init(directory: URL? = nil) {
         self.directory = directory
             ?? KitePaths.applicationSupport.appendingPathComponent("LocalMusic", isDirectory: true)
-        self.items = Self.loadIndex(from: indexURL)
+        let loaded = ResilientJSON.loadArray(Item.self, from: indexURL)
+        self.items = loaded.elements
+            .map { item in
+                var item = item
+                item.durationMS = min(max(item.durationMS, 0), 86_400_000)
+                return item
+            }
+            .sorted { $0.importedAt < $1.importedAt }
+        self.safeToPersist = loaded.safeToPersist
     }
 
     func fileURL(for item: Item) -> URL {
@@ -156,7 +165,7 @@ final class LocalMusicStore: ObservableObject {
         let asset = AVURLAsset(url: url)
         var durationMS = 0
         if let duration = try? await asset.load(.duration), duration.isNumeric {
-            durationMS = Int(duration.seconds * 1000)
+            durationMS = Int(min(max(duration.seconds, 0), 86_400) * 1000)
         }
         var title: String?
         var artist: String?
@@ -196,15 +205,8 @@ final class LocalMusicStore: ObservableObject {
 
     // MARK: - Index persistence
 
-    private static func loadIndex(from url: URL) -> [Item] {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([Item].self, from: data) else {
-            return []
-        }
-        return decoded.sorted { $0.importedAt < $1.importedAt }
-    }
-
     private func persistIndex() {
+        guard safeToPersist else { return }
         do {
             try FileManager.default.createDirectory(at: directory,
                                                     withIntermediateDirectories: true)

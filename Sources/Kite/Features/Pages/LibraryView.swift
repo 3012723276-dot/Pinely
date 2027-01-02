@@ -32,7 +32,8 @@ struct LibraryView: View {
             && verticalSizeClass == .compact
             && (account.hasAuthCookie
                 || PlatformAccountStore.storedQQUin != nil
-                || PlatformAccountStore.storedQishuiCookie != nil)
+                || PlatformAccountStore.storedQishuiCookie != nil
+                || !localPlaylists.playlists.isEmpty)
         #else
         false
         #endif

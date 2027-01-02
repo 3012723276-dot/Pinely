@@ -137,17 +137,23 @@ actor OfflineStore {
         validating.insert(id)
         defer { validating.remove(id) }
         let staging = stagingURL(record)
+        var published = false
         do {
             try await validateAudio(staging, record.descriptor)
             // Removal while verifying wins: the file is deleted, not published.
             guard let current = try db.record(id: id), current.state == .verifying else { throw CancellationError() }
             record = current
             try FileManager.default.moveItem(at: staging, to: audioURL(record))
+            published = true
             try protect(audioURL(record))
             record.state = .complete
             record.verifiedModificationDate = try audioURL(record).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
             try db.save(record)
         } catch {
+            // The audio validated and was published; a later save
+            // failure must not delete the good file. The record
+            // stays .verifying and a retry/reconcile finishes it.
+            if published { throw error }
             try removeFiles(record)
             guard let current = try db.record(id: id) else { throw error }
             record = current
@@ -212,13 +218,18 @@ actor OfflineStore {
             if record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
                 try OfflineAudioValidator.validate(url: url, descriptor: record.descriptor)
                 record.verifiedModificationDate = values?.contentModificationDate
-                try db.save(record)
+                // A failed bookkeeping save does not make the
+                // validated file bad; never delete it for that.
+                try? db.save(record)
             }
             return record
         } catch {
             record.state = .missing
-            try db.save(record)
-            if !leases.values.contains(record.id) { try removeFiles(record) }
+            // Only delete once the missing state is durable.
+            if (try? db.save(record)) != nil,
+               !leases.values.contains(record.id) {
+                try? removeFiles(record)
+            }
             return nil
         }
     }

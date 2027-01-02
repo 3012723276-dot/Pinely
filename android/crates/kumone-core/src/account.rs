@@ -9,44 +9,93 @@ use crate::{
     search::SearchTrack,
 };
 
+/// Decode failures for NetEase account/playlist responses.
+///
+/// `Display` is the user-facing text the FFI layer forwards to the UI, so it
+/// stays human-readable Chinese; the raw serde detail is kept in the variant
+/// payload and exposed via [`ApiDecodeError::detail`] for logs/diagnostics
+/// instead of being shown to the user.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ApiDecodeError {
-    #[error("failed to decode NetEase response: {0}")]
+    #[error("网易云数据解析失败，请稍后重试")]
     Decode(String),
-    #[error("NetEase request failed with code {code}: {message}")]
+    #[error("网易云请求失败（{code}）：{message}")]
     Business { code: i64, message: String },
-    #[error("NetEase response is missing {0}")]
+    #[error("网易云数据不完整，请稍后重试")]
     Missing(&'static str),
+}
+
+impl ApiDecodeError {
+    /// Internal detail (serde message / missing field name), for logs only.
+    #[must_use]
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Decode(detail) => Some(detail.clone()),
+            Self::Missing(field) => Some(format!("missing field: {field}")),
+            Self::Business { .. } => None,
+        }
+    }
+
+    /// Stable classification for UI state mapping.
+    #[must_use]
+    pub fn class(&self) -> crate::errors::ErrorClass {
+        match self {
+            Self::Decode(_) | Self::Missing(_) => crate::errors::ErrorClass::Decoding,
+            Self::Business { code, message } => {
+                crate::errors::classify_business_code(*code, message)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::i64_lenient")]
     pub user_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::string_lenient")]
     pub nickname: String,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     pub avatar_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     pub background_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     pub signature: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::i64_lenient")]
     pub vip_type: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::i64_lenient")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::string_lenient")]
     pub name: String,
+    // /personalized/playlist and /v1/discovery/recommend/resource name the
+    // cover `picUrl`; /user/playlist and playlist detail use `coverImgUrl`
+    // (iOS Models.swift decodes both). Without the alias the recommended
+    // playlists decoded with a null cover and fell back to placeholders.
+    #[serde(
+        default,
+        alias = "picUrl",
+        deserialize_with = "crate::decode::option_string_lenient"
+    )]
     pub cover_img_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::i64_lenient")]
     pub track_count: i64,
-    #[serde(default)]
+    // NetEase sends this as a float (e.g. 25704353800.0) for popular
+    // playlists; strict i64 decoding used to fail the whole explore page.
+    // Some endpoints also spell it `playcount` (lowercase c), as iOS handles.
+    #[serde(
+        default,
+        alias = "playcount",
+        deserialize_with = "crate::decode::i64_lenient"
+    )]
     pub play_count: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::bool_lenient")]
     pub subscribed: bool,
+    #[serde(default, deserialize_with = "crate::decode::option_lenient")]
     pub creator: Option<UserProfile>,
 }
 
@@ -70,9 +119,14 @@ pub struct QrCheckResult {
 
 #[derive(Debug, Deserialize)]
 struct CodeEnvelope {
-    #[serde(default)]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     msg: Option<String>,
 }
 
@@ -97,66 +151,92 @@ impl CodeEnvelope {
 struct QrKeyEnvelope {
     #[serde(flatten)]
     base: CodeEnvelope,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     unikey: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct QrCheckEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::i64_lenient")]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     nickname: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     avatar_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AccountEnvelope {
-    #[serde(default)]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_lenient")]
     profile: Option<UserProfile>,
 }
 
 #[derive(Debug, Deserialize)]
 struct UserPlaylistsEnvelope {
-    #[serde(default = "ok_code")]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::vec_lenient")]
     playlist: Vec<PlaylistSummary>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PersonalizedEnvelope {
-    #[serde(default = "ok_code")]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::vec_lenient")]
     result: Vec<PlaylistSummary>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RecommendResourceEnvelope {
-    #[serde(default = "ok_code")]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::vec_lenient")]
     recommend: Vec<PlaylistSummary>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DailySongsBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::vec_lenient")]
     daily_songs: Vec<SearchTrack>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DailySongsEnvelope {
-    #[serde(default = "ok_code")]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_lenient")]
     data: Option<DailySongsBody>,
 }
 
@@ -164,15 +244,20 @@ struct DailySongsEnvelope {
 struct PlaylistDetailBody {
     #[serde(flatten)]
     summary: PlaylistSummary,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::decode::vec_lenient")]
     tracks: Vec<SearchTrack>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PlaylistDetailEnvelope {
-    #[serde(default = "ok_code")]
+    #[serde(
+        default = "ok_code",
+        deserialize_with = "crate::decode::i64_lenient_code"
+    )]
     code: i64,
+    #[serde(default, deserialize_with = "crate::decode::option_string_lenient")]
     message: Option<String>,
+    #[serde(default, deserialize_with = "crate::decode::option_lenient")]
     playlist: Option<PlaylistDetailBody>,
 }
 
@@ -385,6 +470,30 @@ mod tests {
         )
         .expect("playlists");
         assert_eq!(playlists[0].track_count, 12);
+        assert_eq!(playlists[0].cover_img_url.as_deref(), Some("https://cover"));
+    }
+
+    #[test]
+    fn recommended_playlists_decode_pic_url_cover_and_lowercase_playcount() {
+        // Regression: /personalized/playlist and
+        // /v1/discovery/recommend/resource name the cover `picUrl` (not
+        // `coverImgUrl`), so recommended playlists showed gradient
+        // placeholders; recommend/resource also spells play count
+        // `playcount`. iOS Models.swift decodes both spellings.
+        let personalized = decode_personalized_playlists_response(
+            r#"{"code":200,"result":[{"id":7,"name":"Hot","picUrl":"https://pic","playCount":100,"trackCount":12}]}"#,
+        )
+        .expect("personalized picUrl");
+        assert_eq!(personalized[0].cover_img_url.as_deref(), Some("https://pic"));
+        assert_eq!(personalized[0].play_count, 100);
+
+        let recommended = decode_recommend_resource_response(
+            r#"{"code":200,"recommend":[{"id":8,"name":"Daily","picUrl":"https://daily","playcount":25704353800.0,"trackCount":9}]}"#,
+        )
+        .expect("recommend picUrl");
+        assert_eq!(recommended[0].cover_img_url.as_deref(), Some("https://daily"));
+        assert_eq!(recommended[0].play_count, 25_704_353_800);
+        assert_eq!(recommended[0].track_count, 9);
     }
 
     #[test]
@@ -397,6 +506,50 @@ mod tests {
     }
 
     #[test]
+    fn personalized_playlists_survive_float_play_count() {
+        // Regression: NetEase sends playCount as 25704353800.0 for popular
+        // playlists, which used to fail the whole explore page.
+        let playlists = decode_personalized_playlists_response(
+            r#"{"code":200.0,"result":[{"id":7.0,"name":"Hot","playCount":25704353800.0,"trackCount":"42","subscribed":1,"creator":{"userId":"99","nickname":"DJ","vipType":null}},{"id":"8","name":"Quiet","playCount":null,"trackCount":null}]}"#,
+        )
+        .expect("float playCount must not fail the page");
+        assert_eq!(playlists[0].play_count, 25_704_353_800);
+        assert_eq!(playlists[0].track_count, 42);
+        assert_eq!(playlists[0].id, 7);
+        assert!(playlists[0].subscribed);
+        let creator = playlists[0].creator.as_ref().expect("creator");
+        assert_eq!(creator.user_id, 99);
+        assert_eq!(creator.vip_type, 0);
+        assert_eq!(playlists[1].id, 8);
+        assert_eq!(playlists[1].play_count, 0);
+        assert_eq!(playlists[1].track_count, 0);
+    }
+
+    #[test]
+    fn null_playlist_list_and_string_code_decode_as_empty() {
+        let playlists = decode_user_playlists_response(r#"{"code":"200","playlist":null}"#)
+            .expect("null playlist list is an empty list");
+        assert!(playlists.is_empty());
+    }
+
+    #[test]
+    fn decode_error_display_is_human_and_detail_is_separate() {
+        let error = decode_personalized_playlists_response("not json")
+            .expect_err("garbage body must error");
+        assert_eq!(error.to_string(), "网易云数据解析失败，请稍后重试");
+        // "not json" starts with 'n', so serde_json tries to parse `null`
+        // and reports "expected ident at line 1 column 2" — assert on the
+        // stable position suffix instead of serde's exact wording.
+        assert!(
+            error
+                .detail()
+                .is_some_and(|detail| detail.contains("at line 1")),
+            "serde detail stays available for logs"
+        );
+        assert_eq!(error.class(), crate::errors::ErrorClass::Decoding);
+    }
+
+    #[test]
     fn playlist_detail_decodes_embedded_tracks() {
         let playlist = decode_playlist_detail_response(
             r#"{"code":200,"playlist":{"id":7,"name":"Mix","trackCount":1,"tracks":[{"id":1,"name":"Song","ar":[],"al":{"id":0,"name":""},"dt":1000}]}}"#,
@@ -404,5 +557,18 @@ mod tests {
         .expect("playlist");
         assert_eq!(playlist.summary.name, "Mix");
         assert_eq!(playlist.tracks.len(), 1);
+    }
+
+    #[test]
+    fn playlist_detail_survives_float_fields_inside_flattened_summary() {
+        let playlist = decode_playlist_detail_response(
+            r#"{"code":200,"playlist":{"id":7,"name":"Mix","playCount":25704353800.0,"trackCount":"1","creator":null,"tracks":[{"id":"1","name":"Song","ar":null,"al":null,"dt":1000.0}]}}"#,
+        )
+        .expect("flattened summary tolerates float playCount");
+        assert_eq!(playlist.summary.play_count, 25_704_353_800);
+        assert_eq!(playlist.summary.creator, None);
+        assert_eq!(playlist.tracks[0].id, 1);
+        assert_eq!(playlist.tracks[0].duration_ms, 1000);
+        assert!(playlist.tracks[0].artists.is_empty());
     }
 }

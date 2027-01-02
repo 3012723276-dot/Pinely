@@ -220,20 +220,43 @@ struct PlatformTrackRow: View {
                 }
                 // Beta32: Soda full tracks resolve to a local
                 // decrypted file; copy it instead of downloading.
-                let ext = url.pathExtension.isEmpty
-                    ? "m4a" : url.pathExtension
+                let rawExt = url.pathExtension.lowercased()
+                let ext = (!rawExt.isEmpty && rawExt.count <= 5
+                           && rawExt.allSatisfy { $0.isLetter || $0.isNumber })
+                    ? rawExt : "m4a"
+                // Title/artist are server data: strip path separators
+                // and other filename-hostile characters.
+                let safeName = "\(ref.title) - \(ref.artist)"
+                    .components(separatedBy: CharacterSet(
+                        charactersIn: "/\\:*?\"<>|"))
+                    .joined(separator: "-")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 let named = FileManager.default.temporaryDirectory
                     .appendingPathComponent(
-                        "\(ref.title) - \(ref.artist).\(ext)")
+                        "\(safeName.isEmpty ? "audio" : safeName).\(ext)")
                 try? FileManager.default.removeItem(at: named)
+                defer { try? FileManager.default.removeItem(at: named) }
                 if url.isFileURL {
                     try FileManager.default.copyItem(
                         at: url, to: named)
                 } else {
-                    let (temp, _) = try await URLSession.shared
+                    let (temp, response) = try await URLSession.shared
                         .download(from: url)
+                    // A 404/403 body is not audio: never import it
+                    // into local music as a successful download.
+                    guard let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode) else {
+                        try? FileManager.default.removeItem(at: temp)
+                        throw QQMusicClient.ClientError.badResponse
+                    }
                     try FileManager.default.moveItem(at: temp,
                                                      to: named)
+                }
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: named.path)[.size]
+                    as? NSNumber)?.int64Value ?? 0
+                guard size > 0 else {
+                    throw QQMusicClient.ClientError.badResponse
                 }
                 _ = try await LocalMusicStore.shared
                     .importFiles([named])
@@ -619,6 +642,12 @@ struct PlatformPlaylistView: View {
     @State private var filter = ""
     @State private var showSearch = false
     @State private var searchFocused = false
+    #if os(iOS)
+    /// 批量添加到歌单多选：目标只能是本地歌单。
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
+    @State private var showBatchPicker = false
+    #endif
 
     private var filteredTracks: [PlatformTrackRef] {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -715,11 +744,29 @@ struct PlatformPlaylistView: View {
                         Section {
                             ForEach(filteredTracks) { ref in
                                 Button {
+                                    #if os(iOS)
+                                    if batchSelecting {
+                                        toggleBatchSelection(ref)
+                                    } else {
+                                        play(ref)
+                                    }
+                                    #else
                                     play(ref)
+                                    #endif
                                 } label: {
-                                    PlatformTrackRow(
-                                        ref: ref, showsBadge: false,
-                                        likedHeart: isLiked)
+                                    HStack(spacing: 0) {
+                                        #if os(iOS)
+                                        if batchSelecting {
+                                            BatchSelectionCircle(
+                                                selected: batchSelectedKeys
+                                                    .contains(batchKey(ref)))
+                                                .frame(width: 36)
+                                        }
+                                        #endif
+                                        PlatformTrackRow(
+                                            ref: ref, showsBadge: false,
+                                            likedHeart: isLiked)
+                                    }
                                 }
                                 .buttonStyle(.plain)
                                 .listRowInsets(EdgeInsets(
@@ -770,6 +817,15 @@ struct PlatformPlaylistView: View {
                                   systemImage: "square.and.arrow.down")
                                 .foregroundStyle(.primary)
                         }
+                        #if os(iOS)
+                        Button {
+                            batchSelectedKeys = []
+                            batchSelecting = true
+                        } label: {
+                            Label("批量添加", systemImage: "checklist")
+                                .foregroundStyle(.primary)
+                        }
+                        #endif
                     } label: {
                         Label("更多", systemImage: "ellipsis")
                             .foregroundStyle(.primary)
@@ -778,8 +834,65 @@ struct PlatformPlaylistView: View {
                 }
             }
         }
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom) {
+            if batchSelecting {
+                BatchAddSelectionBar(
+                    selectedCount: batchSelectedKeys.count,
+                    allSelected: batchAllShownSelected,
+                    onToggleSelectAll: toggleBatchSelectAll,
+                    onAdd: { showBatchPicker = true },
+                    onDone: endBatchSelecting)
+            }
+        }
+        .sheet(isPresented: $showBatchPicker) {
+            BatchAddLocalPlaylistPickerSheet(
+                tracks: batchSelectedTracks,
+                onFinished: endBatchSelecting)
+        }
+        #endif
         .task { await load() }
     }
+
+    #if os(iOS)
+    private func batchKey(_ ref: PlatformTrackRef) -> String {
+        LocalPlaylistEntry.identityKey(for: Track(platformRef: ref))
+    }
+
+    private func toggleBatchSelection(_ ref: PlatformTrackRef) {
+        let key = batchKey(ref)
+        if batchSelectedKeys.contains(key) {
+            batchSelectedKeys.remove(key)
+        } else {
+            batchSelectedKeys.insert(key)
+        }
+    }
+
+    private var batchSelectedTracks: [Track] {
+        tracks.filter { batchSelectedKeys.contains(batchKey($0)) }
+            .map { Track(platformRef: $0) }
+    }
+
+    private var batchAllShownSelected: Bool {
+        !filteredTracks.isEmpty && filteredTracks.allSatisfy {
+            batchSelectedKeys.contains(batchKey($0))
+        }
+    }
+
+    private func toggleBatchSelectAll() {
+        let shownKeys = filteredTracks.map { batchKey($0) }
+        if batchAllShownSelected {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
+    }
+    #endif
 
     private var showsTrackCoverFlow: Bool {
         #if os(iOS)
@@ -787,7 +900,7 @@ struct PlatformPlaylistView: View {
         // the list so the search field and results are visible,
         // same as NetEase's playlist page.
         settings.coverFlowEnabled && verticalSizeClass == .compact
-            && !showSearch
+            && !showSearch && !batchSelecting
         #else
         false
         #endif

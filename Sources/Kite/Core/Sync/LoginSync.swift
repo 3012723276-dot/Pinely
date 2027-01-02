@@ -63,8 +63,13 @@ final class LoginSync {
         let (newFile, newKey) = try await Task.detached(priority: .userInitiated) {
             try LoginKeyFile.make(passphrase: passphrase)
         }.value
-        try await repository.writeLoginKey(newFile, connectionID: connectionID)
+        // Save locally first: if the keychain write fails, the
+        // folder's remote key must not already be replaced by one
+        // this device cannot unlock. A remote failure after a local
+        // save only leaves an orphan local secret, overwritten by
+        // the next createKey attempt.
         try keyStore.save(newKey.secret, newKey.id)
+        try await repository.writeLoginKey(newFile, connectionID: connectionID)
         keyFile = newFile
         key = newKey
     }

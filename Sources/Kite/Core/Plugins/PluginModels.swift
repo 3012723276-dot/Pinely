@@ -61,13 +61,16 @@ struct PluginManifest: Codable, Hashable {
          description: String? = nil, homepage: String? = nil,
          capabilities: [PluginCapability] = [.audioSource], apiVersion: Int = 1) {
         self.id = Self.sanitizedID(id, fallbackName: name)
-        self.name = name.isEmpty ? self.id : name
-        self.version = version.isEmpty ? "1.0" : version
-        self.author = author
-        self.description = description
-        self.homepage = homepage
-        self.capabilities = capabilities
-        self.apiVersion = apiVersion
+        self.name = name.isEmpty ? self.id : String(name.prefix(128))
+        self.version = version.isEmpty ? "1.0" : String(version.prefix(32))
+        self.author = String(author.prefix(128))
+        self.description = description.map { String($0.prefix(512)) }
+        self.homepage = homepage.map { String($0.prefix(512)) }
+        var seen = Set<PluginCapability>()
+        let uniqueCapabilities = capabilities.filter { seen.insert($0).inserted }
+        self.capabilities = uniqueCapabilities.isEmpty
+            ? [.audioSource] : uniqueCapabilities
+        self.apiVersion = min(max(apiVersion, 0), 1000)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -81,23 +84,29 @@ struct PluginManifest: Codable, Hashable {
         let name = (try? container.decode(String.self, forKey: .name)) ?? ""
         let rawID = (try? container.decode(String.self, forKey: .id)) ?? ""
         id = Self.sanitizedID(rawID, fallbackName: name)
-        self.name = name.isEmpty ? id : name
+        self.name = name.isEmpty ? id : String(name.prefix(128))
         if let version = try? container.decode(String.self, forKey: .version), !version.isEmpty {
-            self.version = version
-        } else if let version = try? container.decode(Double.self, forKey: .version) {
-            self.version = String(version)
+            self.version = String(version.prefix(32))
+        } else if let version = try? container.decode(Double.self, forKey: .version),
+                  version.isFinite {
+            self.version = String(String(version).prefix(32))
         } else {
             version = "1.0"
         }
-        author = (try? container.decode(String.self, forKey: .author)) ?? ""
-        description = try? container.decode(String.self, forKey: .description)
-        homepage = try? container.decode(String.self, forKey: .homepage)
+        author = String(
+            ((try? container.decode(String.self, forKey: .author)) ?? "")
+                .prefix(128))
+        description = (try? container.decode(String.self, forKey: .description))
+            .map { String($0.prefix(512)) }
+        homepage = (try? container.decode(String.self, forKey: .homepage))
+            .map { String($0.prefix(512)) }
         let rawCapabilities = (try? container.decode([String].self, forKey: .capabilities)) ?? []
         var seen = Set<PluginCapability>()
         capabilities = rawCapabilities.compactMap(PluginCapability.init(rawValue:))
             .filter { seen.insert($0).inserted }
         if capabilities.isEmpty { capabilities = [.audioSource] }
-        apiVersion = (try? container.decode(Int.self, forKey: .apiVersion)) ?? 1
+        apiVersion = min(max(
+            (try? container.decode(Int.self, forKey: .apiVersion)) ?? 1, 0), 1000)
     }
 
     /// File-system-safe identifier: lowercase ASCII letters, digits, `.`,
@@ -206,7 +215,8 @@ struct PluginManifest: Codable, Hashable {
             let parts = trimmed.dropFirst().split(separator: " ", maxSplits: 1)
             guard parts.count == 2 else { continue }
             let key = parts[0].lowercased()
-            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            let value = String(
+                parts[1].trimmingCharacters(in: .whitespaces).prefix(512))
             if fields[key] == nil, !value.isEmpty {
                 fields[key] = value
             }
@@ -225,6 +235,28 @@ struct InstalledPlugin: Codable, Identifiable, Hashable {
     var installedAt: Date
 
     var id: String { manifest.id }
+
+    private enum CodingKeys: String, CodingKey {
+        case manifest, origin, fileName, isEnabled, installedAt
+    }
+}
+
+extension InstalledPlugin {
+
+    /// The index file is untrusted input: `fileName` is
+    /// always repaired to `<id>.js` so a crafted index
+    /// cannot point script reads/deletes outside the
+    /// plugins directory.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        manifest = try container.decode(PluginManifest.self, forKey: .manifest)
+        origin = (try? container.decode(PluginOrigin.self, forKey: .origin))
+            ?? .lxCustomSource
+        fileName = "\(manifest.id).js"
+        isEnabled = (try? container.decode(Bool.self, forKey: .isEnabled)) ?? false
+        installedAt = (try? container.decode(Date.self, forKey: .installedAt))
+            ?? Date()
+    }
 }
 
 /// A stream URL a plugin resolved for a track.
@@ -278,12 +310,21 @@ struct PlatformTrackRef: Codable, Hashable, Identifiable {
         platformID = (try? c.decode(String.self, forKey: .platformID)) ?? ""
         trackID = (try? c.decode(String.self, forKey: .trackID))
             ?? (try? c.decode(Int.self, forKey: .trackID)).map(String.init) ?? ""
-        title = (try? c.decode(String.self, forKey: .title)) ?? ""
-        artist = (try? c.decode(String.self, forKey: .artist)) ?? ""
-        album = try? c.decode(String.self, forKey: .album)
-        durationMS = try? c.decode(Int.self, forKey: .durationMS)
+        title = String(((try? c.decode(String.self, forKey: .title)) ?? "").prefix(512))
+        artist = String(((try? c.decode(String.self, forKey: .artist)) ?? "").prefix(512))
+        album = (try? c.decode(String.self, forKey: .album))
+            .map { String($0.prefix(512)) }
+        durationMS = (try? c.decode(Int.self, forKey: .durationMS))
+            .map { min(max($0, 0), 86_400_000) }
         coverURL = try? c.decode(String.self, forKey: .coverURL)
-        extra = try? c.decode([String: String].self, forKey: .extra)
+        extra = (try? c.decode([String: String].self, forKey: .extra))
+            .map { dict in
+                Dictionary(
+                    dict.prefix(32).map {
+                        (String($0.key.prefix(64)), String($0.value.prefix(512)))
+                    },
+                    uniquingKeysWith: { first, _ in first })
+            }
     }
 }
 
@@ -322,7 +363,8 @@ struct PlatformPlaylistRef: Codable, Hashable, Identifiable {
             ?? (try? c.decode(Int.self, forKey: .playlistID)).map(String.init) ?? ""
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         coverURL = try? c.decode(String.self, forKey: .coverURL)
-        trackCount = try? c.decode(Int.self, forKey: .trackCount)
+        trackCount = (try? c.decode(Int.self, forKey: .trackCount))
+            .map { min(max($0, 0), 1_000_000) }
         artistName = try? c.decode(String.self, forKey: .artistName)
     }
 }
@@ -411,10 +453,14 @@ struct PlatformSearchResult: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        tracks = (try? container.decode([PlatformTrackRef].self, forKey: .tracks)) ?? []
-        playlists = (try? container.decode([PlatformPlaylistRef].self, forKey: .playlists)) ?? []
-        artists = (try? container.decode([PlatformArtistRef].self, forKey: .artists)) ?? []
-        albums = (try? container.decode([PlatformPlaylistRef].self, forKey: .albums)) ?? []
+        tracks = Array(((try? container.decode(
+            [PlatformTrackRef].self, forKey: .tracks)) ?? []).prefix(500))
+        playlists = Array(((try? container.decode(
+            [PlatformPlaylistRef].self, forKey: .playlists)) ?? []).prefix(500))
+        artists = Array(((try? container.decode(
+            [PlatformArtistRef].self, forKey: .artists)) ?? []).prefix(500))
+        albums = Array(((try? container.decode(
+            [PlatformPlaylistRef].self, forKey: .albums)) ?? []).prefix(500))
         hasMore = (try? container.decode(Bool.self, forKey: .hasMore)) ?? false
     }
 }
@@ -442,7 +488,8 @@ struct PlatformPlaylistResult: Codable, Hashable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         playlist = try? container.decode(PlatformPlaylistRef.self, forKey: .playlist)
-        tracks = (try? container.decode([PlatformTrackRef].self, forKey: .tracks)) ?? []
+        tracks = Array(((try? container.decode(
+            [PlatformTrackRef].self, forKey: .tracks)) ?? []).prefix(2_000))
         hasMore = (try? container.decode(Bool.self, forKey: .hasMore)) ?? false
     }
 }
@@ -478,8 +525,11 @@ struct PlatformComment: Codable, Hashable, Identifiable {
         author = (try? container.decode(String.self, forKey: .author)) ?? ""
         avatarURL = try? container.decode(String.self, forKey: .avatarURL)
         content = (try? container.decode(String.self, forKey: .content)) ?? ""
-        likedCount = (try? container.decode(Int.self, forKey: .likedCount)) ?? 0
-        timeMS = try? container.decode(Int64.self, forKey: .timeMS)
+        likedCount = min(max(
+            (try? container.decode(Int.self, forKey: .likedCount)) ?? 0, 0),
+            1_000_000_000)
+        timeMS = (try? container.decode(Int64.self, forKey: .timeMS))
+            .map { min(max($0, 0), 4_102_444_800_000) }
     }
 }
 
@@ -504,8 +554,11 @@ struct PlatformCommentsResult: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        comments = (try? container.decode([PlatformComment].self, forKey: .comments)) ?? []
-        total = (try? container.decode(Int.self, forKey: .total)) ?? comments.count
+        comments = Array(((try? container.decode(
+            [PlatformComment].self, forKey: .comments)) ?? []).prefix(500))
+        total = min(max(
+            (try? container.decode(Int.self, forKey: .total)) ?? comments.count,
+            0), 1_000_000_000)
         hasMore = (try? container.decode(Bool.self, forKey: .hasMore)) ?? false
     }
 }
@@ -539,9 +592,13 @@ struct PlatformLyricsResult: Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        lyric = (try? container.decode(String.self, forKey: .lyric)) ?? ""
-        translation = try? container.decode(String.self, forKey: .translation)
-        verbatim = try? container.decode(String.self, forKey: .verbatim)
+        lyric = String(
+            ((try? container.decode(String.self, forKey: .lyric)) ?? "")
+                .prefix(200_000))
+        translation = (try? container.decode(String.self, forKey: .translation))
+            .map { String($0.prefix(200_000)) }
+        verbatim = (try? container.decode(String.self, forKey: .verbatim))
+            .map { String($0.prefix(200_000)) }
     }
 }
 

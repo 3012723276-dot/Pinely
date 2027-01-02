@@ -22,28 +22,81 @@ import WebKit
 ///   a_bogus signature — if the empty body is purely signature
 ///   gating, this channel will also come back empty and callers
 ///   fall back to the native request and explicit errors.
+///
+/// Session hygiene: the cached web view is bound to one account
+/// id. Switching or signing out clears every cookie and all
+/// website data before the next fetch, so a stale session can
+/// never answer for the new (or no) account; luna_* car
+/// credential fields are never injected.
 @MainActor
 enum SodaWebBridge {
     enum BridgeError: Error {
         case empty
         case timeout
         case script(String)
+        case httpStatus(Int)
+        case untrustedURL
+        case signedOut
+        case accountChanged
     }
 
     private static var webView: WKWebView?
     private static var loaded = false
+    /// Account whose session is currently injected, if any.
+    private static var injectedAccountID: String?
+
+    /// Drops the injected session and all website data.
+    /// Called on sign-out / account removal, and internally
+    /// whenever the active account no longer matches the
+    /// injected one.
+    static func clearSession() async {
+        injectedAccountID = nil
+        guard let webView else { return }
+        webView.stopLoading()
+        let store = webView.configuration.websiteDataStore
+        let cookies = await store.httpCookieStore.allCookies()
+        for cookie in cookies {
+            await store.httpCookieStore.delete(cookie)
+        }
+        await store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast)
+        // Reload the blank same-origin page so no page state
+        // from the old session survives either.
+        webView.loadHTMLString(
+            "<!doctype html><html><body></body></html>",
+            baseURL: URL(string: "https://api.qishui.com/"))
+        try? await Task.sleep(for: .milliseconds(300))
+    }
 
     /// GET `url` through the hidden web view; returns body data.
-    /// Throws on empty body / timeout / JS failure so callers can
-    /// degrade to the native request.
+    /// Throws on empty body / non-2xx / timeout / JS failure /
+    /// untrusted host / signed-out so callers can degrade to
+    /// the native request instead of trusting an error page.
     static func fetch(_ url: URL) async throws -> Data {
+        guard PlatformAccountStore.isTrustedSodaURL(url) else {
+            throw BridgeError.untrustedURL
+        }
+        guard let accountID =
+                PlatformAccountStore.activeQishuiAccountID,
+              let cookie = PlatformAccountStore.storedQishuiCookie,
+              PlatformAccountStore.qishuiAccountID(cookie)
+                  == accountID
+                  || PlatformAccountStore.cookieFields(cookie)["uid_tt"]
+                      == nil
+        else {
+            // Signed out (or slot/cookie mismatch): purge any
+            // residue instead of fetching as the old identity.
+            await clearSession()
+            throw BridgeError.signedOut
+        }
         let view = try await readyWebView()
-        // Re-inject on every call: the cached web view outlives
-        // re-sign-ins, and stale cookies made playlist sync keep
-        // failing with the old session (Beta14).
-        if let cookie = PlatformAccountStore.storedQishuiCookie {
+        if injectedAccountID != accountID {
+            await clearSession()
             await injectCookies(cookie,
-                                into: view.configuration.websiteDataStore)
+                                into: view.configuration
+                                    .websiteDataStore)
+            injectedAccountID = accountID
         }
         let script = """
         const response = await fetch(url, {credentials: "include", \
@@ -71,11 +124,25 @@ enum SodaWebBridge {
         } catch {
             throw BridgeError.script(error.localizedDescription)
         }
+        // The account switched while the fetch was in flight:
+        // this body belongs to the old session, not the new
+        // account the caller now speaks for.
+        guard PlatformAccountStore.activeQishuiAccountID
+                == accountID else {
+            throw BridgeError.accountChanged
+        }
         guard let json = result as? String,
               let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
-              let body = object["body"] as? String, !body.isEmpty,
+              let status = (object["status"] as? NSNumber)?.intValue
+        else {
+            throw BridgeError.empty
+        }
+        guard (200..<300).contains(status) else {
+            throw BridgeError.httpStatus(status)
+        }
+        guard let body = object["body"] as? String, !body.isEmpty,
               let bodyData = body.data(using: .utf8) else {
             throw BridgeError.empty
         }
@@ -92,11 +159,10 @@ enum SodaWebBridge {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) "
             + "Chrome/120.0 Safari/537.36"
-        if let cookie = PlatformAccountStore.storedQishuiCookie {
-            await injectCookies(cookie, into: configuration.websiteDataStore)
-        }
         // Same-origin blank page on the API host: fetch then needs
         // no CORS grant and carries the injected cookies.
+        // Cookies are injected by fetch() after the account
+        // check, never here.
         view.loadHTMLString("<!doctype html><html><body></body></html>",
                             baseURL: URL(string: "https://api.qishui.com/"))
         // Give the blank page a moment to commit; callAsyncJavaScript
@@ -109,12 +175,8 @@ enum SodaWebBridge {
 
     private static func injectCookies(_ header: String,
                                       into store: WKWebsiteDataStore) async {
-        for pair in header.split(separator: ";") {
-            let parts = pair.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            let name = parts[0].trimmingCharacters(in: .whitespaces)
-            let value = parts[1].trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
+        for (name, value) in PlatformAccountStore.cookieFields(header)
+        where !name.hasPrefix("luna_") {
             for domain in [".qishui.com", ".douyin.com"] {
                 if let cookie = HTTPCookie(properties: [
                     .name: name, .value: value, .domain: domain,

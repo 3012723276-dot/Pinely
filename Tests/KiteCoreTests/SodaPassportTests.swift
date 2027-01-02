@@ -146,6 +146,39 @@ struct SodaPassportTests {
         #expect(Set(order).count == order.count)
         #expect(order.count
             == SettingsManager.defaultAudioSourceOrder.count)
+        // 2027-01-02: default order matches Android, and
+        // only an untouched old default migrates — a
+        // hand-sorted order is never overwritten.
+        #expect(SettingsManager.defaultAudioSourceOrder == [
+            "builtin:qqmusic", "builtin:qishui",
+            "plugin:bundled-xinghai-qs",
+            "plugin:bundled-dialen", "builtin:pyncmd",
+            "builtin:kugouKuwo",
+        ])
+        let migrated = SettingsManager
+            .migratedBundledDefaultAudioSourceOrder([
+                "builtin:qqmusic", "builtin:qishui",
+                "builtin:pyncmd", "plugin:bundled-dialen",
+                "plugin:my-imported-source",
+                "plugin:bundled-xinghai-qs",
+                "builtin:kugouKuwo",
+            ])
+        #expect(migrated == [
+            "builtin:qqmusic", "builtin:qishui",
+            "plugin:bundled-xinghai-qs",
+            "plugin:bundled-dialen",
+            "plugin:my-imported-source",
+            "builtin:pyncmd", "builtin:kugouKuwo",
+        ])
+        let handSorted = [
+            "plugin:bundled-dialen", "builtin:qqmusic",
+            "builtin:qishui", "builtin:pyncmd",
+            "plugin:bundled-xinghai-qs",
+            "builtin:kugouKuwo",
+        ]
+        #expect(SettingsManager
+            .migratedBundledDefaultAudioSourceOrder(
+                handSorted) == handSorted)
         // Beta32: imported plugin sources sync into
         // 查看音源 — a newly imported one lands before
         // 酷狗/酷我， keeps a user-sorted place once it

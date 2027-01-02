@@ -182,6 +182,10 @@ struct PlaylistDetailView: View {
     #if os(iOS)
     @State private var showSearch = false
     @State private var searchFocused = false
+    /// 批量添加到歌单多选：目标只能是本地歌单。
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
+    @State private var showBatchPicker = false
     #endif
 
     /// 从任何入口进来都认：入口没传 isLikedList 时，靠歌单
@@ -216,7 +220,7 @@ struct PlaylistDetailView: View {
     private var showsTrackCoverFlow: Bool {
         #if os(iOS)
         settings.coverFlowEnabled && verticalSizeClass == .compact
-            && !isSearchActive
+            && !isSearchActive && !batchSelecting
         #else
         false
         #endif
@@ -268,6 +272,13 @@ struct PlaylistDetailView: View {
                                     Label("在歌单内查找", systemImage: "magnifyingglass")
                                         .foregroundStyle(.primary)
                                 }
+                                Button {
+                                    batchSelectedKeys = []
+                                    batchSelecting = true
+                                } label: {
+                                    Label("批量添加", systemImage: "checklist")
+                                        .foregroundStyle(.primary)
+                                }
                                 Menu {
                                     Picker("排序方式", selection: $model.sortOrder) {
                                         ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
@@ -290,6 +301,39 @@ struct PlaylistDetailView: View {
                 }
         }
     }
+
+    #if os(iOS)
+    private var batchSelectedTracks: [Track] {
+        model.tracks.filter {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private var batchAllShownSelected: Bool {
+        let shown = model.filteredTracks
+        return !shown.isEmpty && shown.allSatisfy {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private func toggleBatchSelectAll() {
+        let shownKeys = model.filteredTracks.map {
+            LocalPlaylistEntry.identityKey(for: $0)
+        }
+        if batchAllShownSelected {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
+    }
+    #endif
 
     private func loadPlaylist() async {
         await model.load(allowNetwork: !downloads.network.isKnown || downloads.network.connected,
@@ -346,6 +390,21 @@ struct PlaylistDetailView: View {
         .navigationTitle(isSearchActive ? AppLanguageBundle.localizedString("搜索歌单内歌曲") : (showsTrackCoverFlow ? (model.detail?.name ?? "") : ""))
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom) {
+            if batchSelecting {
+                BatchAddSelectionBar(
+                    selectedCount: batchSelectedKeys.count,
+                    allSelected: batchAllShownSelected,
+                    onToggleSelectAll: toggleBatchSelectAll,
+                    onAdd: { showBatchPicker = true },
+                    onDone: endBatchSelecting)
+            }
+        }
+        .sheet(isPresented: $showBatchPicker) {
+            BatchAddLocalPlaylistPickerSheet(
+                tracks: batchSelectedTracks,
+                onFinished: endBatchSelecting)
+        }
         #endif
     }
 
@@ -403,6 +462,9 @@ struct PlaylistDetailView: View {
             onRecommendationReduced: { model.replaceRecommendation($0, with: $1) },
             layout: resolvedLayout
         )
+        #if os(iOS)
+        .batchSelectionKeys(batchSelecting ? $batchSelectedKeys : nil)
+        #endif
     }
 
     @ViewBuilder

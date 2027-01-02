@@ -54,7 +54,12 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
         )
         guard let object = try JSONSerialization.jsonObject(with: streamData) as? [String: Any],
               let urlString = (object["url"] as? [String])?.first,
-              let url = URL(string: urlString)
+              let url = URL(string: urlString),
+              !UnblockService.hasTrialMarker(object),
+              !UnblockService.isLikelyTrialURL(url),
+              !UnblockService.isTrialDuration(
+                trackDurationMS: track.durationMS,
+                declaredMS: UnblockService.declaredDurationMS(object))
         else { throw AudioSourceProviderError.invalidResponse }
 
         return ResolvedAudioSource(id: id, displayName: displayName, url: url)

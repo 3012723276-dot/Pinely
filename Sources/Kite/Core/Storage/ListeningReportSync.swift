@@ -207,7 +207,7 @@ enum ListeningReportSync {
         var artistSeconds: [String: Int] = [:]
         var ranked: [ListeningStatsStore.RankedTrack] = []
         for row in usable {
-            let seconds = row.plays * row.track.durationMS / 1000
+            let seconds = Int(min(Double(min(row.plays, 1_000_000)) * Double(min(max(row.track.durationMS, 0), 86_400_000)) / 1000, 1e12))
             ranked.append(ListeningStatsStore.RankedTrack(
                 trackID: row.track.id, name: row.track.name,
                 artistNames: row.track.artistNames,
@@ -216,8 +216,8 @@ enum ListeningReportSync {
                 platform: platform, track: row.track))
             for artist in row.track.artistNames
                 .components(separatedBy: " / ") where !artist.isEmpty {
-                artistPlays[artist, default: 0] += row.plays
-                artistSeconds[artist, default: 0] += seconds
+                artistPlays[artist, default: 0] += min(row.plays, 1_000_000)
+                artistSeconds[artist, default: 0] = min(artistSeconds[artist, default: 0] + seconds, Int.max / 4)
             }
         }
         ranked.sort { ($0.plays, $0.seconds) > ($1.plays, $1.seconds) }

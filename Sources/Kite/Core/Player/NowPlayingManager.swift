@@ -68,7 +68,12 @@ final class NowPlayingManager {
         center.likeCommand.localizedTitle = String(localized: "喜欢")
         center.likeCommand.localizedShortTitle = String(localized: "喜欢")
         center.likeCommand.addTarget { [weak player] _ in
-            guard let track = player?.currentTrack else { return .noActionableNowPlayingItem }
+            // The like endpoint is NetEase's: a QQ/汽水/plugin
+            // track's synthetic id (or a local file's hash id)
+            // must never be sent to it.
+            guard let track = player?.currentTrack,
+                  track.platformRef == nil, !track.isLocal
+            else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 await AccountStore.shared.toggleLike(trackID: track.id)
                 NowPlayingManager.shared.refreshLikeState()
@@ -233,33 +238,39 @@ final class NowPlayingManager {
 
     /// Reflects the current track's hearted state on the like command.
     func refreshLikeState() {
-        guard let track = player?.currentTrack else {
-            MPRemoteCommandCenter.shared().likeCommand.isActive = false
+        let command = MPRemoteCommandCenter.shared().likeCommand
+        guard let track = player?.currentTrack,
+              track.platformRef == nil, !track.isLocal else {
+            command.isActive = false
+            command.isEnabled = false
             return
         }
-        MPRemoteCommandCenter.shared().likeCommand.isActive =
-            AccountStore.shared.isLiked(track.id)
+        command.isEnabled = true
+        command.isActive = AccountStore.shared.isLiked(track.id)
     }
 
-    func updateMetadata(for track: Track, duration: TimeInterval) {
+    func updateMetadata(for track: Track, duration: TimeInterval,
+                        elapsed: TimeInterval = 0,
+                        rate: Double = 1) {
         metadataTrack = track
-        lastElapsedValue = 0
+        lastElapsedValue = elapsed
         lastElapsedStamp = Date()
-        lastRate = 0
+        lastRate = rate
         lastPushedSignature = ""
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: rate,
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = .playing
+        MPNowPlayingInfoCenter.default().playbackState =
+            rate > 0 ? .playing : .paused
         refreshLikeState()
         refreshSystemLyrics()
 
@@ -269,7 +280,8 @@ final class NowPlayingManager {
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled,
+                      self.metadataTrack?.id == track.id else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info

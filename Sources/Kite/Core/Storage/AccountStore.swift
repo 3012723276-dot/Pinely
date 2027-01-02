@@ -174,14 +174,63 @@ final class AccountStore: ObservableObject {
 
     /// Revoke by default. A login another device still offers is kept alive
     /// for it; sync still withdraws this device's record after sign-out.
+    /// Signing out also deletes this account's saved slot: keeping
+    /// it left the account listed as signed in (and one tap from
+    /// silently signing back in) after an explicit logout. The
+    /// slot goes only after the live cookies are cleared, so a
+    /// failed clear leaves the login fully intact; a failed slot
+    /// deletion is thrown after local sign-out so the caller
+    /// reports it instead of claiming a clean logout.
     func logout() async throws {
         let cookies = NeteaseClient.shared.authenticationCookies()
-        let revokeSession = SyncService.shared.shouldRevokeLoginSession(accountID: authenticatedAccountID)
+        let accountID = authenticatedAccountID
+        let revokeSession = SyncService.shared.shouldRevokeLoginSession(accountID: accountID)
         try NeteaseClient.shared.clearAuthCookies()
         bootstrapGeneration += 1
         AccountSnapshotStorage.shared.clear()
         applyProfile(nil, binding: nil)
+        let slotRemoved = accountID.map {
+            PlatformAccountStore.shared.removeNeteaseAccount(userID: $0)
+        } ?? true
         if revokeSession { try await NeteaseAPI.logout(detachedCookies: cookies) }
+        if !slotRemoved { throw PlatformAccountStore.AccountError.keychainFailed }
+    }
+
+    /// Switches the live NetEase login to a saved slot. The
+    /// slot's MUSIC_U is verified against the server in
+    /// isolation first and must belong to `userID`: a planted
+    /// or mismatched cookie is refused with the current login
+    /// untouched, instead of signing in as whoever the cookie
+    /// really belongs to under the tapped account's name.
+    func switchNeteaseAccount(userID: Int) async throws {
+        guard userID > 0,
+              let cookies = PlatformAccountStore.shared
+                  .neteaseCookies(userID: userID),
+              cookies["MUSIC_U"]?.isEmpty == false
+        else { throw NeteaseAPIError.needLogin }
+        if authenticatedAccountID == userID { return }
+        let generation = bootstrapGeneration
+        let binding = NeteaseClient.shared.authenticationFingerprint
+        let candidate = NeteaseClient(configuration: .ephemeral, persistsCookies: false)
+        candidate.setCookies(cookies)
+        guard let verified = try await NeteaseAPI.userAccount(using: candidate),
+              verified.userId == userID
+        else {
+            throw NeteaseAPIError.business(
+                code: -1,
+                message: String(localized: "该账号的登录态与账号不符，已拒绝切换，请重新登录该账号"))
+        }
+        guard generation == bootstrapGeneration,
+              binding == NeteaseClient.shared.authenticationFingerprint
+        else { throw CancellationError() }
+        try NeteaseClient.shared.replaceAuthentication(with: candidate.authenticationCookies())
+        PlayerService.shared.suspendForAccountChange()
+        await bootstrap()
+        guard authenticatedAccountID == userID else {
+            throw NeteaseAPIError.business(
+                code: -1,
+                message: String(localized: "切换账号失败，请重试"))
+        }
     }
 
     /// Verify a received session in isolation. A failed or superseded import must

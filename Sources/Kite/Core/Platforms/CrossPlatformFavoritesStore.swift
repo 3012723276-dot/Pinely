@@ -14,13 +14,19 @@ final class CrossPlatformFavoritesStore: ObservableObject {
 
     private let directory: URL
     private var indexURL: URL { directory.appendingPathComponent("favorites.json") }
+    /// False when a corrupt index could not be quarantined: never
+    /// overwrite the only copy with the recovered/empty list.
+    private var safeToPersist = true
 
     init(directory: URL? = nil) {
         self.directory = directory
             ?? KitePaths.applicationSupport
                 .appendingPathComponent("Platforms", isDirectory: true)
-        favorites = Self.load(from: self.directory
-            .appendingPathComponent("favorites.json"))
+        let loaded = ResilientJSON.loadArray(
+            PlatformTrackRef.self,
+            from: self.directory.appendingPathComponent("favorites.json"))
+        favorites = Self.deduplicated(loaded.elements)
+        safeToPersist = loaded.safeToPersist
     }
 
     func contains(_ ref: PlatformTrackRef) -> Bool {
@@ -52,14 +58,8 @@ final class CrossPlatformFavoritesStore: ObservableObject {
         return refs.filter { seen.insert($0.id).inserted }
     }
 
-    private static func load(from url: URL) -> [PlatformTrackRef] {
-        guard let data = try? Data(contentsOf: url),
-              let refs = try? JSONDecoder().decode([PlatformTrackRef].self, from: data)
-        else { return [] }
-        return deduplicated(refs)
-    }
-
     private func persist() {
+        guard safeToPersist else { return }
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)

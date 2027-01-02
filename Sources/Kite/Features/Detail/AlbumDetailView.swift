@@ -16,6 +16,12 @@ struct AlbumDetailView: View {
     @State private var filter = ""
     @State private var showSearch = false
     @State private var searchFocused = false
+    #if os(iOS)
+    /// 批量添加到歌单多选：目标只能是本地歌单。
+    @State private var batchSelecting = false
+    @State private var batchSelectedKeys: Set<String> = []
+    @State private var showBatchPicker = false
+    #endif
 
     private var isFiltering: Bool {
         showSearch
@@ -77,6 +83,13 @@ struct AlbumDetailView: View {
                                   systemImage: "magnifyingglass")
                                 .foregroundStyle(.primary)
                         }
+                        Button {
+                            batchSelectedKeys = []
+                            batchSelecting = true
+                        } label: {
+                            Label("批量添加", systemImage: "checklist")
+                                .foregroundStyle(.primary)
+                        }
                     } label: {
                         Label("更多", systemImage: "ellipsis")
                             .foregroundStyle(.primary)
@@ -102,6 +115,7 @@ struct AlbumDetailView: View {
         #if os(iOS)
         settings.coverFlowEnabled && verticalSizeClass == .compact
             && album != nil && !tracks.isEmpty && !showSearch
+            && !batchSelecting
         #else
         false
         #endif
@@ -125,6 +139,38 @@ struct AlbumDetailView: View {
             listContent
         }
     }
+
+    #if os(iOS)
+    private var batchSelectedTracks: [Track] {
+        tracks.filter {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private var batchAllShownSelected: Bool {
+        !filteredTracks.isEmpty && filteredTracks.allSatisfy {
+            batchSelectedKeys.contains(
+                LocalPlaylistEntry.identityKey(for: $0))
+        }
+    }
+
+    private func toggleBatchSelectAll() {
+        let shownKeys = filteredTracks.map {
+            LocalPlaylistEntry.identityKey(for: $0)
+        }
+        if batchAllShownSelected {
+            batchSelectedKeys.subtract(shownKeys)
+        } else {
+            batchSelectedKeys.formUnion(shownKeys)
+        }
+    }
+
+    private func endBatchSelecting() {
+        batchSelecting = false
+        batchSelectedKeys = []
+    }
+    #endif
 
     private var listContent: some View {
         TrackListScrollView(trackIDs: filteredTracks.map(\.id), spacing: isCompact ? 16 : 20) {
@@ -180,6 +226,9 @@ struct AlbumDetailView: View {
         } rows: { layout in
             TrackListView(tracks: filteredTracks, source: .album(albumID),
                           context: album.map { .album(id: albumID, name: $0.name) }, layout: layout)
+            #if os(iOS)
+            .batchSelectionKeys(batchSelecting ? $batchSelectedKeys : nil)
+            #endif
                 .padding(.horizontal, isCompact ? 6 : Theme.Layout.contentInset - 10)
         } footer: {
             VStack(alignment: .leading, spacing: isCompact ? 16 : 20) {
@@ -216,6 +265,21 @@ struct AlbumDetailView: View {
             ? AppLanguageBundle.localizedString("搜索专辑内歌曲") : "")
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom) {
+            if batchSelecting {
+                BatchAddSelectionBar(
+                    selectedCount: batchSelectedKeys.count,
+                    allSelected: batchAllShownSelected,
+                    onToggleSelectAll: toggleBatchSelectAll,
+                    onAdd: { showBatchPicker = true },
+                    onDone: endBatchSelecting)
+            }
+        }
+        .sheet(isPresented: $showBatchPicker) {
+            BatchAddLocalPlaylistPickerSheet(
+                tracks: batchSelectedTracks,
+                onFinished: endBatchSelecting)
+        }
         #endif
     }
 

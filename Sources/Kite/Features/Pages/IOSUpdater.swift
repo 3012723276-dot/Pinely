@@ -1,4 +1,5 @@
 #if os(iOS)
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -99,6 +100,17 @@ final class IOSUpdater: NSObject, ObservableObject {
         Task {
             do {
                 let localURL = try await downloadIPA(from: ipaURL)
+                if let expected = release.ipaSHA256 {
+                    let data = try Data(contentsOf: localURL)
+                    let actual = SHA256.hash(data: data)
+                        .map { String(format: "%02x", $0) }.joined()
+                    guard actual == expected else {
+                        try? FileManager.default.removeItem(at: localURL)
+                        throw NSError(domain: "PinelyUpdater", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey:
+                                        String(localized: "下载的 IPA 校验失败，已删除，请重试")])
+                    }
+                }
                 phase = .readyToInstall(localURL)
                 share(localURL)
             } catch {

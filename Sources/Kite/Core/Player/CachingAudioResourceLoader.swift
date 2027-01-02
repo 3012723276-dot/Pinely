@@ -116,6 +116,9 @@ final class CachingAudioResourceLoader: NSObject {
     private let requestedQuality: String
     private let servedQuality: String?
     private let source: AudioCacheSource
+    /// Account scope this stream was resolved under; stamped
+    /// into the cache entry so another account cannot hit it.
+    private let accountScope: String?
     private let maximumCacheSizeMB: Int
     private let cache: AudioCache
     private let delegateQueue: OperationQueue
@@ -219,6 +222,7 @@ final class CachingAudioResourceLoader: NSObject {
         servedQuality: String?,
         source: AudioCacheSource,
         maximumCacheSizeMB: Int,
+        accountScope: String? = nil,
         cache: AudioCache = .shared,
         sessionConfiguration: URLSessionConfiguration = .default
     ) throws {
@@ -227,6 +231,7 @@ final class CachingAudioResourceLoader: NSObject {
         self.requestedQuality = requestedQuality
         self.servedQuality = servedQuality
         self.source = source
+        self.accountScope = accountScope
         self.maximumCacheSizeMB = maximumCacheSizeMB
         self.cache = cache
 
@@ -569,6 +574,7 @@ final class CachingAudioResourceLoader: NSObject {
         let requestedQuality = requestedQuality
         let servedQuality = servedQuality
         let source = source
+        let accountScope = accountScope
         let maximumCacheSizeMB = maximumCacheSizeMB
         let delegateQueue = delegateQueue
         guard let taskIdentifier = networkTask.task?.taskIdentifier else {
@@ -586,7 +592,8 @@ final class CachingAudioResourceLoader: NSObject {
                     servedQuality: servedQuality,
                     source: source,
                     fileExtension: fileExtension,
-                    maximumSizeMB: maximumCacheSizeMB
+                    maximumSizeMB: maximumCacheSizeMB,
+                    accountScope: accountScope
                 )
                 let fileHandle: FileHandle
                 do {

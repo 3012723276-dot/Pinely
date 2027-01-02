@@ -20,8 +20,11 @@ enum QQMusicClient {
     /// g_tk derived from the stored session key (p_skey/qm_keyst);
     /// 5381 when signed out. Signed requests need the real value.
     static var gTK: Int32 {
-        let fields = PlatformAccountStore.cookieFields(
-            PlatformAccountStore.storedQQCookie ?? "")
+        gTK(cookie: PlatformAccountStore.storedQQCookie ?? "")
+    }
+
+    static func gTK(cookie: String) -> Int32 {
+        let fields = PlatformAccountStore.cookieFields(cookie)
         for key in ["qm_keyst", "qqmusic_key", "p_skey", "skey"] {
             if let value = fields[key] { return QQQRLoginClient.gTK(value) }
         }
@@ -56,12 +59,20 @@ enum QQMusicClient {
     /// the desktop search module filters anonymous requests
     /// (is_filter < 0, empty lists) when these fields are missing.
     static func musicuComm() -> [String: Any] {
-        let uin = Int(PlatformAccountStore.storedQQUin ?? "") ?? 0
+        musicuComm(cookie: PlatformAccountStore.storedQQCookie ?? "")
+    }
+
+    /// Comm identity from one specific account's cookie, so
+    /// a queued report for account A never carries B's
+    /// uin/g_tk/authst after a switch.
+    static func musicuComm(cookie: String) -> [String: Any] {
+        let uin = Int(PlatformAccountStore.parseUin(cookie) ?? "") ?? 0
+        let token = gTK(cookie: cookie)
         return ["ct": 24, "cv": 4747474, "format": "json",
                 "inCharset": "utf-8", "outCharset": "utf-8",
                 "notice": 0, "platform": "yqq.json",
                 "needNewCode": 1, "uin": uin,
-                "g_tk_new_20200303": Int(gTK), "g_tk": Int(gTK)]
+                "g_tk_new_20200303": Int(token), "g_tk": Int(token)]
     }
 
     // MARK: - Search / browse
@@ -683,29 +694,35 @@ enum QQMusicClient {
     /// Last issued vkey per songMid, persisted so a play that
     /// finishes after an app restart can still report duration
     /// with it. Bounded; the just-added entry is never evicted.
+    /// Keyed by account + song: a vkey issued to account A
+    /// must not ride account B's listening-time report.
     static func cacheVkey(_ vkey: String?, songMid: String,
+                          uin: String? = nil,
                           defaults: UserDefaults = .standard) {
         guard let vkey, !vkey.isEmpty else { return }
+        let key = "\(uin ?? PlatformAccountStore.storedQQUin ?? ""):\(songMid)"
         vkeyCacheLock.lock()
         defer { vkeyCacheLock.unlock() }
         var cache = defaults.dictionary(forKey: vkeyCacheKey)
             as? [String: String] ?? [:]
-        cache[songMid] = vkey
+        cache[key] = vkey
         while cache.count > 200,
-              let victim = cache.keys.first(where: { $0 != songMid }) {
+              let victim = cache.keys.first(where: { $0 != key }) {
             cache.removeValue(forKey: victim)
         }
         defaults.set(cache, forKey: vkeyCacheKey)
     }
 
     static func cachedVkey(songMid: String,
+                           uin: String? = nil,
                            defaults: UserDefaults = .standard)
         -> String? {
+        let key = "\(uin ?? PlatformAccountStore.storedQQUin ?? ""):\(songMid)"
         vkeyCacheLock.lock()
         defer { vkeyCacheLock.unlock() }
         let cache = defaults.dictionary(forKey: vkeyCacheKey)
             as? [String: String] ?? [:]
-        return cache[songMid].flatMap { $0.isEmpty ? nil : $0 }
+        return cache[key].flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// vkey comm in the shape the web player sends (cv 0, not the
@@ -781,8 +798,9 @@ enum QQMusicClient {
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                 + "AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        guard let (_, response) = try? await URLSession.shared
-                .data(for: request),
+        guard url.scheme == "https",
+              let (_, response) = try? await PlatformAccountStore
+                .cookieFreeSession().data(for: request),
               let http = response as? HTTPURLResponse
         else { return false }
         return http.statusCode == 404 || http.statusCode == 410
@@ -904,6 +922,12 @@ enum QQMusicClient {
             + "/收藏\(merged.subscribed.count)")
         for line in merged.classificationBasis {
             await logInfo("QQ歌单分类依据 \(line)")
+        }
+        // Switched mid-flight: these are the old account's
+        // playlists; handing them to the new account's UI
+        // would mix libraries.
+        guard PlatformAccountStore.storedQQUin == uin else {
+            throw ClientError.badResponse
         }
         return merged
     }
@@ -1184,13 +1208,14 @@ enum QQMusicClient {
                 .init(name: "reqtype", value: "0"),
             ]
             let data = try await fetch(components.url!)
-            info = parseAccountProfile(data, uin: uin)
-                ?? PlatformAccountInfo(
-                    platformID: platformID,
-                    nickname: String(localized: "QQ音乐账号"),
-                    avatarURL: "https://q.qlogo.cn/headimg_dl?dst_uin=\(uin)&spec=100",
-                    membership: nil,
-                    signature: nil)
+            // No usable profile: throw so the caller keeps
+            // the cached real profile instead of overwriting
+            // it with a placeholder.
+            guard let parsed = parseAccountProfile(data, uin: uin),
+                  parsed.nickname
+                      != String(localized: "QQ音乐账号")
+            else { throw ClientError.badResponse }
+            info = parsed
         }
         var result = info!
         result.accountHandle = PlatformAccountProfileStore.qqHandle(uin)
@@ -1210,6 +1235,10 @@ enum QQMusicClient {
                 "QQ会员标识 vip_login_base 失败："
                 + error.localizedDescription + "，本轮不显示会员标识")
         }
+        guard PlatformAccountStore.storedQQUin == uin else {
+            throw ClientError.badResponse
+        }
+        result.accountID = uin
         return result
     }
 
@@ -1284,18 +1313,31 @@ enum QQMusicClient {
     // is why counts/duration never moved.
 
     /// One musicu POST with the signed-in cookie (fetch adds it).
-    private static func musicu(module: String, method: String,
-                               param: [String: Any]) async throws -> Data {
+    private static func musicu(
+        module: String, method: String,
+        param: [String: Any],
+        expectedAccountID: String? = nil
+    ) async throws -> Data {
         var request = URLRequest(
             url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
         request.httpMethod = "POST"
         // Full comm + authst, same identity shape as search /
         // vkey: the stripped comm (uin/ct/cv0 only) reads fine
         // but writes were silently not counted (Beta16/17:
-        // counts/duration never moved on QQ's side).
-        var comm = musicuComm()
-        let fields = PlatformAccountStore.cookieFields(
-            PlatformAccountStore.storedQQCookie ?? "")
+        // counts/duration never moved on QQ's side). With an
+        // expected account, comm/authst/cookie all come from
+        // that slot even if another account is now active.
+        let cookie: String
+        if let expectedAccountID {
+            guard let slotCookie = PlatformAccountStore
+                    .qqCookie(accountID: expectedAccountID)
+            else { throw ClientError.badResponse }
+            cookie = slotCookie
+        } else {
+            cookie = PlatformAccountStore.storedQQCookie ?? ""
+        }
+        var comm = musicuComm(cookie: cookie)
+        let fields = PlatformAccountStore.cookieFields(cookie)
         if let authst = fields["qm_keyst"] ?? fields["qqmusic_key"] {
             comm["authst"] = authst
         }
@@ -1305,7 +1347,7 @@ enum QQMusicClient {
         ])
         request.setValue("application/json",
                          forHTTPHeaderField: "Content-Type")
-        return try await fetch(request)
+        return try await fetch(request, cookieOverride: cookie)
     }
 
     /// Synced play counts for the listening report.
@@ -1321,7 +1363,7 @@ enum QQMusicClient {
     static func recentPlayCounts(
         period: ListeningStatsStore.Period
     ) async throws -> [(ref: PlatformTrackRef, plays: Int)] {
-        guard PlatformAccountStore.storedQQUin != nil else {
+        guard let uin = PlatformAccountStore.storedQQUin else {
             throw ClientError.badResponse
         }
         let data: Data
@@ -1341,7 +1383,9 @@ enum QQMusicClient {
                         "updateTime": 0, "lastTime": 0])
         }
         let rows = parseRecentPlayCounts(data)
-        guard !rows.isEmpty else { throw ClientError.badResponse }
+        guard !rows.isEmpty,
+              PlatformAccountStore.storedQQUin == uin
+        else { throw ClientError.badResponse }
         return rows
     }
 
@@ -1359,7 +1403,7 @@ enum QQMusicClient {
     /// timestamped rows. Counts only when present.
     static func latestPlays() async throws
         -> [(ref: PlatformTrackRef, plays: Int?, playedAt: Date?)] {
-        guard PlatformAccountStore.storedQQUin != nil else {
+        guard let uin = PlatformAccountStore.storedQQUin else {
             throw ClientError.badResponse
         }
         let data = try await musicu(
@@ -1368,7 +1412,9 @@ enum QQMusicClient {
             param: ["requestCnt": 2500, "type": 2,
                     "updateTime": 0, "lastTime": 0])
         let rows = parseLatestPlays(data)
-        guard !rows.isEmpty else { throw ClientError.badResponse }
+        guard !rows.isEmpty,
+              PlatformAccountStore.storedQQUin == uin
+        else { throw ClientError.badResponse }
         return rows
     }
 
@@ -1554,18 +1600,29 @@ enum QQMusicClient {
         return order.compactMap { bySong[$0] }
     }
 
-    static func reportPlayStart(ref: PlatformTrackRef) async {
+    static func reportPlayStart(
+        ref: PlatformTrackRef,
+        expectedAccountID: String? = nil
+    ) async {
+        _ = expectedAccountID
         // No start write (one finish write per play session),
         // but a new QQ play is a good moment to retry whatever
         // the outbox still owes from earlier sessions.
         await flushPlayReportOutbox()
     }
 
-    static func reportPlayFinish(ref: PlatformTrackRef,
-                                 seconds: Int) async {
+    static func reportPlayFinish(
+        ref: PlatformTrackRef, seconds: Int,
+        expectedAccountID: String? = nil
+    ) async {
         guard seconds >= 5 else { return }
-        guard PlatformAccountStore.storedQQCookie != nil,
-              let uin = PlatformAccountStore.storedQQUin else {
+        // The play belongs to the account active when it
+        // started (snapshot), not whoever is active now.
+        let uin = expectedAccountID
+            ?? PlatformAccountStore.storedQQUin
+        guard let uin,
+              PlatformAccountStore.qqCookie(accountID: uin) != nil
+        else {
             await logFailure("QQ播放上报跳过：未登录 songmid=\(ref.trackID)")
             return
         }
@@ -1577,7 +1634,7 @@ enum QQMusicClient {
             seconds: seconds,
             lastTime: Int(Date().timeIntervalSince1970),
             audioDurationMS: ref.durationMS,
-            vkey: cachedVkey(songMid: ref.trackID),
+            vkey: cachedVkey(songMid: ref.trackID, uin: uin),
             singerID: ref.extra?["singerID"],
             coSinger: ref.artist.isEmpty ? nil : ref.artist))
         // Bound the queue: a permanently failing account must
@@ -1595,8 +1652,6 @@ enum QQMusicClient {
     /// Serialized: a second flush while one runs is a no-op (the
     /// running one re-reads the queue before finishing).
     static func flushPlayReportOutbox() async {
-        guard PlatformAccountStore.storedQQCookie != nil,
-              let uin = PlatformAccountStore.storedQQUin else { return }
         playReportLock.lock()
         if playReportFlushing {
             playReportLock.unlock()
@@ -1609,15 +1664,33 @@ enum QQMusicClient {
             playReportFlushing = false
             playReportLock.unlock()
         }
+        // Entries upload under their own account's cookie,
+        // whichever account is active now; entries whose
+        // account was deleted are dropped rather than
+        // reported as somebody else.
         while true {
             playReportLock.lock()
-            let mine = loadPlayReportOutbox().filter { $0.uin == uin }
+            var entries = loadPlayReportOutbox()
+            let orphaned = entries.filter {
+                PlatformAccountStore.qqCookie(
+                    accountID: $0.uin) == nil
+            }
+            if !orphaned.isEmpty {
+                entries.removeAll {
+                    PlatformAccountStore.qqCookie(
+                        accountID: $0.uin) == nil
+                }
+                savePlayReportOutbox(entries)
+            }
             playReportLock.unlock()
-            guard !mine.isEmpty else { return }
+            guard !entries.isEmpty else { return }
             var progressed = false
-            for merged in mergePlayReports(mine) {
-                if await uploadPlayReport(merged, uin: uin) {
-                    progressed = true
+            for uin in Set(entries.map(\.uin)) {
+                let mine = entries.filter { $0.uin == uin }
+                for merged in mergePlayReports(mine) {
+                    if await uploadPlayReport(merged, uin: uin) {
+                        progressed = true
+                    }
                 }
             }
             // Nothing moved (offline / QQ refusing): keep the
@@ -1659,7 +1732,8 @@ enum QQMusicClient {
         var progressed = false
         var countOK = !merged.countPending
         if merged.countPending {
-            countOK = await uploadPlayCount(merged, songID: songID)
+            countOK = await uploadPlayCount(
+                merged, songID: songID, uin: uin)
             if countOK {
                 markPlayReportStage(
                     ids: merged.entryIDs, count: true, songID: songID)
@@ -1670,7 +1744,7 @@ enum QQMusicClient {
         if merged.durationPending {
             durationOK = await reportListeningTime(
                 songMid: merged.songMid, songID: songID,
-                seconds: merged.seconds,
+                seconds: merged.seconds, expectedUin: uin,
                 audioDurationMS: audioDurationMS,
                 vkey: merged.vkey, singerID: singerID,
                 coSinger: coSinger)
@@ -1697,9 +1771,10 @@ enum QQMusicClient {
     /// read back again to verify. False (retry later) on any
     /// failure; never writes listenCnt over a failed read.
     private static func uploadPlayCount(
-        _ merged: MergedPlayReport, songID: String
+        _ merged: MergedPlayReport, songID: String, uin: String
     ) async -> Bool {
-        guard let rows = try? await recentPlayRowsAll() else {
+        guard let rows = try? await recentPlayRowsAll(
+            expectedAccountID: uin) else {
             await logFailure(
                 "QQ播放次数上报待重试：回读最近播放失败 songmid=\(merged.songMid)")
             return false
@@ -1714,7 +1789,8 @@ enum QQMusicClient {
         do {
             let data = try await musicu(
                 module: "music.musicasset.PlayRecentlyWrite",
-                method: "ReportPlayRecentlyInfo", param: body)
+                method: "ReportPlayRecentlyInfo", param: body,
+                expectedAccountID: uin)
             guard musicuCode(data) == 0 else {
                 await logFailure(
                     "QQ播放次数上报被拒 songmid=\(merged.songMid) "
@@ -1730,7 +1806,8 @@ enum QQMusicClient {
         // code 0 alone is not proof (QQ silently drops
         // writes it dislikes): read back and only mark
         // done when listenCnt actually reached the target.
-        let verify = (try? await recentPlayRowsAll())?
+        let verify = (try? await recentPlayRowsAll(
+            expectedAccountID: uin))?
             .first { $0.ref.trackID == merged.songMid }?.plays ?? 0
         guard verify >= current + merged.plays else {
             await logFailure(
@@ -1771,13 +1848,15 @@ enum QQMusicClient {
     /// Recent-play rows for count read-back: throws when QQ
     /// refuses (module code != 0) instead of returning empty,
     /// so callers can tell "no plays yet" from "read failed".
-    private static func recentPlayRowsAll() async throws
-        -> [(ref: PlatformTrackRef, plays: Int)] {
+    private static func recentPlayRowsAll(
+        expectedAccountID: String? = nil
+    ) async throws -> [(ref: PlatformTrackRef, plays: Int)] {
         let data = try await musicu(
             module: "music.musicasset.PlayRecentlyRead",
             method: "GetPlayRecentlyInfo",
             param: ["requestCnt": 2500, "type": 2,
-                    "updateTime": 0, "lastTime": 0])
+                    "updateTime": 0, "lastTime": 0],
+            expectedAccountID: expectedAccountID)
         guard musicuCode(data) == 0 else {
             throw ClientError.apiCode(musicuCode(data) ?? -1)
         }
@@ -1890,8 +1969,8 @@ enum QQMusicClient {
             "QQMusic 20090008(android \(device.osVersion))",
             forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await URLSession.shared
-                .data(for: request)
+            let (data, response) = try await PlatformAccountStore
+                .cookieFreeSession().data(for: request)
             let http = (response as? HTTPURLResponse)?
                 .statusCode ?? -1
             guard (200..<300).contains(http),
@@ -1976,11 +2055,14 @@ enum QQMusicClient {
     @discardableResult
     static func reportListeningTime(
         songMid: String, songID: String, seconds: Int,
+        expectedUin: String? = nil,
         audioDurationMS: Int? = nil, vkey: String? = nil,
         singerID: String? = nil, coSinger: String? = nil
     ) async -> Bool {
-        guard let uin = PlatformAccountStore.storedQQUin,
-              let cookie = PlatformAccountStore.storedQQCookie
+        let uin = expectedUin ?? PlatformAccountStore.storedQQUin
+        guard let uin,
+              let cookie = PlatformAccountStore.qqCookie(
+                  accountID: uin)
         else { return false }
         guard (1...86_400).contains(seconds),
               let songIDValue = Int(songID), songIDValue > 0 else {
@@ -1996,7 +2078,7 @@ enum QQMusicClient {
             uin: uin, authst: authst, loginType: loginType,
             cookie: cookie, device: device)
         let optime = Int(Date().timeIntervalSince1970)
-        let resolvedVkey = vkey ?? cachedVkey(songMid: songMid) ?? ""
+        let resolvedVkey = vkey ?? cachedVkey(songMid: songMid, uin: uin) ?? ""
         let xml = listeningTimeXML(
             uin: uin, authst: authst, loginType: loginType,
             songID: songID, seconds: seconds,
@@ -2021,8 +2103,8 @@ enum QQMusicClient {
             "QQMusic 20090008(android \(device.osVersion))",
             forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await URLSession.shared
-                .data(for: request)
+            let (data, response) = try await PlatformAccountStore
+                .cookieFreeSession().data(for: request)
             let http = (response as? HTTPURLResponse)?
                 .statusCode ?? -1
             let decoded = parseImusicTjResponse(data)
@@ -2239,22 +2321,46 @@ enum QQMusicClient {
         try await fetch(URLRequest(url: url), useCookie: useCookie)
     }
 
-    private static func fetch(_ request: URLRequest,
-                              useCookie: Bool = true) async throws -> Data {
+    /// Cookie-free session: the shared jar could re-attach a
+    /// session to anonymous retries, plant cookies from any
+    /// response, and follow redirects carrying them.
+    private static let transportSession =
+        PlatformAccountStore.cookieFreeSession()
+
+    private static func fetch(
+        _ request: URLRequest, useCookie: Bool = true,
+        cookieOverride: String? = nil
+    ) async throws -> Data {
         var request = request
+        guard let url = request.url,
+              PlatformAccountStore.isTrustedQQURL(url)
+        else { throw ClientError.badResponse }
         request.timeoutInterval = 10 // Beta9: fail faster on a hung platform request
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        // Anonymous search retry: no stored cookie, and don't
-        // let the shared cookie jar re-attach one either.
-        request.httpShouldHandleCookies = useCookie
-        if useCookie, let cookie = PlatformAccountStore.storedQQCookie {
-            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.httpShouldHandleCookies = false
+        if useCookie {
+            if let cookie = cookieOverride
+                    ?? PlatformAccountStore.storedQQCookie,
+               !cookie.isEmpty {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            } else {
+                request.setValue(nil, forHTTPHeaderField: "Cookie")
+            }
+        } else {
+            request.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await transportSession
+                .data(for: request)
+            // A redirect off the allowlist must not be
+            // trusted as a QQ answer.
+            if let finalURL = response.url,
+               !PlatformAccountStore.isTrustedQQURL(finalURL) {
+                throw ClientError.badResponse
+            }
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 throw ClientError.httpStatus(http.statusCode)
             }
@@ -2341,7 +2447,7 @@ enum QQMusicClient {
             title: string(song, ["name", "songname", "title"]) ?? "",
             artist: singers.joined(separator: " / "),
             album: string(album, ["name"]) ?? string(song, ["albumname"]),
-            durationMS: int(song, ["interval"]).map { $0 * 1000 },
+            durationMS: int(song, ["interval"]).map { min(max($0, 0), 86_400) * 1000 },
             coverURL: albumMid.map {
                 "https://y.gtimg.cn/music/photo_new/T002R300x300M000\($0).jpg"
             },
