@@ -1428,8 +1428,20 @@ struct AddSongsToLocalPlaylistSheet: View {
             .navigationTitle("添加歌曲")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "搜索歌曲、歌手")
-            .navigationDestination(item: $selectedSource) { source in
-                AddSongsSourcePage(playlistID: playlistID, source: source)
+            .background {
+                // navigationDestination(item:) is iOS 17+; the app
+                // still targets iOS 16, so drive the push with the
+                // older isActive link bound to the same selection.
+                NavigationLink(
+                    isActive: Binding(
+                        get: { selectedSource != nil },
+                        set: { if !$0 { selectedSource = nil } })) {
+                    if let selectedSource {
+                        AddSongsSourcePage(playlistID: playlistID,
+                                           source: selectedSource)
+                    }
+                } label: { EmptyView() }
+                .hidden()
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
