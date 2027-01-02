@@ -97,6 +97,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.yuxinqiao.kumone.core.FfiPlaylistSummary
@@ -354,7 +355,8 @@ private class PinelyEnv(
     val commonPlatform: MusicPlatform,
     val roamPlatform: MusicPlatform,
     val roamMode: String,
-    val setRoamPlatform: (MusicPlatform) -> Unit,
+    /** 切漫游平台并返回该平台记住的模式，调用方据此立刻重启漫游。 */
+    val setRoamPlatform: (MusicPlatform) -> String,
     val setRoamMode: (String) -> Unit,
     val play: (List<Track>, Int) -> Unit,
     /** 开始漫游专用：队列打上漫游标记，普通 [play] 一律清掉。 */
@@ -1549,6 +1551,7 @@ fun PinelyApp(settings: AppSettings) {
             // Each platform remembers its own mode (iOS behaviour).
             val saved = uiPrefs.getString("roam_mode_${platform.name}", "默认模式") ?: "默认模式"
             roamMode = if (saved in roamModes(platform)) saved else "默认模式"
+            roamMode
         },
         setRoamMode = { mode ->
             roamMode = mode
@@ -3289,29 +3292,37 @@ private fun RoamScreen(env: PinelyEnv) {
     val currentTrack = if (isRoamingMode) env.engine.currentTrack else null
     val roaming = currentTrack != null && env.engine.isPlaying
 
-    fun startRoaming() {
-        if (starting) return
+    // 切平台/模式连点时只认最后一次：旧批次回来不许盖掉新平台的歌。
+    var startGeneration by remember { mutableIntStateOf(0) }
+
+    fun startRoaming(
+        platform: MusicPlatform = env.roamPlatform,
+        modeName: String = env.roamMode,
+    ) {
+        val generation = ++startGeneration
         starting = true
         scope.launch {
             try {
-                val mode: RoamingMode = when (env.roamPlatform) {
+                val mode: RoamingMode = when (platform) {
                     MusicPlatform.NETEASE -> RoamingMode.Netease(
-                        NeteaseRoamingMode.entries.firstOrNull { it.title == env.roamMode }
+                        NeteaseRoamingMode.entries.firstOrNull { it.title == modeName }
                             ?: NeteaseRoamingMode.DEFAULT,
                     )
                     MusicPlatform.QQ -> RoamingMode.Netease(NeteaseRoamingMode.DEFAULT)
                     MusicPlatform.SODA -> RoamingMode.Soda(
                         dev.yuxinqiao.kumone.data.netease.SodaRoamingMode.entries
-                            .firstOrNull { it.title == env.roamMode }
+                            .firstOrNull { it.title == modeName }
                             ?: dev.yuxinqiao.kumone.data.netease.SodaRoamingMode.DEFAULT,
                     )
                 }
-                val first = env.roamingEngine.start(env.roamPlatform, mode)
+                val first = env.roamingEngine.start(platform, mode)
                 val queue = buildList {
                     if (first != null) add(first)
                     addAll(env.roamingEngine.nextBatch())
                 }.distinctBy { it.key }
-                if (env.roamingEngine.state.value.playback ==
+                if (generation != startGeneration) {
+                    // 已切到别的平台/模式，这批是旧的，直接丢。
+                } else if (env.roamingEngine.state.value.playback ==
                     RoamingPlaybackState.IDLE
                 ) {
                     // The user played something ordinary while the batch
@@ -3322,18 +3333,20 @@ private fun RoamScreen(env: PinelyEnv) {
                     // (per attempt + final ERROR); only prompt here.
                     env.message(t("漫游暂时取不到歌，先登录对应平台再试"))
                 } else {
-                    env.message(t("已按%@ · %@开始漫游", t(env.roamPlatform.displayName), t(env.roamMode)))
+                    env.message(t("已按%@ · %@开始漫游", t(platform.displayName), t(modeName)))
                     env.playRoaming(queue, 0)
                 }
             } catch (error: Exception) {
-                env.message(t("漫游启动失败，请稍后重试"))
+                if (generation == startGeneration) {
+                    env.message(t("漫游启动失败，请稍后重试"))
+                }
                 RunLog.error(
                     "roaming",
-                    "漫游启动失败（${env.roamPlatform.displayName} · ${env.roamMode}）",
+                    "漫游启动失败（${platform.displayName} · $modeName）",
                     error,
                 )
             } finally {
-                starting = false
+                if (generation == startGeneration) starting = false
             }
         }
     }
@@ -3374,6 +3387,8 @@ private fun RoamScreen(env: PinelyEnv) {
                         SnowfallDropdownMenu(
                             expanded = modeMenuOpen,
                             onDismissRequest = { modeMenuOpen = false },
+                            // 菜单别盖住顶部胶囊，往下让一截。
+                            offset = DpOffset(0.dp, 10.dp),
                         ) {
                             modes.forEach { mode ->
                                 DropdownMenuItem(
@@ -3420,6 +3435,7 @@ private fun RoamScreen(env: PinelyEnv) {
                         SnowfallDropdownMenu(
                             expanded = platformMenuOpen,
                             onDismissRequest = { platformMenuOpen = false },
+                            offset = DpOffset(0.dp, 10.dp),
                         ) {
                             listOf(MusicPlatform.NETEASE, MusicPlatform.SODA).forEach { platform ->
                                 DropdownMenuItem(
@@ -3436,8 +3452,17 @@ private fun RoamScreen(env: PinelyEnv) {
                                         null
                                     },
                                     onClick = {
-                                        env.setRoamPlatform(platform)
                                         platformMenuOpen = false
+                                        if (platform != env.roamPlatform) {
+                                            val modeName = env.setRoamPlatform(platform)
+                                            // 正在漫游就立刻按新平台换歌，
+                                            // 只存偏好不重启就是视频里
+                                            // 切了网易云歌还不变那毛病。
+                                            // 没在漫游只记偏好，等点开始。
+                                            if (isRoamingMode) {
+                                                startRoaming(platform, modeName)
+                                            }
+                                        }
                                     },
                                 )
                             }

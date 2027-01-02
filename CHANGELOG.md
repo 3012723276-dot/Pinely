@@ -39,6 +39,7 @@ The above is only an introduction to the general content of this update. Please 
 ### **Fixed**
 
 ·Fixed update checks wrongly reporting the app was up to date and missing a new Android release published on the shared release page.
+·Fixed switching roaming platform not changing the song, and the platform menu overlapping the top bar.
 
 ### **Improved**
 
@@ -58,6 +59,7 @@ The above is only an introduction to the general content of this update. Please 
 ### **修复**
 
 ·修复检查更新误报已是最新版本，识别不到同页发布的新安卓版。
+·修复漫游切换平台歌曲不变、平台菜单与顶部栏重叠。
 
 ### **改进**
 

@@ -62,7 +62,10 @@ private val androidChangelog: List<ChangelogRelease> = listOf(
         title = "v0.1.1 → v0.1.2",
         sections = listOf(
             added("新增更新日志联网同步，打开更新日志自动拉取最新安卓日志。"),
-            fixed("修复检查更新误报已是最新版本，识别不到同页发布的新安卓版。"),
+            fixed(
+                "修复检查更新误报已是最新版本，识别不到同页发布的新安卓版。",
+                "修复漫游切换平台歌曲不变、平台菜单与顶部栏重叠。",
+            ),
             improved("改进自定义背景图时的卡片，改成半透明让背景透出，文字保持可读。"),
         ),
     ),

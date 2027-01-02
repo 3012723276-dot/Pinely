@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -576,12 +577,17 @@ fun SnowfallDropdownMenu(
     settings: AppSettings? = null,
     expanded: Boolean,
     onDismissRequest: () -> Unit,
+    offset: DpOffset = DpOffset.Zero,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val context = LocalContext.current
     val fallbackSettings = remember(context) { AppSettings(context) }
     val resolvedSettings = settings ?: fallbackSettings
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        offset = offset,
+    ) {
         Box {
             CompositionLocalProvider(
                 LocalSnowLayer provides SnowLayer.SHEET,
