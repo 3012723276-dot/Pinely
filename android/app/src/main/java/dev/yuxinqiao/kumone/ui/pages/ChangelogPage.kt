@@ -64,7 +64,10 @@ private val androidChangelog: List<ChangelogRelease> = listOf(
         version = "0.1.5",
         title = "v0.1.4 → v0.1.5",
         sections = listOf(
-            added("新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。"),
+            added(
+                "新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。",
+                "新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。",
+            ),
             fixed(
                 "修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。",
             ),

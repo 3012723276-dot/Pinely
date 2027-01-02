@@ -1,0 +1,1 @@
+{"_说明":"远程公告：改这个文件推到 main，用户下次启动软件就会弹窗。enabled 改 true 才弹；id 每条公告换一个新的，同一 id 只弹一次；platforms 写 android / ios 决定哪端弹；minVersion / maxVersion 是版本范围（含两端，留空不限），按各平台自己的版本号比。","body":"公告正文","enabled":false,"id":"example-1","maxVersion":"","minVersion":"","platforms":["android","ios"],"title":"公告标题"}

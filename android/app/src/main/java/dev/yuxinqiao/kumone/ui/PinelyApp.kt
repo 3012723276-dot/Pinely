@@ -107,6 +107,8 @@ import dev.yuxinqiao.kumone.data.AccountSlot
 import dev.yuxinqiao.kumone.data.AppSettings
 import dev.yuxinqiao.kumone.data.AppUpdater
 import dev.yuxinqiao.kumone.data.ReleaseInfo
+import dev.yuxinqiao.kumone.data.RemoteAnnouncement
+import dev.yuxinqiao.kumone.data.RemoteAnnouncementFetcher
 import dev.yuxinqiao.kumone.data.RunLog
 import dev.yuxinqiao.kumone.data.AudioSourceItem
 import dev.yuxinqiao.kumone.data.LocalStore
@@ -631,6 +633,7 @@ fun PinelyApp(settings: AppSettings) {
     var sleepMinutes by rememberSaveable { mutableIntStateOf(0) }
     var updateInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
     var showUpdateChangelog by remember { mutableStateOf(false) }
+    var announcement by remember { mutableStateOf<RemoteAnnouncement?>(null) }
     var updateProgress by remember { mutableStateOf<Int?>(null) }
     // rememberSaveable：旋转已由 manifest configChanges 挡住不重建，
     // 但深色模式/字体/进程被杀重建时仍要停在播放页，别被关掉。
@@ -1440,6 +1443,16 @@ fun PinelyApp(settings: AppSettings) {
         // iOS: don't stack the update sheet over first-launch onboarding.
         if (settings.autoCheckUpdates && settings.hasSeenOnboarding) {
             checkUpdate(manual = false)
+        }
+    }
+    LaunchedEffect(Unit) {
+        // 远程公告：拉仓库 announcement.json，同一 id 只弹一次。
+        if (settings.hasSeenOnboarding) {
+            val fetched = RemoteAnnouncementFetcher.fetch(appVersionName)
+            val seen = uiPrefs.getStringSet("seen_announcements", emptySet()) ?: emptySet()
+            if (fetched != null && fetched.id !in seen) {
+                announcement = fetched
+            }
         }
     }
     // 切 tab / 进出搜索都复位底栏收起：收起形态没有 tab 可点，
@@ -2440,6 +2453,26 @@ fun PinelyApp(settings: AppSettings) {
                         enabled = updateProgress == null,
                         onClick = { updateInfo = null },
                     ) { Text(t("以后再说")) }
+                },
+            )
+        }
+
+        announcement?.let { notice ->
+            fun dismissAnnouncement() {
+                val seen = (uiPrefs.getStringSet("seen_announcements", emptySet())
+                    ?: emptySet()).toMutableSet()
+                seen.add(notice.id)
+                uiPrefs.edit().putStringSet("seen_announcements", seen).apply()
+                announcement = null
+            }
+            SnowfallAlertDialog(
+                onDismissRequest = { dismissAnnouncement() },
+                title = { Text(notice.title) },
+                text = { Text(notice.body) },
+                confirmButton = {
+                    TextButton(onClick = { dismissAnnouncement() }) {
+                        Text(t("知道了"), color = PinelyColors.SpecifiedBlue)
+                    }
                 },
             )
         }

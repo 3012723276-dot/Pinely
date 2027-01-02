@@ -7,6 +7,58 @@
 `---` 分隔，随后是完整的**中文**部分（`### 新增` / `### 修复` / `### 改进`）。英文块与中文块
 的条目一一对应、顺序一致。（0.3.19 起采用此双语分块格式；更早的版本沿用旧的中英交替格式。）
 
+## iOS 0.2.3 - 2027-01-03
+
+### iOS
+
+### **Added**
+
+·Added many unknown bugs.
+·Added remote announcements: important notices can be pushed to the app and shown once on launch.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### iOS版
+
+### **新增**
+
+·新增许多未知Bug。
+·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
+### Android 0.1.5
+
+### **Added**
+
+·Added many unknown bugs.
+·Added remote announcements: important notices can be pushed to the app and shown once on launch.
+·Added a "View Changelog" button to the update dialog, so you can see what changed in the new version before updating.
+
+### **Fixed**
+
+·Fixed in-app update downloads wrongly reporting an invalid download address when the shared release page tag differs from the Android version.
+
+The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
+
+---
+
+### 安卓版 0.1.5
+
+### **新增**
+
+·新增许多未知Bug。
+·新增远程公告，重要通知可以推送到软件里，启动时弹窗显示一次。
+·新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。
+
+### **修复**
+
+·修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。
+
+以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
+
 ## iOS 0.2.2 - 2027-01-02
 
 ### iOS
@@ -32,34 +84,6 @@ The above is only an introduction to the general content of this update. Please 
 ### **修复**
 
 ·修复最新共享发布页使用安卓版本号时，检查更新误报已是最新版本；现在会扫描发布页并从 IPA 文件名识别 iOS 版本。
-
-以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
-
-### Android 0.1.5
-
-### **Added**
-
-·Added many unknown bugs.
-·Added a "View Changelog" button to the update dialog, so you can see what changed in the new version before updating.
-
-### **Fixed**
-
-·Fixed in-app update downloads wrongly reporting an invalid download address when the shared release page tag differs from the Android version.
-
-The above is only an introduction to the general content of this update. Please focus on the actual software update for specific software updates.
-
----
-
-### 安卓版 0.1.5
-
-### **新增**
-
-·新增许多未知Bug。
-·新增更新弹窗「查看更新日志」按钮，更新前可以先看新版改了什么。
-
-### **修复**
-
-·修复共享发布页标签与安卓版本号不一致时，应用内更新下载误报下载地址无效。
 
 以上只是本次更新的大致内容介绍，具体软件更新请以实际软件更新为准。
 

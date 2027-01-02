@@ -61,6 +61,7 @@ public struct IOSMainWindow: View {
 
     @State private var lastForegroundRefresh: Date?
     @State private var showLogin = false
+    @State private var announcement: RemoteAnnouncement?
     @State private var showOnboarding = false
     @State private var homePath: [Destination] = []
     @State private var explorePath: [Destination] = []
@@ -191,6 +192,9 @@ public struct IOSMainWindow: View {
                 if settings.autoCheckUpdates, !showOnboarding {
                     IOSUpdater.shared.check(interactive: false)
                 }
+                if !showOnboarding {
+                    announcement = await RemoteAnnouncementFetcher.fetch()
+                }
             }
             .onChange(of: scenePhase) { phase in
                 guard phase == .active else { return }
@@ -221,6 +225,21 @@ public struct IOSMainWindow: View {
             }
             .task(id: settings.showMainWindowAmbientBackground) {
                 artworkStore.setArtworkNeeded(settings.showMainWindowAmbientBackground)
+            }
+            .alert(
+                announcement?.title ?? "",
+                isPresented: Binding(
+                    get: { announcement != nil },
+                    set: { if !$0 { announcement = nil } }
+                ),
+                presenting: announcement
+            ) { notice in
+                Button("知道了") {
+                    RemoteAnnouncementFetcher.markSeen(notice.id)
+                    announcement = nil
+                }
+            } message: { notice in
+                Text(notice.body)
             }
             .sheet(isPresented: $updater.showSheet) {
                 IOSUpdaterSheet()
